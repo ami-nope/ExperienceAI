@@ -1,3 +1,5 @@
 **/bin/
 **/obj/
 .vs/
+/server/.env
+/server/logs/

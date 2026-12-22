@@ -1,0 +1,142 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+type logRecord struct {
+	Timestamp time.Time `json:"timestamp"`
+	Level     string    `json:"level"`
+	Event     string    `json:"event"`
+	Command   string    `json:"command,omitempty"`
+	DeviceID  string    `json:"device_id,omitempty"`
+	RequestID string    `json:"request_id,omitempty"`
+	OK        *bool     `json:"ok,omitempty"`
+	Message   string    `json:"message,omitempty"`
+}
+
+type jsonLineLogger struct {
+	mu        sync.Mutex
+	path      string
+	maxBytes  int64
+	backups   int
+	file      *os.File
+	sizeBytes int64
+}
+
+func newJSONLineLogger(path string, maxBytes int64, backups int) (*jsonLineLogger, error) {
+	logger := &jsonLineLogger{path: path, maxBytes: maxBytes, backups: backups}
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		return nil, fmt.Errorf("create log directory: %w", err)
+	}
+	if err := logger.openActive(); err != nil {
+		return nil, err
+	}
+	return logger, nil
+}
+
+func (l *jsonLineLogger) openActive() error {
+	file, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0640)
+	if err != nil {
+		return fmt.Errorf("open JSONL log: %w", err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return fmt.Errorf("stat JSONL log: %w", err)
+	}
+	l.file = file
+	l.sizeBytes = info.Size()
+	return nil
+}
+
+func (l *jsonLineLogger) write(record logRecord) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file == nil {
+		return errors.New("JSONL log is closed")
+	}
+
+	if record.Timestamp.IsZero() {
+		record.Timestamp = time.Now().UTC()
+	}
+	line, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("marshal JSONL log record: %w", err)
+	}
+	line = append(line, '\n')
+	if l.sizeBytes > 0 && l.sizeBytes+int64(len(line)) > l.maxBytes {
+		if err := l.rotate(); err != nil {
+			return fmt.Errorf("rotate JSONL log: %w", err)
+		}
+	}
+	if l.file == nil {
+		return errors.New("JSONL log is unavailable after rotation")
+	}
+	written, err := l.file.Write(line)
+	l.sizeBytes += int64(written)
+	if err != nil {
+		return fmt.Errorf("write JSONL log: %w", err)
+	}
+	if written != len(line) {
+		return fmt.Errorf("write JSONL log: wrote %d of %d bytes", written, len(line))
+	}
+	return nil
+}
+
+func (l *jsonLineLogger) rotate() (rotationErr error) {
+	if err := l.file.Close(); err != nil {
+		return fmt.Errorf("close active log: %w", err)
+	}
+	l.file = nil
+	defer func() {
+		if err := l.openActive(); rotationErr == nil && err != nil {
+			rotationErr = err
+		}
+	}()
+
+	for index := l.backups; index >= 1; index-- {
+		source := l.path
+		if index > 1 {
+			source = fmt.Sprintf("%s.%d", l.path, index-1)
+		}
+		destination := fmt.Sprintf("%s.%d", l.path, index)
+		if _, err := os.Stat(source); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("inspect backup %s: %w", source, err)
+		}
+		if err := os.Remove(destination); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove old backup %s: %w", destination, err)
+		}
+		if err := os.Rename(source, destination); err != nil {
+			return fmt.Errorf("rename %s to %s: %w", source, destination, err)
+		}
+	}
+	return nil
+}
+
+func (l *jsonLineLogger) close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file == nil {
+		return nil
+	}
+	if err := l.file.Sync(); err != nil {
+		_ = l.file.Close()
+		l.file = nil
+		return fmt.Errorf("sync JSONL log: %w", err)
+	}
+	err := l.file.Close()
+	l.file = nil
+	if err != nil {
+		return fmt.Errorf("close JSONL log: %w", err)
+	}
+	return nil
+}

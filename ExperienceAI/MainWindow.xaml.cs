@@ -1,26 +1,40 @@
 using System.ComponentModel;
 using System.IO;
+using System.Net.Http;
 using System.Net.WebSockets;
 using System.Windows;
-using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using MediaBrush = System.Windows.Media.Brush;
 
 namespace ExperienceAI;
+
+public sealed record ActivityEntry(string Time, string Message);
 
 public partial class MainWindow : Window
 {
     private readonly ActivityLogger _activityLogger = new();
-    private readonly RestrictedCommandDispatcher _dispatcher = new();
     private readonly WebSocketConnection _connection;
-    private CancellationTokenSource? _connectionCancellation;
+    private readonly string _deviceId;
+    private CancellationTokenSource? _session;
     private bool _allowClose;
-    private bool _connected;
+    private enum ConnectionState { Disconnected, Connecting, Connected, Stopping }
+    private ConnectionState _state = ConnectionState.Disconnected;
 
     public MainWindow()
     {
         InitializeComponent();
-        _connection = new WebSocketConnection(_dispatcher, LogActivity, SetConnectionState);
-        LogActivity("Agent started in Restricted mode.");
+        _deviceId = DeviceIdentity.GetOrCreate();
+        DeviceNameText.Text = $"{Environment.MachineName} · {_deviceId[..8]}";
+        DeviceNameText.ToolTip = _deviceId;
+        _connection = new WebSocketConnection(new RestrictedCommandDispatcher(), LogActivity, _deviceId);
+        Loaded += (_, _) => UpdateMapMotion();
+        IsVisibleChanged += (_, _) => UpdateMapMotion();
+        StateChanged += (_, _) => UpdateMapMotion();
+        SystemParameters.StaticPropertyChanged += MotionPreferenceChanged;
+        Closed += (_, _) => SystemParameters.StaticPropertyChanged -= MotionPreferenceChanged;
+        LogActivity("Agent ready in Restricted mode.");
     }
 
     public void CloseFromTray()
@@ -32,150 +46,173 @@ public partial class MainWindow : Window
 
     private async void Connect_Click(object sender, RoutedEventArgs e)
     {
-        if (_connected)
-        {
-            return;
-        }
+        if (_session is not null) return;
 
+        InputFeedback.Visibility = Visibility.Collapsed;
         if (!Uri.TryCreate(EndpointTextBox.Text.Trim(), UriKind.Absolute, out var endpoint) ||
-            endpoint.Scheme != "wss")
+            endpoint.Scheme != "wss" || string.IsNullOrEmpty(endpoint.Host) ||
+            endpoint.UserInfo.Length > 0 || endpoint.Fragment.Length > 0)
         {
-            SetConnectionState("Enter a valid wss:// endpoint.");
-            LogActivity("Connection refused: endpoint must use wss://.");
+            ShowFeedback("Enter a wss:// address with a host and no embedded credentials or fragment.");
+            EndpointTextBox.Focus();
             return;
         }
 
         var token = TokenBox.Password;
-        if (string.IsNullOrWhiteSpace(token))
+        if (string.IsNullOrWhiteSpace(token) || token.Any(c => c < '!' || c > '~'))
         {
-            SetConnectionState("Enter the VPS bearer token.");
-            LogActivity("Connection refused: bearer token was empty.");
+            ShowFeedback("Enter a bearer token without spaces or control characters.");
+            TokenBox.Focus();
             return;
         }
 
-        _connectionCancellation = new CancellationTokenSource();
-        ConnectButton.IsEnabled = false;
+        using var session = new CancellationTokenSource();
+        _session = session;
+        EndpointTextBox.IsEnabled = TokenBox.IsEnabled = ConnectButton.IsEnabled = false;
+        StopButton.IsEnabled = true;
+        ConnectButton.Content = "Connecting…";
+        SetState(ConnectionState.Connecting, "Opening a secure connection…");
+        LogActivity($"Connecting to {endpoint.Host}.");
         try
         {
-            await _connection.ConnectAsync(endpoint, token, _connectionCancellation.Token);
-            _connected = true;
-            TokenBox.Clear();
-            ConnectButton.Content = "Connected";
-            LogActivity("Connected to VPS using secure WebSocket.");
+            await _connection.RunAsync(endpoint, token, () =>
+            {
+                TokenBox.Clear();
+                ConnectButton.Content = "Connected";
+                SetState(ConnectionState.Connected, $"Connected to {endpoint.Host}.");
+                LogActivity("Secure connection established.");
+            }, session.Token);
+
+            if (!session.IsCancellationRequested) LogActivity("The agent endpoint closed the connection.");
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (session.IsCancellationRequested &&
+                                   ex is OperationCanceledException or WebSocketException or HttpRequestException)
         {
-            SetConnectionState("Connection stopped.");
-            LogActivity("Connection attempt was stopped.");
-            ResetConnectionUi();
+            // The local stop already recorded the session ending.
         }
-        catch (WebSocketException ex)
+        catch (Exception ex) when (ex is WebSocketException or HttpRequestException or ArgumentException or TimeoutException)
         {
-            SetConnectionState("Connection failed: " + ex.Message);
-            LogActivity("WebSocket connection failed: " + ex.Message);
-            ResetConnectionUi();
+            ShowFeedback(ex.Message);
+            LogActivity("Connection error: " + ex.Message);
         }
-        catch (ArgumentException ex)
+        finally
         {
-            SetConnectionState("Connection failed: " + ex.Message);
-            LogActivity("Connection settings rejected: " + ex.Message);
-            ResetConnectionUi();
+            _session = null;
+            EndpointTextBox.IsEnabled = TokenBox.IsEnabled = ConnectButton.IsEnabled = true;
+            StopButton.IsEnabled = false;
+            ConnectButton.Content = "_Connect";
+            SetState(ConnectionState.Disconnected, "Connect this PC to your agent.");
         }
     }
 
-    private void EmergencyStop_Click(object sender, RoutedEventArgs e)
+    private void ShowFeedback(string message)
     {
-        EmergencyStop();
+        InputFeedback.Text = message;
+        InputFeedback.Visibility = Visibility.Visible;
     }
+
+    private void SetState(ConnectionState state, string summary)
+    {
+        _state = state;
+        var brushKey = state switch
+        {
+            ConnectionState.Disconnected => "OfflineBrush",
+            ConnectionState.Connected => "OnlineBrush",
+            _ => "PendingBrush"
+        };
+        ConnectionStatus.Text = state.ToString();
+        ConnectionStatusDot.Fill = (MediaBrush)FindResource(brushKey);
+        RouteSummary.Text = summary;
+        var connected = state == ConnectionState.Connected;
+        RouteLine.StrokeDashArray = connected ? null : new DoubleCollection { 3, 3 };
+        AgentNode.Fill = (MediaBrush)FindResource(connected ? "OnlineBrush" : "MapIdleNode");
+        UpdateMapMotion();
+    }
+
+    private void MotionPreferenceChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(SystemParameters.ClientAreaAnimation))
+            Dispatcher.InvokeAsync(UpdateMapMotion);
+    }
+
+    private void UpdateMapMotion()
+    {
+        CoreRotation.BeginAnimation(RotateTransform.AngleProperty, null);
+        RouteLine.BeginAnimation(System.Windows.Shapes.Shape.StrokeDashOffsetProperty, null);
+        SignalPosition.BeginAnimation(MatrixTransform.MatrixProperty, null);
+        Signal.Visibility = Visibility.Collapsed;
+        if (!IsLoaded || !IsVisible || WindowState == WindowState.Minimized ||
+            !SystemParameters.ClientAreaAnimation) return;
+
+        var connecting = _state == ConnectionState.Connecting;
+        var rotation = new DoubleAnimation(0, 360, TimeSpan.FromSeconds(connecting ? 12 : 36))
+        {
+            RepeatBehavior = RepeatBehavior.Forever
+        };
+        Timeline.SetDesiredFrameRate(rotation, 30);
+        CoreRotation.BeginAnimation(RotateTransform.AngleProperty, rotation);
+
+        if (connecting)
+        {
+            var dashes = new DoubleAnimation(0, -6, TimeSpan.FromSeconds(1.2))
+            {
+                RepeatBehavior = RepeatBehavior.Forever
+            };
+            Timeline.SetDesiredFrameRate(dashes, 30);
+            RouteLine.BeginAnimation(System.Windows.Shapes.Shape.StrokeDashOffsetProperty, dashes);
+        }
+        else if (_state == ConnectionState.Connected)
+        {
+            var travel = new MatrixAnimationUsingPath
+            {
+                PathGeometry = (PathGeometry)RouteLine.Data,
+                Duration = TimeSpan.FromSeconds(3.5),
+                RepeatBehavior = RepeatBehavior.Forever
+            };
+            Timeline.SetDesiredFrameRate(travel, 30);
+            SignalPosition.BeginAnimation(MatrixTransform.MatrixProperty, travel);
+            Signal.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void EmergencyStop_Click(object sender, RoutedEventArgs e) => EmergencyStop();
 
     private void EmergencyStop()
     {
-        if (_connectionCancellation is null)
-        {
-            SetConnectionState("Disconnected");
-            return;
-        }
-
-        _connectionCancellation.Cancel();
-        _connection.Stop();
-        LogActivity("Emergency stop activated; the WebSocket was aborted.");
-        ResetConnectionUi();
-    }
-
-    private void ResetConnectionUi()
-    {
-        _connected = false;
-        ConnectButton.IsEnabled = true;
-        ConnectButton.Content = "Connect";
-        _connectionCancellation?.Dispose();
-        _connectionCancellation = null;
-    }
-
-    private void ModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (ModeComboBox.SelectedIndex == 1)
-        {
-            ModeComboBox.SelectedIndex = 0;
-            System.Windows.MessageBox.Show(
-                "Full Access is intentionally unavailable in this starter. No local authentication or unrestricted capabilities are implemented.",
-                "Full Access unavailable",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
-        }
+        if (_session is null || _session.IsCancellationRequested) return;
+        StopButton.IsEnabled = false;
+        SetState(ConnectionState.Stopping, "Closing the connection…");
+        LogActivity("Emergency stop activated.");
+        _session.Cancel();
     }
 
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
-        if (_allowClose)
-        {
-            return;
-        }
-
+        if (_allowClose) return;
         e.Cancel = true;
         Hide();
     }
 
     private void LogActivity(string message)
     {
-        var entry = $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}  {message}";
+        var now = DateTimeOffset.Now;
+        var time = now.ToString("HH:mm:ss");
+        var entry = new ActivityEntry(time, message.ReplaceLineEndings(" "));
+        ActivityEntry? failure = null;
         try
         {
-            _activityLogger.Write(entry);
-            Dispatcher.BeginInvoke(() =>
-            {
-                ActivityList.Items.Add(entry);
-                ActivityList.ScrollIntoView(entry);
-            }, DispatcherPriority.Background);
+            _activityLogger.Write($"{now:yyyy-MM-dd HH:mm:ss zzz}  {entry.Message}");
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            ShowLogFailure(entry, ex.Message);
+            failure = new ActivityEntry(time, "Could not write the activity log. " + ex.Message);
         }
-        catch (UnauthorizedAccessException ex)
-        {
-            ShowLogFailure(entry, ex.Message);
-        }
-    }
 
-    private void ShowLogFailure(string entry, string error)
-    {
         Dispatcher.BeginInvoke(() =>
         {
-            ActivityList.Items.Add(entry);
-            ActivityList.Items.Add($"AUDIT LOG WRITE FAILED: {error}");
-            ActivityList.ScrollIntoView(ActivityList.Items[^1]);
-        }, DispatcherPriority.Background);
-    }
-
-    private void SetConnectionState(string message)
-    {
-        Dispatcher.BeginInvoke(() =>
-        {
-            ConnectionStatus.Text = message;
-            if (message.StartsWith("Disconnected", StringComparison.Ordinal) && _connected)
-            {
-                ResetConnectionUi();
-            }
+            ActivityList.Items.Insert(0, entry);
+            if (failure is not null) ActivityList.Items.Insert(0, failure);
+            while (ActivityList.Items.Count > 200) ActivityList.Items.RemoveAt(ActivityList.Items.Count - 1);
         }, DispatcherPriority.Background);
     }
 }

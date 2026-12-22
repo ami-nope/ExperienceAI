@@ -1,0 +1,542 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const maxMessageBytes = 64 * 1024
+const maxAPIRequestBytes = 4 * 1024
+const commandTimeout = 15 * time.Second
+
+var deviceIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+var approvedApps = map[string]bool{"notepad": true, "calculator": true}
+
+type config struct {
+	addr          string
+	token         string
+	apiToken      string
+	logDir        string
+	maxLogBytes   int64
+	maxLogBackups int
+}
+
+type commandRequest struct {
+	Command string `json:"command"`
+	App     string `json:"app,omitempty"`
+}
+
+func loadConfig() (config, error) {
+	cfg := config{
+		addr:     envOrDefault("BRIDGE_ADDR", "127.0.0.1:8080"),
+		token:    os.Getenv("BRIDGE_TOKEN"),
+		apiToken: os.Getenv("BRIDGE_API_TOKEN"),
+		logDir:   envOrDefault("BRIDGE_LOG_DIR", "./logs"),
+	}
+	if err := validateToken("BRIDGE_TOKEN", cfg.token); err != nil {
+		return config{}, err
+	}
+	if err := validateToken("BRIDGE_API_TOKEN", cfg.apiToken); err != nil {
+		return config{}, err
+	}
+	if subtle.ConstantTimeCompare([]byte(cfg.token), []byte(cfg.apiToken)) == 1 {
+		return config{}, errors.New("BRIDGE_API_TOKEN must differ from BRIDGE_TOKEN")
+	}
+
+	var err error
+	cfg.maxLogBytes, err = envInt64("BRIDGE_LOG_MAX_BYTES", 10*1024*1024)
+	if err != nil || cfg.maxLogBytes < 1024 {
+		return config{}, errors.New("BRIDGE_LOG_MAX_BYTES must be an integer of at least 1024")
+	}
+	cfg.maxLogBackups, err = envInt("BRIDGE_LOG_BACKUPS", 5)
+	if err != nil || cfg.maxLogBackups < 1 || cfg.maxLogBackups > 100 {
+		return config{}, errors.New("BRIDGE_LOG_BACKUPS must be an integer from 1 to 100")
+	}
+	return cfg, nil
+}
+
+func validateToken(name, token string) error {
+	if len(token) < 32 || strings.TrimSpace(token) != token {
+		return fmt.Errorf("%s must be at least 32 non-whitespace characters", name)
+	}
+	for _, char := range token {
+		if char < '!' || char > '~' {
+			return fmt.Errorf("%s must contain printable non-space ASCII characters", name)
+		}
+	}
+	return nil
+}
+
+func envOrDefault(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func envInt64(key string, fallback int64) (int64, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	return strconv.ParseInt(value, 10, 64)
+}
+
+func envInt(key string, fallback int) (int, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	return strconv.Atoi(value)
+}
+
+type command struct {
+	ID      string `json:"id"`
+	Command string `json:"command"`
+	App     string `json:"app,omitempty"`
+}
+
+type commandReply struct {
+	ID      string `json:"id"`
+	OK      bool   `json:"ok"`
+	Message string `json:"message"`
+}
+
+type bridge struct {
+	token     string
+	apiToken  string
+	logger    *jsonLineLogger
+	upgrader  websocket.Upgrader
+	sessions  map[string]*deviceSession
+	sessionsM sync.RWMutex
+}
+
+type pendingCommand struct {
+	command command
+	reply   chan commandReply
+}
+
+type deviceSession struct {
+	deviceID   string
+	connection *websocket.Conn
+	writeMu    sync.Mutex
+	commandMu  sync.Mutex
+	pendingMu  sync.Mutex
+	pending    map[string]pendingCommand
+	done       chan struct{}
+	stopOnce   sync.Once
+}
+
+func newDeviceSession(deviceID string, connection *websocket.Conn) *deviceSession {
+	return &deviceSession{
+		deviceID:   deviceID,
+		connection: connection,
+		pending:    make(map[string]pendingCommand),
+		done:       make(chan struct{}),
+	}
+}
+
+func newBridge(token, apiToken string, logger *jsonLineLogger) *bridge {
+	return &bridge{
+		token:    token,
+		apiToken: apiToken,
+		logger:   logger,
+		sessions: make(map[string]*deviceSession),
+		upgrader: websocket.Upgrader{
+			CheckOrigin: func(request *http.Request) bool {
+				return request.Header.Get("Origin") == ""
+			},
+		},
+	}
+}
+
+func (b *bridge) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", b.health)
+	mux.HandleFunc("/ws", b.websocket)
+	mux.HandleFunc("POST /api/v1/devices/{deviceID}/commands", b.apiCommand)
+	mux.HandleFunc("POST /api/v1/devices/{deviceID}/voice", b.voiceCommand)
+	return mux
+}
+
+func (b *bridge) health(response http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		http.Error(response, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	response.Header().Set("Content-Type", "application/json")
+	_, _ = response.Write([]byte("{\"status\":\"ok\"}\n"))
+}
+
+func (b *bridge) websocket(response http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		http.Error(response, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !b.authorized(response, request, b.token) {
+		return
+	}
+
+	deviceID := request.Header.Get("X-Device-ID")
+	if !deviceIDPattern.MatchString(deviceID) {
+		http.Error(response, "a UUID X-Device-ID header is required", http.StatusBadRequest)
+		return
+	}
+
+	connection, err := b.upgrader.Upgrade(response, request, nil)
+	if err != nil {
+		return
+	}
+	defer connection.Close()
+	connection.SetReadLimit(maxMessageBytes)
+
+	session := newDeviceSession(deviceID, connection)
+	b.register(session)
+	defer b.unregister(session, nil)
+
+	if err := b.logger.write(logRecord{Level: "info", Event: "connected", DeviceID: deviceID}); err != nil {
+		log.Printf("write connection log: %v", err)
+		_ = connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "logging unavailable"), time.Now().Add(time.Second))
+		return
+	}
+	go b.readMessages(session)
+
+	requestID, err := newRequestID()
+	if err != nil {
+		log.Printf("create ping request id: %v", err)
+		_ = connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "could not create request id"), time.Now().Add(time.Second))
+		return
+	}
+	ping := command{ID: requestID, Command: "ping"}
+	ctx, cancel := context.WithTimeout(request.Context(), commandTimeout)
+	_, err = session.send(ctx, ping)
+	cancel()
+	if err != nil {
+		log.Printf("initial ping to device %s failed: %v", deviceID, err)
+		b.unregister(session, err)
+		return
+	}
+	<-session.done
+}
+
+func (b *bridge) apiCommand(response http.ResponseWriter, request *http.Request) {
+	if !b.authorized(response, request, b.apiToken) {
+		return
+	}
+	deviceID := request.PathValue("deviceID")
+	if !deviceIDPattern.MatchString(deviceID) {
+		writeAPIError(response, http.StatusBadRequest, "a UUID device ID is required")
+		return
+	}
+	var body commandRequest
+	if !decodeJSONRequest(response, request, &body) {
+		return
+	}
+	requested := command{Command: body.Command, App: body.App}
+	if !validCommand(requested) {
+		writeAPIError(response, http.StatusBadRequest, "command is not allowlisted")
+		return
+	}
+	b.dispatch(response, request, deviceID, requested)
+}
+
+func (b *bridge) voiceCommand(response http.ResponseWriter, request *http.Request) {
+	if !b.authorized(response, request, b.apiToken) {
+		return
+	}
+	deviceID := request.PathValue("deviceID")
+	if !deviceIDPattern.MatchString(deviceID) {
+		writeAPIError(response, http.StatusBadRequest, "a UUID device ID is required")
+		return
+	}
+	var transcript struct {
+		Text string `json:"text"`
+	}
+	if !decodeJSONRequest(response, request, &transcript) {
+		return
+	}
+	requested, ok := commandFromTranscript(transcript.Text)
+	if !ok {
+		writeAPIError(response, http.StatusBadRequest, "voice phrase is not allowlisted")
+		return
+	}
+	b.dispatch(response, request, deviceID, requested)
+}
+
+func (b *bridge) dispatch(response http.ResponseWriter, request *http.Request, deviceID string, requested command) {
+	b.sessionsM.RLock()
+	session := b.sessions[deviceID]
+	b.sessionsM.RUnlock()
+	if session == nil {
+		writeAPIError(response, http.StatusNotFound, "device is not connected")
+		return
+	}
+
+	requestID, err := newRequestID()
+	if err != nil {
+		log.Printf("create API request id: %v", err)
+		writeAPIError(response, http.StatusInternalServerError, "could not create request id")
+		return
+	}
+	requested.ID = requestID
+	ctx, cancel := context.WithTimeout(request.Context(), commandTimeout)
+	defer cancel()
+	reply, err := session.send(ctx, requested)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeAPIError(response, http.StatusGatewayTimeout, "device did not reply in time")
+		} else if errors.Is(err, errSessionClosed) {
+			writeAPIError(response, http.StatusConflict, "device connection closed")
+		} else {
+			log.Printf("dispatch command to device %s failed: %v", deviceID, err)
+			writeAPIError(response, http.StatusBadGateway, "could not deliver command")
+		}
+		return
+	}
+	response.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(response).Encode(reply); err != nil {
+		log.Printf("write API response: %v", err)
+	}
+}
+
+var errSessionClosed = errors.New("device session closed")
+
+func (s *deviceSession) send(ctx context.Context, requested command) (commandReply, error) {
+	s.commandMu.Lock()
+	defer s.commandMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return commandReply{}, err
+	}
+	select {
+	case <-s.done:
+		return commandReply{}, errSessionClosed
+	default:
+	}
+
+	pending := pendingCommand{command: requested, reply: make(chan commandReply, 1)}
+	s.pendingMu.Lock()
+	s.pending[requested.ID] = pending
+	s.pendingMu.Unlock()
+
+	s.writeMu.Lock()
+	err := s.connection.WriteJSON(requested)
+	s.writeMu.Unlock()
+	if err != nil {
+		s.removePending(requested.ID)
+		return commandReply{}, err
+	}
+
+	select {
+	case reply := <-pending.reply:
+		return reply, nil
+	case <-s.done:
+		s.removePending(requested.ID)
+		return commandReply{}, errSessionClosed
+	case <-ctx.Done():
+		s.removePending(requested.ID)
+		return commandReply{}, ctx.Err()
+	}
+}
+
+func (s *deviceSession) removePending(requestID string) {
+	s.pendingMu.Lock()
+	delete(s.pending, requestID)
+	s.pendingMu.Unlock()
+}
+
+func (b *bridge) register(session *deviceSession) {
+	b.sessionsM.Lock()
+	previous := b.sessions[session.deviceID]
+	b.sessions[session.deviceID] = session
+	b.sessionsM.Unlock()
+	if previous != nil {
+		b.unregister(previous, errors.New("replaced by a newer connection"))
+	}
+}
+
+func (b *bridge) unregister(session *deviceSession, cause error) {
+	session.stopOnce.Do(func() {
+		b.sessionsM.Lock()
+		if b.sessions[session.deviceID] == session {
+			delete(b.sessions, session.deviceID)
+		}
+		b.sessionsM.Unlock()
+		close(session.done)
+		_ = session.connection.Close()
+		b.logDisconnected(session.deviceID, cause)
+	})
+}
+
+func (b *bridge) readMessages(session *deviceSession) {
+	for {
+		var reply commandReply
+		if err := session.connection.ReadJSON(&reply); err != nil {
+			b.unregister(session, err)
+			return
+		}
+		session.pendingMu.Lock()
+		pending, exists := session.pending[reply.ID]
+		if exists {
+			delete(session.pending, reply.ID)
+		}
+		session.pendingMu.Unlock()
+		if !exists {
+			if err := b.logger.write(logRecord{Level: "warn", Event: "unexpected_reply", DeviceID: session.deviceID, RequestID: reply.ID}); err != nil {
+				log.Printf("write unexpected reply log: %v", err)
+			}
+			continue
+		}
+		event := "command_reply"
+		if pending.command.Command == "ping" {
+			event = "ping_reply"
+		}
+		if err := b.logger.write(logRecord{
+			Level:     "info",
+			Event:     event,
+			Command:   pending.command.Command,
+			DeviceID:  session.deviceID,
+			RequestID: reply.ID,
+			OK:        &reply.OK,
+			Message:   reply.Message,
+		}); err != nil {
+			log.Printf("write command reply log: %v", err)
+		}
+		pending.reply <- reply
+	}
+}
+
+func (b *bridge) authorized(response http.ResponseWriter, request *http.Request, token string) bool {
+	const prefix = "Bearer "
+	header := request.Header.Get("Authorization")
+	if !strings.HasPrefix(header, prefix) {
+		response.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(response, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	provided := strings.TrimPrefix(header, prefix)
+	if len(provided) != len(token) || subtle.ConstantTimeCompare([]byte(provided), []byte(token)) != 1 {
+		response.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(response, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func decodeJSONRequest(response http.ResponseWriter, request *http.Request, destination any) bool {
+	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeAPIError(response, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return false
+	}
+	request.Body = http.MaxBytesReader(response, request.Body, maxAPIRequestBytes)
+	decoder := json.NewDecoder(request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(destination); err != nil {
+		writeAPIError(response, http.StatusBadRequest, "invalid JSON request")
+		return false
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeAPIError(response, http.StatusBadRequest, "request must contain one JSON object")
+		return false
+	}
+	return true
+}
+
+func validCommand(requested command) bool {
+	switch strings.ToLower(requested.Command) {
+	case "ping", "get_status":
+		return requested.App == ""
+	case "launch_approved_app":
+		return approvedApps[strings.ToLower(requested.App)]
+	default:
+		return false
+	}
+}
+
+func commandFromTranscript(text string) (command, bool) {
+	switch strings.ToLower(strings.TrimSpace(text)) {
+	case "ping", "check connection":
+		return command{Command: "ping"}, true
+	case "status", "check status":
+		return command{Command: "get_status"}, true
+	case "open notepad":
+		return command{Command: "launch_approved_app", App: "notepad"}, true
+	case "open calculator":
+		return command{Command: "launch_approved_app", App: "calculator"}, true
+	default:
+		return command{}, false
+	}
+}
+
+func writeAPIError(response http.ResponseWriter, status int, message string) {
+	response.Header().Set("Content-Type", "application/json")
+	response.WriteHeader(status)
+	if err := json.NewEncoder(response).Encode(map[string]string{"error": message}); err != nil {
+		log.Printf("write API error response: %v", err)
+	}
+}
+
+func (b *bridge) logDisconnected(deviceID string, cause error) {
+	message := "connection closed"
+	if cause != nil && !websocket.IsCloseError(cause, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+		message = cause.Error()
+		if errors.Is(cause, errSessionClosed) {
+			message = "connection replaced or closed"
+		}
+	}
+	if err := b.logger.write(logRecord{Level: "info", Event: "disconnected", DeviceID: deviceID, Message: message}); err != nil {
+		log.Printf("write disconnect log: %v", err)
+	}
+}
+
+func newRequestID() (string, error) {
+	var bytes [16]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", bytes[:]), nil
+}
+
+func main() {
+	cfg, err := loadConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+	logger, err := newJSONLineLogger(filepath.Join(cfg.logDir, "bridge.jsonl"), cfg.maxLogBytes, cfg.maxLogBackups)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() {
+		if err := logger.close(); err != nil {
+			log.Printf("close JSONL log: %v", err)
+		}
+	}()
+
+	server := &http.Server{
+		Addr:              cfg.addr,
+		Handler:           newBridge(cfg.token, cfg.apiToken, logger).routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	log.Printf("ExperienceAI bridge listening on %s", cfg.addr)
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}

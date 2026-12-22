@@ -4,6 +4,7 @@ namespace ExperienceAI;
 
 public sealed class ActivityLogger
 {
+    private readonly object _writeLock = new();
     private readonly string _logPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "ExperienceAI",
@@ -14,6 +15,9 @@ public sealed class ActivityLogger
         var directory = Path.GetDirectoryName(_logPath)
             ?? throw new IOException("Could not resolve the activity log directory.");
         Directory.CreateDirectory(directory);
-        File.AppendAllText(_logPath, entry + Environment.NewLine);
+        lock (_writeLock)
+        {
+            File.AppendAllText(_logPath, entry + Environment.NewLine);
+        }
     }
 }

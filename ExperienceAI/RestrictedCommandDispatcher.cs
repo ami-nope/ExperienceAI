@@ -55,7 +55,8 @@ public sealed class RestrictedCommandDispatcher
 
         try
         {
-            Process.Start(new ProcessStartInfo(executable) { UseShellExecute = true });
+            var path = System.IO.Path.Combine(Environment.SystemDirectory, executable);
+            using var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = false });
             return new CommandReply(command.Id, true, $"Started approved app: {command.App}.");
         }
         catch (Win32Exception ex)

@@ -11,87 +11,61 @@ public sealed class WebSocketConnection
 
     private readonly RestrictedCommandDispatcher _dispatcher;
     private readonly Action<string> _log;
-    private readonly Action<string> _setStatus;
-    private ClientWebSocket? _socket;
+    private readonly string _deviceId;
 
-    public WebSocketConnection(
-        RestrictedCommandDispatcher dispatcher,
-        Action<string> log,
-        Action<string> setStatus)
+    public WebSocketConnection(RestrictedCommandDispatcher dispatcher, Action<string> log, string deviceId)
     {
         _dispatcher = dispatcher;
         _log = log;
-        _setStatus = setStatus;
+        _deviceId = deviceId;
     }
 
-    public async Task ConnectAsync(Uri endpoint, string bearerToken, CancellationToken cancellationToken)
+    public async Task RunAsync(Uri endpoint, string bearerToken, Action onConnected, CancellationToken cancellationToken)
     {
         if (endpoint.Scheme != "wss")
         {
             throw new ArgumentException("Only secure wss:// endpoints are supported.", nameof(endpoint));
         }
 
-        var socket = new ClientWebSocket();
+        using var socket = new ClientWebSocket();
         socket.Options.SetRequestHeader("Authorization", $"Bearer {bearerToken}");
-        try
+        socket.Options.SetRequestHeader("X-Device-ID", _deviceId);
+        using var stop = cancellationToken.Register(socket.Abort);
+        using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
-            await socket.ConnectAsync(endpoint, cancellationToken);
-        }
-        finally
-        {
-            if (socket.State != WebSocketState.Open)
+            handshake.CancelAfter(TimeSpan.FromSeconds(20));
+            try
             {
-                socket.Dispose();
+                await socket.ConnectAsync(endpoint, handshake.Token);
+            }
+            catch (Exception ex) when (handshake.IsCancellationRequested && !cancellationToken.IsCancellationRequested &&
+                                       ex is OperationCanceledException or WebSocketException)
+            {
+                throw new TimeoutException("The endpoint did not respond within 20 seconds.", ex);
             }
         }
 
-        _socket = socket;
-        _setStatus($"Connected: {endpoint.Host}");
-        _ = ReceiveLoopAsync(socket, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        onConnected();
+        await Task.Run(() => ReceiveLoopAsync(socket, cancellationToken), cancellationToken);
     }
 
-    public void Stop()
+    private async Task ReceiveLoopAsync(WebSocket socket, CancellationToken cancellationToken)
     {
-        _socket?.Abort();
-    }
-
-    private async Task ReceiveLoopAsync(ClientWebSocket socket, CancellationToken cancellationToken)
-    {
-        try
+        while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
         {
-            while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
+            var payload = await ReceiveMessageAsync(socket, cancellationToken);
+            if (payload is null)
             {
-                var payload = await ReceiveMessageAsync(socket, cancellationToken);
-                if (payload is null)
-                {
-                    break;
-                }
-
-                await ProcessMessageAsync(socket, payload, cancellationToken);
+                await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, cancellationToken);
+                break;
             }
-        }
-        catch (OperationCanceledException)
-        {
-            _log("WebSocket receive loop stopped.");
-        }
-        catch (WebSocketException ex)
-        {
-            _log("WebSocket connection ended: " + ex.Message);
-            _setStatus("Disconnected: " + ex.Message);
-        }
-        finally
-        {
-            socket.Dispose();
-            if (ReferenceEquals(_socket, socket))
-            {
-                _socket = null;
-                _setStatus("Disconnected");
-            }
+            await ProcessMessageAsync(socket, payload, cancellationToken);
         }
     }
 
     private async Task ProcessMessageAsync(
-        ClientWebSocket socket,
+        WebSocket socket,
         byte[] payload,
         CancellationToken cancellationToken)
     {
@@ -112,6 +86,7 @@ public sealed class WebSocketConnection
             return;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         var reply = _dispatcher.Dispatch(command);
         _log($"Command '{command.Command ?? "(missing)"}' completed: {(reply.Ok ? "allowed" : "rejected")}.");
         var response = JsonSerializer.SerializeToUtf8Bytes(reply, JsonOptions);
@@ -119,7 +94,7 @@ public sealed class WebSocketConnection
     }
 
     private static async Task<byte[]?> ReceiveMessageAsync(
-        ClientWebSocket socket,
+        WebSocket socket,
         CancellationToken cancellationToken)
     {
         using var buffer = new MemoryStream();
