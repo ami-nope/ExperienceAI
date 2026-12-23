@@ -822,6 +822,68 @@ public sealed class NativeAutomationV3Tests
         }
     }
 
+    [Fact]
+    public void SpotifyPlayScoringFiltersSidebarQueueBottomBarAndStaleTrack()
+    {
+        var window = new System.Windows.Rect(0, 0, 1400, 900);
+
+        // Bottom player bar must be rejected even if the button name says Play.
+        Assert.Equal(0, Win32SpotifyPlaybackBackend.ScorePlayCandidate(
+            new SpotifyPlayCandidate("Play Starboy by The Weeknd", "", new System.Windows.Rect(680, 820, 40, 40), window),
+            "starboy", null, allowUnmatchedFallback: true));
+
+        // Left Library sidebar must be rejected.
+        Assert.Equal(0, Win32SpotifyPlaybackBackend.ScorePlayCandidate(
+            new SpotifyPlayCandidate("Play Starboy", "", new System.Windows.Rect(40, 300, 40, 40), window),
+            "starboy", null, allowUnmatchedFallback: true));
+
+        // Right Queue / Now Playing sidebar must be rejected.
+        Assert.Equal(0, Win32SpotifyPlaybackBackend.ScorePlayCandidate(
+            new SpotifyPlayCandidate("Play Starboy by The Weeknd", "", new System.Windows.Rect(1200, 300, 40, 40), window),
+            "starboy", null, allowUnmatchedFallback: true));
+
+        // Queue button must be rejected.
+        Assert.Equal(0, Win32SpotifyPlaybackBackend.ScorePlayCandidate(
+            new SpotifyPlayCandidate("Add to queue Starboy", "", new System.Windows.Rect(500, 300, 40, 40), window),
+            "starboy", null, allowUnmatchedFallback: true));
+
+        // Stale previous song must be rejected while searching for a new song.
+        Assert.Equal(0, Win32SpotifyPlaybackBackend.ScorePlayCandidate(
+            new SpotifyPlayCandidate("Play Blinding Lights by The Weeknd", "", new System.Windows.Rect(500, 300, 40, 40), window),
+            "starboy", "Blinding Lights", allowUnmatchedFallback: true));
+
+        // Matching center song row scores highest.
+        var exactRowScore = Win32SpotifyPlaybackBackend.ScorePlayCandidate(
+            new SpotifyPlayCandidate("Play Starboy by The Weeknd", "", new System.Windows.Rect(520, 320, 40, 40), window),
+            "starboy", "Blinding Lights", allowUnmatchedFallback: false);
+        var topResultScore = Win32SpotifyPlaybackBackend.ScorePlayCandidate(
+            new SpotifyPlayCandidate("Play", "Starboy Song The Weeknd", new System.Windows.Rect(420, 260, 48, 48), window),
+            "starboy", "Blinding Lights", allowUnmatchedFallback: false);
+        Assert.True(exactRowScore > 0);
+        Assert.True(topResultScore > 0);
+        Assert.True(exactRowScore > topResultScore);
+
+        // Unmatched song row is rejected early, allowed only after fallback window.
+        var unmatched = new SpotifyPlayCandidate("Play Other Song by Artist", "", new System.Windows.Rect(520, 320, 40, 40), window);
+        Assert.Equal(0, Win32SpotifyPlaybackBackend.ScorePlayCandidate(unmatched, "starboy", "Blinding Lights", allowUnmatchedFallback: false));
+        Assert.True(Win32SpotifyPlaybackBackend.ScorePlayCandidate(unmatched, "starboy", "Blinding Lights", allowUnmatchedFallback: true) > 0);
+    }
+
+    [Fact]
+    public void SpotifyTrackVerificationDetectsNewTrackAndRejectsStuckPreviousTrack()
+    {
+        var previous = new SpotifyTrackSnapshot("Blinding Lights", "The Weeknd", IsPlaying: true);
+        var stillOld = new SpotifyTrackSnapshot("Blinding Lights", "The Weeknd", IsPlaying: true);
+        var pausedNew = new SpotifyTrackSnapshot("Starboy", "The Weeknd", IsPlaying: false);
+        var playingNew = new SpotifyTrackSnapshot("Starboy", "The Weeknd", IsPlaying: true);
+        var playingDifferent = new SpotifyTrackSnapshot("Save Your Tears", "The Weeknd", IsPlaying: true);
+
+        Assert.False(Win32SpotifyPlaybackBackend.DidTrackSwitchToQuery(previous, stillOld, "starboy"));
+        Assert.False(Win32SpotifyPlaybackBackend.DidTrackSwitchToQuery(previous, pausedNew, "starboy"));
+        Assert.True(Win32SpotifyPlaybackBackend.DidTrackSwitchToQuery(previous, playingNew, "starboy"));
+        Assert.True(Win32SpotifyPlaybackBackend.DidTrackSwitchToQuery(previous, playingDifferent, "starboy"));
+    }
+
     private sealed class FakeScreenshotBackend : IScreenshotBackend
     {
         private static readonly byte[] FakePng = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0];

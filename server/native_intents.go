@@ -18,7 +18,8 @@ var (
 var nativeTypeIntent = regexp.MustCompile(`(?i)^(?:(?:hey|hi|yo|ok|okay|please|pls|kindly|can\s+you|could\s+you|would\s+you|will\s+you|just)[,\s]+)*type\s+(.+)$`)
 var nativeGenerateAndTypeIntent = regexp.MustCompile(`(?i)^generate\s+(.+?)\s+and\s+type(?:\s+(?:it|that|this))?(?:\s+out)?(?:\s+(?:in|into)\s+(?:the\s+)?([A-Za-z ]+))?[.!?]*$`)
 var nativeSpotifyPlayOpenIntent = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+spotify\s+and\s+play(?:\s+(.+))?$`)
-var nativeSpotifyPlayOnIntent = regexp.MustCompile(`(?i)^play\s+(.+?)\s+on\s+spotify$`)
+var nativeSpotifyPlayOnIntent = regexp.MustCompile(`(?i)^play\s+(.+?)\s+(?:on|in)\s+spotify$`)
+var nativeSpotifyPrefixPlayIntent = regexp.MustCompile(`(?i)^spotify\s+play\s+(.+)$`)
 var nativeLeadingPolite = regexp.MustCompile(`(?i)^(?:hey|hi|yo|ok|okay|jarvis|siri|experienceai|please|pls|kindly|can\s+you|could\s+you|would\s+you|will\s+you|can\s+u|could\s+u|i\s+want\s+you\s+to|i\s+need\s+you\s+to|just|go\s+ahead\s+and|help\s+me)(?:\s*,\s*|\s+)`)
 var nativeTrailingPolite = regexp.MustCompile(`(?i)(?:\s*,\s*|\s+)(?:please|pls|for\s+me|right\s+now|now|thanks|thank\s+you)$`)
 var nativeLaunchIntent = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+|my\s+)?(.+)$`)
@@ -306,6 +307,12 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 		return nativeCall("spotify_play", args), true
 	}
 	if matches := nativeSpotifyPlayOnIntent.FindStringSubmatch(text); len(matches) == 2 {
+		query := strings.TrimSpace(matches[1])
+		if query != "" && len(query) <= 512 {
+			return nativeCall("spotify_play", map[string]any{"query": query}), true
+		}
+	}
+	if matches := nativeSpotifyPrefixPlayIntent.FindStringSubmatch(text); len(matches) == 2 {
 		query := strings.TrimSpace(matches[1])
 		if query != "" && len(query) <= 512 {
 			return nativeCall("spotify_play", map[string]any{"query": query}), true

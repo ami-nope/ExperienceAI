@@ -9,6 +9,14 @@ using Windows.Media.Control;
 
 namespace ExperienceAI;
 
+internal sealed record SpotifyTrackSnapshot(string Title, string Artist, bool IsPlaying);
+
+internal sealed record SpotifyPlayCandidate(
+    string Name,
+    string ParentContext,
+    System.Windows.Rect Bounds,
+    System.Windows.Rect WindowBounds);
+
 internal interface ISpotifyPlaybackBackend
 {
     Task<bool> TryStartSearchPlaybackAsync(nint spotifyHwnd, string query, CancellationToken cancellationToken);
@@ -17,20 +25,86 @@ internal interface ISpotifyPlaybackBackend
 
 internal sealed class Win32SpotifyPlaybackBackend : ISpotifyPlaybackBackend
 {
-    public async Task<bool> TryStartSearchPlaybackAsync(nint spotifyHwnd, string query, CancellationToken cancellationToken)
+    private static readonly HashSet<string> QueryFillerWords = new(StringComparer.OrdinalIgnoreCase)
     {
-        var deadline = Stopwatch.GetTimestamp() + (long)(2.5 * Stopwatch.Frequency);
+        "by", "song", "track", "music", "the", "on", "in", "spotify", "play", "from", "and", "of", "to"
+    };
+
+    private static readonly string[] BlockedButtonTerms =
+    [
+        "add to queue", "queue", "play queue", "now playing", "play/pause", "pause",
+        "shuffle", "repeat", "connect", "previous", "next", "your library", "liked songs", "more options"
+    ];
+
+    public Task<bool> TryStartSearchPlaybackAsync(nint spotifyHwnd, string query, CancellationToken cancellationToken) =>
+        TryStartSearchPlaybackAsync(spotifyHwnd, query, beforeTrack: null, cancellationToken);
+
+    internal async Task<bool> TryStartSearchPlaybackAsync(
+        nint spotifyHwnd,
+        string query,
+        SpotifyTrackSnapshot? beforeTrack,
+        CancellationToken cancellationToken)
+    {
+        beforeTrack ??= await GetCurrentTrackAsync(cancellationToken).ConfigureAwait(false);
+
+        // Give Spotify a moment to begin navigating to the new search page before reading UIA.
+        await Task.Delay(350, cancellationToken).ConfigureAwait(false);
+
+        var startTimestamp = Stopwatch.GetTimestamp();
+        var deadline = startTimestamp + (long)(4.5 * Stopwatch.Frequency);
+        var attemptedCandidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         while (Stopwatch.GetTimestamp() < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (spotifyHwnd != 0 && TryInvokeFirstPlayButton(spotifyHwnd))
+            if (spotifyHwnd != 0)
             {
-                await Task.Delay(250, cancellationToken).ConfigureAwait(false);
-                return true;
+                var elapsedMs = (Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / Stopwatch.Frequency;
+                var allowFallback = elapsedMs >= 1500;
+                var best = FindBestPlayButton(spotifyHwnd, query, beforeTrack?.Title, allowFallback, attemptedCandidates);
+                if (best is not null)
+                {
+                    var key = $"{best.Candidate.Name}|{(int)best.Candidate.Bounds.Left}|{(int)best.Candidate.Bounds.Top}";
+                    attemptedCandidates.Add(key);
+
+                    var invoked = TryInvokeButton(best.Element);
+                    if (invoked && await WaitForTrackSwitchAsync(beforeTrack, query, 650, cancellationToken).ConfigureAwait(false))
+                        return true;
+
+                    // Spotify's CEF/React rows sometimes ignore UIA InvokePattern; fall back to a real click.
+                    if (TryClickButtonCenter(spotifyHwnd, best.Candidate.Bounds, cancellationToken) &&
+                        await WaitForTrackSwitchAsync(beforeTrack, query, 900, cancellationToken).ConfigureAwait(false))
+                        return true;
+                }
             }
             await Task.Delay(200, cancellationToken).ConfigureAwait(false);
         }
-        return await TryResumeSpotifyAsync(cancellationToken).ConfigureAwait(false);
+
+        // Never resume the previous song when a specific new song query was requested.
+        return false;
+    }
+
+    internal async Task<SpotifyTrackSnapshot?> GetCurrentTrackAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            var session = manager.GetSessions().FirstOrDefault(s =>
+                s.SourceAppUserModelId.Contains("Spotify", StringComparison.OrdinalIgnoreCase));
+            if (session is null)
+                return null;
+            var props = await session.TryGetMediaPropertiesAsync();
+            var status = session.GetPlaybackInfo().PlaybackStatus;
+            return new SpotifyTrackSnapshot(
+                props?.Title?.Trim() ?? string.Empty,
+                props?.Artist?.Trim() ?? string.Empty,
+                status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing);
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     public async Task<bool> TryResumeSpotifyAsync(CancellationToken cancellationToken)
@@ -54,35 +128,236 @@ internal sealed class Win32SpotifyPlaybackBackend : ISpotifyPlaybackBackend
         }
     }
 
-    private static bool TryInvokeFirstPlayButton(nint hwnd)
+    internal static string[] TokenizeQuery(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return [];
+        var raw = query.ToLowerInvariant().Split(
+            [' ', '\t', '-', '_', ',', '.', '(', ')', '[', ']', '"', '\'', '/', '&', ':'],
+            StringSplitOptions.RemoveEmptyEntries);
+        var tokens = new List<string>(raw.Length);
+        foreach (var token in raw)
+        {
+            if (token.Length >= 2 && !QueryFillerWords.Contains(token) && !tokens.Contains(token))
+                tokens.Add(token);
+        }
+        return tokens.ToArray();
+    }
+
+    internal static int ScorePlayCandidate(
+        SpotifyPlayCandidate candidate,
+        string query,
+        string? previousTitle,
+        bool allowUnmatchedFallback)
+    {
+        var bounds = candidate.Bounds;
+        if (bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0)
+            return 0;
+
+        var window = candidate.WindowBounds;
+        if (!window.IsEmpty && window.Width > 0 && window.Height > 0)
+        {
+            // Exclude bottom player transport bar.
+            var playerBarTop = window.Bottom - 115;
+            if (bounds.Bottom > playerBarTop || bounds.Top >= playerBarTop)
+                return 0;
+
+            // Exclude left Library sidebar.
+            var leftSidebarRight = window.Left + Math.Min(260, window.Width * 0.22);
+            if (bounds.Right < leftSidebarRight)
+                return 0;
+
+            // Exclude right Now Playing / Queue sidebar when window is wide enough to show it.
+            if (window.Width >= 900)
+            {
+                var rightSidebarLeft = window.Right - Math.Min(280, window.Width * 0.24);
+                if (bounds.Left > rightSidebarLeft)
+                    return 0;
+            }
+        }
+
+        var name = candidate.Name.Trim();
+        if (name.Length == 0)
+            return 0;
+
+        foreach (var blocked in BlockedButtonTerms)
+        {
+            if (name.Contains(blocked, StringComparison.OrdinalIgnoreCase))
+                return 0;
+        }
+
+        if (!string.Equals(name, "Play", StringComparison.OrdinalIgnoreCase) &&
+            !name.StartsWith("Play ", StringComparison.OrdinalIgnoreCase))
+            return 0;
+
+        var tokens = TokenizeQuery(query);
+        if (!string.IsNullOrWhiteSpace(previousTitle))
+        {
+            var prev = previousTitle.Trim();
+            var queryMatchesPrevious = prev.Length >= 2 &&
+                                       (query.Contains(prev, StringComparison.OrdinalIgnoreCase) ||
+                                        (tokens.Length > 0 && tokens.All(t => prev.Contains(t, StringComparison.OrdinalIgnoreCase))));
+            if (!queryMatchesPrevious && prev.Length >= 2 && name.Contains(prev, StringComparison.OrdinalIgnoreCase))
+                return 0;
+        }
+
+        var score = 0;
+        var nameMatches = 0;
+        var context = candidate.ParentContext ?? string.Empty;
+        foreach (var token in tokens)
+        {
+            if (name.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 40;
+                nameMatches++;
+            }
+            if (context.Contains(token, StringComparison.OrdinalIgnoreCase))
+                score += 25;
+        }
+
+        var isSongRow = name.StartsWith("Play ", StringComparison.OrdinalIgnoreCase) &&
+                        name.Contains(" by ", StringComparison.OrdinalIgnoreCase);
+        if (score > 0)
+        {
+            if (isSongRow)
+                score += 25;
+            if (tokens.Length > 0 && nameMatches == tokens.Length)
+                score += 20;
+            return score;
+        }
+
+        if (allowUnmatchedFallback && isSongRow)
+            return 10;
+
+        return 0;
+    }
+
+    internal static bool DidTrackSwitchToQuery(
+        SpotifyTrackSnapshot? before,
+        SpotifyTrackSnapshot? after,
+        string query)
+    {
+        if (after is null || !after.IsPlaying)
+            return false;
+
+        var combined = $"{after.Title} {after.Artist}".Trim();
+        var tokens = TokenizeQuery(query);
+        if (tokens.Length > 0 && tokens.Any(t => combined.Contains(t, StringComparison.OrdinalIgnoreCase)))
+            return true;
+        if (tokens.Length == 0 && !string.IsNullOrWhiteSpace(query) &&
+            combined.Contains(query.Trim(), StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (before is not null && !string.IsNullOrWhiteSpace(after.Title) &&
+            !string.Equals(before.Title, after.Title, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return false;
+    }
+
+    private async Task<bool> WaitForTrackSwitchAsync(
+        SpotifyTrackSnapshot? beforeTrack,
+        string query,
+        int timeoutMs,
+        CancellationToken cancellationToken)
+    {
+        var deadline = Stopwatch.GetTimestamp() + (long)(timeoutMs / 1000.0 * Stopwatch.Frequency);
+        while (Stopwatch.GetTimestamp() < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var current = await GetCurrentTrackAsync(cancellationToken).ConfigureAwait(false);
+            if (DidTrackSwitchToQuery(beforeTrack, current, query))
+                return true;
+            await Task.Delay(120, cancellationToken).ConfigureAwait(false);
+        }
+        return false;
+    }
+
+    private sealed record ScoredCandidate(AutomationElement Element, SpotifyPlayCandidate Candidate, int Score);
+
+    private static ScoredCandidate? FindBestPlayButton(
+        nint hwnd,
+        string query,
+        string? previousTitle,
+        bool allowUnmatchedFallback,
+        HashSet<string> excludedKeys)
     {
         try
         {
             var root = AutomationElement.FromHandle(hwnd);
-            if (root is null) return false;
+            if (root is null) return null;
+            var windowRect = root.Current.BoundingRectangle;
             var buttons = root.FindAll(TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+
+            ScoredCandidate? best = null;
             foreach (AutomationElement button in buttons)
             {
-                var current = button.Current;
-                if (!current.IsEnabled) continue;
-                var name = current.Name?.Trim() ?? string.Empty;
-                if (name.Length == 0) continue;
-                if (name.Contains("Play/Pause", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("Play Queue", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("Now Playing", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("Pause", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (string.Equals(name, "Play", StringComparison.OrdinalIgnoreCase) ||
-                    name.StartsWith("Play ", StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    if (button.TryGetCurrentPattern(InvokePattern.Pattern, out var patternObj) &&
-                        patternObj is InvokePattern invoke)
-                    {
-                        invoke.Invoke();
-                        return true;
-                    }
+                    var current = button.Current;
+                    if (!current.IsEnabled) continue;
+                    var name = current.Name?.Trim() ?? string.Empty;
+                    if (name.Length == 0) continue;
+                    var bounds = current.BoundingRectangle;
+                    var key = $"{name}|{(int)bounds.Left}|{(int)bounds.Top}";
+                    if (excludedKeys.Contains(key)) continue;
+
+                    var parentContext = ReadParentContext(button);
+                    var candidate = new SpotifyPlayCandidate(name, parentContext, bounds, windowRect);
+                    var score = ScorePlayCandidate(candidate, query, previousTitle, allowUnmatchedFallback);
+                    if (score > 0 && (best is null || score > best.Score))
+                        best = new ScoredCandidate(button, candidate, score);
                 }
+                catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
+                {
+                }
+            }
+            return best;
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
+        {
+        }
+        return null;
+    }
+
+    private static string ReadParentContext(AutomationElement element)
+    {
+        try
+        {
+            var parts = new List<string>(6);
+            var walker = TreeWalker.ControlViewWalker;
+            var parent = walker.GetParent(element);
+            for (var depth = 0; parent is not null && depth < 2; depth++)
+            {
+                if (!string.IsNullOrWhiteSpace(parent.Current.Name))
+                    parts.Add(parent.Current.Name.Trim());
+                var sibling = walker.GetFirstChild(parent);
+                for (var count = 0; sibling is not null && count < 6; count++)
+                {
+                    if (!string.IsNullOrWhiteSpace(sibling.Current.Name))
+                        parts.Add(sibling.Current.Name.Trim());
+                    sibling = walker.GetNextSibling(sibling);
+                }
+                parent = walker.GetParent(parent);
+            }
+            return string.Join(' ', parts);
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
+        {
+            return string.Empty;
+        }
+    }
+
+    private static bool TryInvokeButton(AutomationElement button)
+    {
+        try
+        {
+            if (button.TryGetCurrentPattern(InvokePattern.Pattern, out var patternObj) &&
+                patternObj is InvokePattern invoke)
+            {
+                invoke.Invoke();
+                return true;
             }
         }
         catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
@@ -90,6 +365,51 @@ internal sealed class Win32SpotifyPlaybackBackend : ISpotifyPlaybackBackend
         }
         return false;
     }
+
+    private static bool TryClickButtonCenter(nint hwnd, System.Windows.Rect bounds, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0)
+            return false;
+
+        var window = DesktopWindows.Read(hwnd);
+        if (window is null || !DesktopWindows.TryBringToForeground(window))
+            return false;
+
+        var x = (int)Math.Round(bounds.Left + bounds.Width / 2.0);
+        var y = (int)Math.Round(bounds.Top + bounds.Height / 2.0);
+        if (!SetCursorPos(x, y))
+            return false;
+
+        var down = new MouseInputEvent { Type = 0, Mouse = new MouseData { Flags = 0x0002 } };
+        var up = new MouseInputEvent { Type = 0, Mouse = new MouseData { Flags = 0x0004 } };
+        return SendInput(2, [down, up], Marshal.SizeOf<MouseInputEvent>()) == 2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInputEvent
+    {
+        public uint Type;
+        public MouseData Mouse;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseData
+    {
+        public int X;
+        public int Y;
+        public uint Data;
+        public uint Flags;
+        public uint Time;
+        public nuint ExtraInfo;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint count, MouseInputEvent[] inputs, int size);
 }
 
 internal sealed class NativeApplicationCapability(
@@ -280,6 +600,10 @@ internal sealed class NativeApplicationCapability(
                 WindowActivationMs: launch.WindowActivationMs);
         }
 
+        SpotifyTrackSnapshot? beforeTrack = null;
+        if (_usesLiveProcessStarter && _spotifyPlayback is Win32SpotifyPlaybackBackend liveBackend)
+            beforeTrack = await liveBackend.GetCurrentTrackAsync(cancellationToken).ConfigureAwait(false);
+
         try
         {
             var uri = "spotify:search:" + Uri.EscapeDataString(query);
@@ -304,11 +628,12 @@ internal sealed class NativeApplicationCapability(
             spotifyHwnd = activation.Window?.Root.Handle ?? 0;
         }
 
-        var playing = await _spotifyPlayback.TryStartSearchPlaybackAsync(spotifyHwnd, query, cancellationToken)
-            .ConfigureAwait(false);
+        var playing = _spotifyPlayback is Win32SpotifyPlaybackBackend win32Backend
+            ? await win32Backend.TryStartSearchPlaybackAsync(spotifyHwnd, query, beforeTrack, cancellationToken).ConfigureAwait(false)
+            : await _spotifyPlayback.TryStartSearchPlaybackAsync(spotifyHwnd, query, cancellationToken).ConfigureAwait(false);
         var message = playing
             ? $"Playing {query} on Spotify."
-            : $"Opened Spotify search for {query}.";
+            : $"Opened Spotify search for {query}; could not confirm playback started.";
         return new CommandReply(command.Id, true, message,
             Json(new { query, playing }),
             WindowActivationMs: activationMs);

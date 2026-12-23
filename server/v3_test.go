@@ -416,6 +416,8 @@ func TestV3SpotifyPlayAndDynamicAppLaunchRouting(t *testing.T) {
 	}{
 		{"open spotify and play blinding lights", "spotify_play", "query", "blinding lights"},
 		{"play starboy on spotify", "spotify_play", "query", "starboy"},
+		{"play starboy in spotify", "spotify_play", "query", "starboy"},
+		{"spotify play starboy", "spotify_play", "query", "starboy"},
 		{"open spotify and play", "spotify_play", "", ""},
 		{"open obsidian", "launch_application", "app", "obsidian"},
 	}
