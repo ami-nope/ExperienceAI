@@ -147,7 +147,7 @@ func TestSiriNativePersonalityUsesSanitizedContextWithoutTools(t *testing.T) {
 			t.Errorf("personality context was not safely sanitized: %#v", input)
 		}
 		calls.Add(1)
-		writeGeminiText(response, "Chrome is open. My tab count remains a cry for help.")
+		writeGeminiText(response, "Chrome is open, lock in bro.")
 	}))
 	defer provider.Close()
 
@@ -169,7 +169,7 @@ func TestSiriNativePersonalityUsesSanitizedContextWithoutTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	if response.Code != http.StatusOK || !result.OK || result.Model != cfg.model ||
-		result.Reply != "Chrome is open. My tab count remains a cry for help." ||
+		result.Reply != "Chrome is open, lock in bro." ||
 		calls.Load() != 1 || executions.Load() != 1 {
 		t.Fatalf("unexpected personalized native response: status=%d result=%#v model=%q calls=%d executions=%d",
 			response.Code, result, cfg.model, calls.Load(), executions.Load())
@@ -278,7 +278,7 @@ func TestSiriGeminiCommandUsesToolFreePersonalityPass(t *testing.T) {
 				!strings.Contains(rawPartText(payload.SystemInstruction.Parts[0]), "Humor intensity: 10/10") {
 				t.Errorf("personality settings missing from final pass: %#v", payload.SystemInstruction)
 			}
-			writeGeminiText(response, "Calculator is ready. Math has entered the chat.")
+			writeGeminiText(response, "Calc is up, lock in twin.")
 			return
 		}
 		if len(payload.Tools) == 0 || payload.GenerationConfig.MaxOutputTokens != siriMaxOutputTokens {
@@ -318,7 +318,7 @@ func TestSiriGeminiCommandUsesToolFreePersonalityPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	if response.Code != http.StatusOK || !result.OK || result.Model != "gemini-personality" ||
-		result.Reply != "Calculator is ready. Math has entered the chat." ||
+		result.Reply != "Calc is up, lock in twin." ||
 		calls.Load() != 3 || executions.Load() != 1 {
 		t.Fatalf("unexpected Gemini/personality workflow: status=%d result=%#v calls=%d executions=%d",
 			response.Code, result, calls.Load(), executions.Load())
@@ -376,6 +376,11 @@ func TestSiriPersonalityModesAndTemperature(t *testing.T) {
 		}
 		if !strings.Contains(instruction, "Mode: "+mode+". "+guidance) {
 			t.Fatalf("mode %q guidance missing from instruction: %q", mode, instruction)
+		}
+		for _, required := range []string{"7 words max", "6-7 meme", "Valorant memes", "gamer slang"} {
+			if !strings.Contains(instruction, required) {
+				t.Fatalf("mode %q instruction missing %q: %q", mode, required, instruction)
+			}
 		}
 	}
 
@@ -506,9 +511,45 @@ func TestSiriDetailedRequestUsesExpandedBudgetAndAllowsMultipleSentences(t *test
 	}
 	if normalResp.Code != http.StatusOK || !normalResult.OK ||
 		normalTokens != siriPersonalityMaxOutputTokens ||
-		normalResult.Reply != `She said "bet." Chrome is open.` {
+		normalResult.Reply != `She said "bet."` {
 		t.Fatalf("unexpected normal response: status=%d tokens=%d result=%#v",
 			normalResp.Code, normalTokens, normalResult)
+	}
+}
+
+func TestSiriPersonalityEnforcesOneLinerWordCap(t *testing.T) {
+	if got := limitSiriOneLiner(`She said "bet." Chrome is open. Extra sentence.`, siriPersonalityMaxWords); got != `She said "bet."` {
+		t.Fatalf("quoted multi-sentence reply not limited to one sentence: %q", got)
+	}
+	if got := limitSiriOneLiner("Chrome is open, no cap, lock in, six seven.", siriPersonalityMaxWords); got != "Chrome is open, no cap, lock in" {
+		t.Fatalf("over-length single sentence not trimmed to 7 words cleanly: %q", got)
+	}
+	if got := limitSiriOneLiner("Chrome is open, no cap, lock in\u2014 extra words.", siriPersonalityMaxWords); got != "Chrome is open, no cap, lock in" {
+		t.Fatalf("trailing em-dash not trimmed cleanly: %q", got)
+	}
+
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		writeGeminiText(response, "Chrome is open, no cap, lock in, six seven.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: true, Message: "Chrome opened."}, true, nil
+	}
+
+	response := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-one-liner-cap"}`)
+	var result siriResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || !result.OK || result.Reply != "Chrome is open, no cap, lock in" {
+		t.Fatalf("expected 7-word one-liner cap: status=%d result=%#v", response.Code, result)
 	}
 }
 
@@ -583,7 +624,7 @@ func TestSiriPersonalityHandlesLongSanitizedInputsWithinBudget(t *testing.T) {
 			t.Errorf("sanitized fields exceeded bounds: command=%d context=%d", len(input.Command), len(input.Context))
 		}
 		calls.Add(1)
-		writeGeminiText(response, "Search launched. Good luck down that rabbit hole.")
+		writeGeminiText(response, "Search launched, good luck down there.")
 	}))
 	defer provider.Close()
 
@@ -608,7 +649,7 @@ func TestSiriPersonalityHandlesLongSanitizedInputsWithinBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	if response.Code != http.StatusOK || !result.OK || calls.Load() != 1 ||
-		result.Reply != "Search launched. Good luck down that rabbit hole." || result.Model != cfg.model {
+		result.Reply != "Search launched, good luck down there." || result.Model != cfg.model {
 		t.Fatalf("unexpected long-input personality result: status=%d calls=%d result=%#v", response.Code, calls.Load(), result)
 	}
 }
