@@ -216,16 +216,22 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 	detailed := siriDetailedRequestPattern.MatchString(message)
 	if call, matched := deterministicNativeIntent(message); matched {
 		outcome := executeFunctionCall(ctx, b.siriDeviceID, call, b.aiExecutor)
+		succeeded := outcome.action.Outcome == "executed" && outcome.action.OK != nil && *outcome.action.OK
 		reply := conciseSiriActionReply(outcome.action)
 		if !detailed {
 			reply = limitSiriSentences(reply, 2)
 		}
 		model := "native-router"
-		if outcome.action.Outcome == "executed" && outcome.action.OK != nil && *outcome.action.OK {
+		personalizedOK := false
+		if succeeded {
 			if personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, reply, "confirmed_result", detailed, false); ok {
 				reply = personalized
 				model = usedModel
+				personalizedOK = true
 			}
+		}
+		if !personalizedOK && (!succeeded || !detailed) {
+			reply = limitSiriOneLiner(reply, siriPersonalityMaxWords)
 		}
 		return siriResponse{OK: outcome.action.OK != nil && *outcome.action.OK,
 			Reply: reply, Model: model, LatencyMS: time.Since(started).Milliseconds()}
@@ -237,9 +243,9 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 	case b.aiSemaphore <- struct{}{}:
 		defer func() { <-b.aiSemaphore }()
 	case <-ctx.Done():
-		return siriResponse{OK: false, Reply: "The request timed out. Please try again.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+		return siriResponse{OK: false, Reply: "Request timed out, please try again.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
 	default:
-		return siriResponse{OK: false, Reply: "AI service is busy. Please try again shortly.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+		return siriResponse{OK: false, Reply: "AI service is busy, try again.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
 	}
 	execMaxTokens := siriMaxOutputTokens
 	maxReplyBytes := siriMaxReplyBytes
@@ -252,18 +258,20 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		b.ai.model, execMaxTokens, siriExecutionInstruction(),
 	)
 	if err != nil {
-		reply := "I could not complete that request. Please try again."
+		reply := "Could not complete request, try again."
 		if isTimeoutError(err) || errors.Is(err, context.DeadlineExceeded) {
-			reply = "The request timed out. Please try again."
+			reply = "Request timed out, please try again."
 		}
 		return siriResponse{OK: false, Reply: reply, Model: run.model, LatencyMS: time.Since(started).Milliseconds()}
 	}
 	unconfirmed := hasUnconfirmedAction(run.actions) ||
 		(len(run.actions) == 0 && run.usage.ToolCallCount == 0 && requestsSupportedAction(message))
 	if unconfirmed {
-		run.reply = summarizeActions(run.actions)
-		if run.reply == "" {
-			run.reply = "I did not receive confirmation from the Windows agent, so I cannot say that action succeeded."
+		return siriResponse{
+			OK:        false,
+			Reply:     conciseSiriUnconfirmedReply(run.actions),
+			Model:     run.model,
+			LatencyMS: time.Since(started).Milliseconds(),
 		}
 	}
 	reply := strings.TrimSpace(run.reply)
@@ -274,7 +282,8 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		reply = limitSiriSentences(reply, 2)
 	}
 	model := run.model
-	if !unconfirmed && b.siriPersonality.enabled {
+	personalizedOK := false
+	if b.siriPersonality.enabled {
 		contextType := "assistant_answer"
 		groundedText := reply
 		if len(run.actions) > 0 {
@@ -284,13 +293,17 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		if personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, groundedText, contextType, detailed, true); ok {
 			reply = personalized
 			model = usedModel
+			personalizedOK = true
 		}
 	}
-	return siriResponse{OK: !unconfirmed, Reply: reply, Model: model, LatencyMS: time.Since(started).Milliseconds()}
+	if !personalizedOK && !detailed {
+		reply = limitSiriOneLiner(reply, siriPersonalityMaxWords)
+	}
+	return siriResponse{OK: true, Reply: reply, Model: model, LatencyMS: time.Since(started).Milliseconds()}
 }
 
 func siriExecutionInstruction() string {
-	return defaultGeminiSystemInstruction() + " For spoken Siri responses, use one or two concise sentences unless the user explicitly requests detail. Report pending local approvals, failures, and uncertain outcomes plainly; never claim an unconfirmed action succeeded."
+	return defaultGeminiSystemInstruction() + " For spoken Siri responses, keep normal replies to 6-7 words max unless the user explicitly requests detail. Report pending local approvals, failures, and uncertain outcomes plainly; never claim an unconfirmed action succeeded."
 }
 
 func (p siriPersonalityConfig) temperature() float64 {
@@ -519,19 +532,33 @@ func conciseSiriActionReply(action chatAction) string {
 		}
 		return "Done."
 	}
-	if action.Outcome == "not_executed" || strings.Contains(strings.ToLower(action.Result), "unavailable") {
-		return "Your PC is offline. The command was not run."
+	lower := strings.ToLower(action.Result)
+	if action.Outcome == "not_executed" || strings.Contains(lower, "unavailable") {
+		return "Your PC is offline, command not run."
 	}
 	if action.Outcome == "unknown" {
-		return "I could not confirm the result. Check your PC before trying again."
+		return "Action unconfirmed, please check your PC."
 	}
-	if strings.Contains(strings.ToLower(action.Result), "approval") || strings.Contains(strings.ToLower(action.Result), "pending") {
-		return "This action is waiting for approval on your PC."
+	if strings.Contains(lower, "did not approve") || strings.Contains(lower, "approval denied") {
+		return "Approval was denied on your PC."
+	}
+	if strings.Contains(lower, "approval") || strings.Contains(lower, "pending") {
+		return "Waiting for approval on your PC."
 	}
 	if text := strings.TrimSpace(action.Result); text != "" {
-		return truncateUTF8(text, 500)
+		return limitSiriOneLiner(truncateUTF8(text, 500), siriPersonalityMaxWords)
 	}
 	return "The action could not be completed."
+}
+
+func conciseSiriUnconfirmedReply(actions []chatAction) string {
+	for _, action := range actions {
+		if action.OK == nil || !*action.OK ||
+			(action.Outcome != "executed" && action.Outcome != "deduplicated") {
+			return limitSiriOneLiner(conciseSiriActionReply(action), siriPersonalityMaxWords)
+		}
+	}
+	return "Could not confirm action on PC."
 }
 
 func writeSiriResponse(response http.ResponseWriter, result siriResponse) {

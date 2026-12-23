@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -226,7 +227,8 @@ func TestSiriDoesNotRewritePendingNativeApproval(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if response.Code != http.StatusOK || result.OK || result.Reply != "This action is waiting for approval on your PC." || calls.Load() != 0 {
+	if response.Code != http.StatusOK || result.OK || result.Reply != "Waiting for approval on your PC." ||
+		len(strings.Fields(result.Reply)) > siriPersonalityMaxWords || calls.Load() != 0 {
 		t.Fatalf("pending approval was rewritten or misrepresented: status=%d result=%#v calls=%d", response.Code, result, calls.Load())
 	}
 }
@@ -252,9 +254,112 @@ func TestSiriDoesNotClaimActionWhenGeminiSkipsExecutionTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	if response.Code != http.StatusOK || result.OK ||
-		result.Reply != "I did not receive confirmation from the Windows agent, so I cannot say that action succeeded." ||
+		result.Reply != "Could not confirm action on PC." ||
+		len(strings.Fields(result.Reply)) > siriPersonalityMaxWords ||
 		result.Model != cfg.model || calls.Load() != 1 {
 		t.Fatalf("Siri claimed an unexecuted action: status=%d result=%#v calls=%d", response.Code, result, calls.Load())
+	}
+}
+
+func TestSiriFailedResponsesSkipPersonalityAndStayWithinSevenWords(t *testing.T) {
+	cases := []struct {
+		name      string
+		execReply commandReply
+		attempted bool
+		execErr   error
+		wantReply string
+	}{
+		{
+			name:      "long native failure",
+			execReply: commandReply{OK: false, Message: "The application executable could not be found anywhere on disk today."},
+			attempted: true,
+			wantReply: "The application executable could not be found",
+		},
+		{
+			name:      "native offline",
+			attempted: false,
+			execErr:   errors.New("device offline"),
+			wantReply: "Your PC is offline, command not run.",
+		},
+		{
+			name:      "native unknown",
+			attempted: true,
+			execErr:   errors.New("reply lost"),
+			wantReply: "Action unconfirmed, please check your PC.",
+		},
+		{
+			name:      "native approval denied",
+			execReply: commandReply{OK: false, Message: "The local user did not approve this audio-setting change."},
+			attempted: true,
+			wantReply: "Approval was denied on your PC.",
+		},
+	}
+	for i, tc := range cases {
+		var calls atomic.Int32
+		provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+			calls.Add(1)
+			writeGeminiText(response, "Should never run.")
+		}))
+		cfg := defaultAIConfig()
+		cfg.apiKey = "mock-google-key"
+		cfg.endpoint = provider.URL + "/v1beta"
+		b, server := newSiriHarness(t, cfg.apiKey)
+		b.ai = newGeminiClient(cfg)
+		b.aiConfig = cfg
+		b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+			return tc.execReply, tc.attempted, tc.execErr
+		}
+		reqBody := `{"message":"open chrome","request_id":"req-fail-` + string(rune('a'+i)) + `"}`
+		response := postSiri(server, b.siriToken, reqBody)
+		provider.Close()
+		var result siriResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if response.Code != http.StatusOK || result.OK || result.Reply != tc.wantReply ||
+			len(strings.Fields(result.Reply)) > siriPersonalityMaxWords || calls.Load() != 0 {
+			t.Fatalf("%s: status=%d result=%#v calls=%d", tc.name, response.Code, result, calls.Load())
+		}
+	}
+
+	var calls, personalityCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		if strings.Contains(request.URL.Path, "/models/gemini-personality:") {
+			personalityCalls.Add(1)
+			writeGeminiText(response, "Should never run.")
+			return
+		}
+		if calls.Load() == 1 {
+			_, _ = response.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"launch_application","args":{"app":"calculator"},"id":"launch-1"}}]}}]}`))
+			return
+		}
+		writeGeminiText(response, "Calculator failed to open because something went very wrong on your Windows PC.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.model = "gemini-execution"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.siriPersonality.model = "gemini-personality"
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: false, Message: "Calculator failed to launch because the Windows package is missing right now."}, true, nil
+	}
+
+	response := postSiri(server, b.siriToken, `{"message":"Please open Calculator for me.","request_id":"req-gemini-tool-fail"}`)
+	var result siriResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || result.OK || personalityCalls.Load() != 0 ||
+		result.Reply != "Calculator failed to launch because the Windows" ||
+		len(strings.Fields(result.Reply)) > siriPersonalityMaxWords || result.Model != "gemini-execution" {
+		t.Fatalf("gemini tool failure misrepresented or personalized: status=%d result=%#v personalityCalls=%d",
+			response.Code, result, personalityCalls.Load())
 	}
 }
 
