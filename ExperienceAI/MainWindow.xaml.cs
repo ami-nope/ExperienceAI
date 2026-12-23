@@ -93,9 +93,11 @@ public partial class MainWindow : Window
             _borderHoldTimer.Stop();
             _nativeActionActive = false;
             _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty), immediateHide: true);
-            UpdateTaskBorder();
+            if (_activeTask is { } activeTaskId && _visualGate.CancelTask(activeTaskId))
+                LogActivity("Active visual task cancelled from feedback overlay.");
             if (_dispatcher.CancelActiveNativeAction())
                 LogActivity("Active native action cancelled from feedback overlay.");
+            UpdateTaskBorder();
         };
         _desktop = _dispatcher.Desktop;
         _connection = new WebSocketConnection(
@@ -117,15 +119,28 @@ public partial class MainWindow : Window
             _activeTask = update.Active ? update.TaskId : null;
             UpdateTaskBorder();
             _diagnostics?.SetTask(_activeTask);
-            TaskStateText.Text = !update.Active ? "No active task" :
-                _visualGate.IsTaskPaused(update.TaskId) ? "Task paused" : "Active task";
+            var paused = update.Active && _visualGate.IsTaskPaused(update.TaskId);
+            var waiting = update.Active && _visualGate.WaitingForForeground(update.TaskId);
+            var stateLabel = !update.Active ? "No active task" :
+                waiting ? "Waiting for focus" :
+                paused ? "Task paused" : "Visual Autopilot";
+            TaskStateText.Text = stateLabel;
             TaskObjectiveText.Text = update.Active ? update.Objective : "No objective is running.";
             TaskProgressText.Text = update.Progress;
             TaskObjectiveText.ToolTip = update.Active ? update.Objective : null;
-            ResumeTaskButton.Visibility = update.Active &&
-                _visualGate.IsTaskPaused(update.TaskId) && !_visualGate.WaitingForForeground(update.TaskId)
+            ResumeTaskButton.Visibility = paused && !waiting
                 ? Visibility.Visible
                 : Visibility.Collapsed;
+            if (update.Active)
+            {
+                _borderHoldTimer.Stop();
+                var hudTarget = string.IsNullOrWhiteSpace(update.Progress) ? update.Objective : update.Progress;
+                _actionHud.UpdateStatus(new NativeActionStatus(true, stateLabel, hudTarget, update.TaskId));
+            }
+            else if (!_nativeActionActive)
+            {
+                _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty));
+            }
         });
         Loaded += (_, _) => UpdateMapMotion();
         IsVisibleChanged += (_, _) => UpdateMapMotion();

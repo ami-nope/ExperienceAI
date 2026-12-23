@@ -409,4 +409,25 @@ public sealed class VisualAutopilotGateTests
             "Message",
             "ControlType.Button"));
     }
+
+    [Fact]
+    public void VisualGateEmitsProgressWaitingPausedAndCancelUpdatesForHud()
+    {
+        var gate = new VisualAutopilotGate();
+        var updates = new List<VisualTaskUpdate>();
+        gate.TaskChanged += updates.Add;
+
+        Assert.True(gate.Enable());
+        var taskId = Guid.NewGuid().ToString("D");
+        Assert.True(gate.StartTask(taskId, "Operate UI", out var token));
+        Assert.True(gate.UpdateTask(taskId, "Revalidating workflow selector."));
+        Assert.True(gate.Pause(taskId, "Waiting for foreground."));
+        Assert.True(gate.WaitingForForeground(taskId));
+        Assert.True(gate.CancelTask(taskId));
+        Assert.True(token.IsCancellationRequested);
+
+        Assert.Contains(updates, u => u.Active && u.Progress == "Revalidating workflow selector.");
+        Assert.Contains(updates, u => u.Active && u.Progress == "Waiting for foreground.");
+        Assert.Contains(updates, u => !u.Active);
+    }
 }

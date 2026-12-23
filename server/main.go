@@ -85,11 +85,14 @@ type config struct {
 	logDir          string
 	maxLogBytes     int64
 	maxLogBackups   int
-	ai              aiConfig
-	siriEnabled     bool
-	siriToken       string
-	siriDeviceID    string
-	siriPersonality siriPersonalityConfig
+	ai               aiConfig
+	visualAI         visualAIConfig
+	dashboard        dashboardConfig
+	dataDir          string
+	siriEnabled      bool
+	siriToken        string
+	siriDeviceID     string
+	siriPersonality  siriPersonalityConfig
 }
 
 type commandRequest struct {
@@ -103,6 +106,7 @@ func loadConfig() (config, error) {
 		token:        os.Getenv("BRIDGE_TOKEN"),
 		apiToken:     os.Getenv("BRIDGE_API_TOKEN"),
 		logDir:       envOrDefault("BRIDGE_LOG_DIR", "./logs"),
+		dataDir:      envOrDefault("BRIDGE_DATA_DIR", "./data"),
 		siriToken:    os.Getenv("SIRI_API_TOKEN"),
 		siriDeviceID: os.Getenv("SIRI_DEFAULT_DEVICE_ID"),
 	}
@@ -134,6 +138,14 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("BRIDGE_LOG_BACKUPS must be an integer from 1 to 100")
 	}
 	cfg.ai, err = loadAIConfig()
+	if err != nil {
+		return config{}, err
+	}
+	cfg.visualAI, err = loadVisualAIConfig(cfg.ai.requestTimeout)
+	if err != nil {
+		return config{}, err
+	}
+	cfg.dashboard, err = loadDashboardConfig(cfg.token, cfg.apiToken, cfg.siriToken)
 	if err != nil {
 		return config{}, err
 	}
@@ -244,9 +256,15 @@ type bridge struct {
 	upgrader        websocket.Upgrader
 	sessions        map[string]*deviceSession
 	sessionsM       sync.RWMutex
-	ai              *geminiClient
-	aiConfig        aiConfig
-	aiSessions      *aiSessionStore
+	ai               *geminiClient
+	aiConfig         aiConfig
+	visualAICfg      visualAIConfig
+	terra            *terraClient
+	costLedger       *costLedger
+	workflows        *workflowStore
+	dashboardEnabled bool
+	dashboardToken   string
+	aiSessions       *aiSessionStore
 	aiSemaphore     chan struct{}
 	aiLimiter       *aiRateLimiter
 	aiExecutor      commandExecutor
@@ -298,6 +316,9 @@ func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg a
 		sessions:        make(map[string]*deviceSession),
 		ai:              newGeminiClient(aiCfg),
 		aiConfig:        aiCfg,
+		visualAICfg:     defaultVisualAIConfig(),
+		costLedger:      newCostLedger("", defaultVisualAIConfig()),
+		workflows:       newWorkflowStore(""),
 		aiSessions:      newAISessionStore(aiCfg.maxSessions, aiCfg.historyTurns, aiCfg.sessionTTL),
 		aiSemaphore:     make(chan struct{}, aiCfg.maxConcurrent),
 		aiLimiter:       newAIRateLimiter(aiCfg.requestsPerMinute),
@@ -319,10 +340,19 @@ func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg a
 
 func configuredBridge(cfg config, logger *jsonLineLogger) *bridge {
 	b := newBridgeWithConfig(cfg.token, cfg.apiToken, logger, cfg.ai)
+	b.visualAICfg = cfg.visualAI
+	if cfg.visualAI.terraEnabled() {
+		b.terra = newTerraClient(cfg.visualAI)
+	}
+	b.costLedger = newCostLedger(cfg.dataDir, cfg.visualAI)
+	b.workflows = newWorkflowStore(cfg.dataDir)
+	b.dashboardEnabled = cfg.dashboard.enabled
+	b.dashboardToken = cfg.dashboard.token
 	b.siriEnabled = cfg.siriEnabled
 	b.siriToken = cfg.siriToken
 	b.siriDeviceID = cfg.siriDeviceID
 	b.siriPersonality = cfg.siriPersonality
+	b.siriReplies = newSiriReplyPool(cfg.siriPersonality.refreshInterval)
 	return b
 }
 
@@ -330,13 +360,21 @@ func (b *bridge) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", b.health)
 	mux.HandleFunc("/ws", b.websocket)
+	mux.HandleFunc("GET /dashboard", b.dashboardPage)
+	mux.HandleFunc("GET /api/v1/dashboard/overview", b.dashboardOverview)
 	mux.HandleFunc("POST /api/v1/devices/{deviceID}/commands", b.apiCommand)
 	mux.HandleFunc("POST /api/v1/devices/{deviceID}/voice", b.voiceCommand)
 	mux.HandleFunc("POST /api/v1/chat", b.chat)
 	mux.HandleFunc("POST /api/v1/siri", b.siri)
 	mux.HandleFunc("POST /api/v1/tasks", b.startVisualTask)
+	mux.HandleFunc("GET /api/v1/tasks", b.listVisualTasks)
 	mux.HandleFunc("GET /api/v1/tasks/{taskID}", b.getVisualTask)
+	mux.HandleFunc("POST /api/v1/tasks/{taskID}/pause", b.pauseVisualTask)
+	mux.HandleFunc("POST /api/v1/tasks/{taskID}/resume", b.resumeVisualTask)
 	mux.HandleFunc("DELETE /api/v1/tasks/{taskID}", b.cancelVisualTask)
+	mux.HandleFunc("GET /api/v1/workflows", b.listWorkflows)
+	mux.HandleFunc("PATCH /api/v1/workflows/{workflowID}", b.updateWorkflow)
+	mux.HandleFunc("DELETE /api/v1/workflows/{workflowID}", b.deleteWorkflow)
 	return mux
 }
 

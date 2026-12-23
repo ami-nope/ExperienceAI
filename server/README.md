@@ -27,6 +27,20 @@ Use the first value for `BRIDGE_TOKEN` and enter it in the Windows app. Use the 
 | `SIRI_PERSONALITY_MODE` | `chaotic` | Reply style emphasis: `chaotic`, `flirty`, `savage`, `dry`, `villain`, `wholesome`, or `balanced` |
 | `SIRI_HUMOR_INTENSITY` | `10` | Personality humor intensity, from 1 to 10 |
 | `SIRI_PERSONALITY_MODEL` | `gemini-3.1-flash-lite` | Gemini model used only for the tool-free Siri personality pass |
+| `SIRI_FRESH_REPLY_PERCENT` | `20` | Percentage of dynamic non-cached replies generated fresh by Gemini (`0`–`100`) |
+| `SIRI_REPLY_CACHE_TTL_HOURS` | `4` | Interval for background refresh of the 5-word reply pool (`1`–`24`) |
+| `VISUAL_AI_PROVIDER` | `gemini` (`openai_compatible` when key set) | Visual AI backend: `gemini`, `openai_compatible`, or `aicredits` |
+| `VISUAL_AI_BASE_URL` | `https://api.aicredits.in/v1` | OpenAI Responses API gateway base URL |
+| `VISUAL_AI_API_KEY` | unset | Server-only AICredits/Terra bearer key (never exposed to clients or logs) |
+| `VISUAL_AI_MODEL` | `openai/gpt-6.1-terra` | Visual AI model ID |
+| `VISUAL_AI_REASONING_EFFORT` | `low` | Responses API reasoning effort (`none`, `minimal`, `low`, `medium`, `high`) |
+| `VISUAL_AI_USE_COMPUTER_TOOL` | `true` | Tries `computer_use_preview`; auto-falls back to typed visual tools on 400/422 |
+| `VISUAL_AI_STORE_RESPONSES` | `false` | Enables `store: true` + `previous_response_id` chaining when `true` |
+| `VISUAL_AI_DAILY_BUDGET_INR` | `50.0` | Daily Terra visual spending cap in INR |
+| `VISUAL_AI_TASK_BUDGET_INR` | `10.0` | Per-task Terra visual spending cap in INR |
+| `BRIDGE_DATA_DIR` | `./data` | Directory for lightweight `usage_ledger.json` and `workflows.json` persistence |
+| `DASHBOARD_ENABLED` | `false` | Enables `/dashboard` and `/api/v1/dashboard/overview` |
+| `DASHBOARD_TOKEN` | unset | Dedicated dashboard bearer token (≥32 chars, distinct from bridge/API/Siri tokens) |
 | `BRIDGE_LOG_DIR` | `./logs` | Directory for `bridge.jsonl` and rotated backups |
 | `BRIDGE_LOG_MAX_BYTES` | `10485760` | Maximum active log size before rotation; at least 1024 |
 | `BRIDGE_LOG_BACKUPS` | `5` | Number of retained rotated files, from 1 to 100 |

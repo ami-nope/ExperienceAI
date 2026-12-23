@@ -60,11 +60,15 @@ type visualTaskAction struct {
 type visualTaskStatus struct {
 	TaskID            string             `json:"task_id"`
 	Status            string             `json:"status"`
+	Provider          string             `json:"provider,omitempty"`
 	Objective         string             `json:"objective"`
 	Progress          string             `json:"progress"`
 	Reply             string             `json:"reply,omitempty"`
 	Error             string             `json:"error,omitempty"`
 	TerminationReason string             `json:"termination_reason,omitempty"`
+	EstimatedCostINR  float64            `json:"estimated_cost_inr,omitempty"`
+	WorkflowID        string             `json:"workflow_id,omitempty"`
+	Checkpoint        *taskCheckpoint    `json:"checkpoint,omitempty"`
 	Actions           []visualTaskAction `json:"actions"`
 	CreatedAt         time.Time          `json:"created_at"`
 	UpdatedAt         time.Time          `json:"updated_at"`
@@ -83,6 +87,8 @@ type visualTask struct {
 	fingerprint    string
 	cancel         context.CancelFunc
 	cancelNotified bool
+	paused         bool
+	resumeCh       chan struct{}
 	expiresAt      time.Time
 }
 
@@ -236,12 +242,122 @@ func (m *visualTaskManager) get(caller, id string) (*visualTask, error) {
 	return task, nil
 }
 
+func (m *visualTaskManager) getAny(id string) (*visualTask, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneLocked(time.Now())
+	task := m.tasks[id]
+	if task == nil {
+		return nil, errVisualTaskNotFound
+	}
+	return task, nil
+}
+
+func (m *visualTaskManager) listAll() []visualTaskStatus {
+	m.mu.Lock()
+	m.pruneLocked(time.Now())
+	items := make([]visualTaskStatus, 0, len(m.tasks))
+	for _, t := range m.tasks {
+		items = append(items, t.snapshot())
+	}
+	m.mu.Unlock()
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].UpdatedAt.After(items[j].UpdatedAt)
+	})
+	if len(items) > 40 {
+		items = items[:40]
+	}
+	return items
+}
+
 func (task *visualTask) snapshot() visualTaskStatus {
 	task.mu.RLock()
 	defer task.mu.RUnlock()
 	status := task.status
 	status.Actions = append([]visualTaskAction(nil), task.status.Actions...)
+	if task.status.Checkpoint != nil {
+		cp := *task.status.Checkpoint
+		cp.CompletedSteps = append([]string(nil), task.status.Checkpoint.CompletedSteps...)
+		status.Checkpoint = &cp
+	}
 	return status
+}
+
+func (task *visualTask) setProvider(provider string, now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	task.status.Provider = provider
+	task.status.UpdatedAt = now
+}
+
+func (task *visualTask) setWorkflowID(id string, now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	task.status.WorkflowID = id
+	task.status.UpdatedAt = now
+}
+
+func (task *visualTask) setCheckpoint(cp *taskCheckpoint, now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	copied := *cp
+	copied.CompletedSteps = append([]string(nil), cp.CompletedSteps...)
+	task.status.Checkpoint = &copied
+	task.status.UpdatedAt = now
+}
+
+func (task *visualTask) addCostINR(cost float64, now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	task.status.EstimatedCostINR += cost
+	task.status.UpdatedAt = now
+}
+
+func (task *visualTask) pause(now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.status.Status == "completed" || task.status.Status == "failed" || task.status.Status == "cancelled" {
+		return
+	}
+	if !task.paused {
+		task.paused = true
+		task.resumeCh = make(chan struct{})
+		task.status.Status = "paused"
+		task.status.Progress = "Paused by owner."
+		task.status.UpdatedAt = now
+	}
+}
+
+func (task *visualTask) resume(now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.paused {
+		task.paused = false
+		if task.resumeCh != nil {
+			close(task.resumeCh)
+			task.resumeCh = nil
+		}
+		task.status.Status = "running"
+		task.status.Progress = "Resumed."
+		task.status.UpdatedAt = now
+	}
+}
+
+func (task *visualTask) waitIfPaused(ctx context.Context) error {
+	for {
+		task.mu.RLock()
+		paused := task.paused
+		ch := task.resumeCh
+		task.mu.RUnlock()
+		if !paused || ch == nil {
+			return ctx.Err()
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func (task *visualTask) setStatus(status, progress string, now time.Time) {
@@ -333,8 +449,10 @@ func (b *bridge) startVisualTask(response http.ResponseWriter, request *http.Req
 	}
 	response.Header().Set("Cache-Control", "no-store")
 	if b.ai == nil || b.ai.apiKey == "" {
-		writeAPIError(response, http.StatusServiceUnavailable, "AI chat is not configured")
-		return
+		if b.terra == nil || !b.visualAICfg.terraEnabled() {
+			writeAPIError(response, http.StatusServiceUnavailable, "No visual AI provider is configured")
+			return
+		}
 	}
 	caller := callerFingerprint(b.apiToken)
 	if !b.aiLimiter.allow(caller, time.Now()) {
@@ -436,8 +554,7 @@ func (b *bridge) cancelVisualTask(response http.ResponseWriter, request *http.Re
 func (b *bridge) runVisualTask(task *visualTask) {
 	ctx, cancel := context.WithTimeout(task.ctx, b.aiConfig.visualTaskTimeout)
 	defer cancel()
-	status := task.snapshot()
-	task.setStatus("running", "Requesting local agent authorization.", time.Now())
+	task.setStatus("running", "Preparing hybrid visual task.", time.Now())
 
 	select {
 	case b.visualSem <- struct{}{}:
@@ -447,79 +564,7 @@ func (b *bridge) runVisualTask(task *visualTask) {
 		return
 	}
 
-	select {
-	case b.aiSemaphore <- struct{}{}:
-		defer func() { <-b.aiSemaphore }()
-	case <-ctx.Done():
-		b.finishVisualTask(task, "cancelled", "Task was cancelled before it started.", nil, ctx.Err())
-		return
-	}
-
-	startCommand := command{
-		Command: "visual_task_start", TaskID: status.TaskID,
-		Objective: status.Objective, Progress: "Preparing the desktop task.",
-	}
-	startReply, attempted, err := b.executeVisualCommand(ctx, task.deviceID, startCommand)
-	if err != nil || !startReply.OK {
-		outcome := "failed"
-		if err != nil {
-			outcome = "not_executed"
-			if attempted {
-				outcome = "unknown"
-			}
-		}
-		task.addAction(chatAction{
-			Name: "visual_task_start", Outcome: outcome,
-			Result: "The agent did not authorize Visual Autopilot locally.",
-		}, time.Now())
-		status := "failed"
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			status = "cancelled"
-		}
-		b.finishVisualTask(task, status, "Local Visual Autopilot authorization is required.", nil, err)
-		if attempted {
-			b.notifyVisualTaskEnd(task, "visual_task_cancel", "Task stopped before authorization completed.")
-		}
-		return
-	}
-
-	progress := func(name string) {
-		task.setStatus("running", "Executing "+name+".", time.Now())
-	}
-	execute := func(ctx context.Context, deviceID string, requested command) (commandReply, bool, error) {
-		requested.TaskID = status.TaskID
-		requested.Progress = "Executing " + requested.Command + "."
-		return b.executeVisualCommand(ctx, deviceID, requested)
-	}
-	recordInference := func(diagnostic visualInferenceDiagnostic) {
-		b.logVisualInference(task, diagnostic)
-	}
-	run, runErr := b.ai.runVisualTask(
-		ctx, status.Objective, task.deviceID, status.TaskID,
-		b.aiConfig.maxVisualCalls, b.aiConfig.maxVisualInputTokens,
-		b.aiConfig.maxVisualTotalTokens, b.aiConfig.maxVisualRequests,
-		execute, progress, task.addAction, recordInference,
-	)
-	if runErr != nil {
-		state := "failed"
-		progress := "Task stopped before confirmed completion."
-		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
-			state = "cancelled"
-		} else if errors.Is(runErr, errVisualAuthorizationLost) {
-			state = "cancelled"
-			progress = "Local Visual Autopilot was disabled."
-		}
-		b.finishVisualTask(task, state, progress, &run, runErr)
-		if !task.wasCancelNotified() {
-			b.notifyVisualTaskEnd(task, "visual_task_cancel", "Task stopped.")
-		}
-		return
-	}
-
-	reply := redactSensitiveText(run.reply)
-	b.notifyVisualTaskEnd(task, "visual_task_complete", reply)
-	task.finish("completed", "Task completed.", reply, "", "completed", run.model, run.usage, b.visualTasks.ttl, time.Now())
-	b.logVisualTask(task)
+	b.runHybridVisualTask(ctx, task)
 }
 
 func (b *bridge) finishVisualTask(task *visualTask, status, progress string, run *visualTaskRun, cause error) {
@@ -545,6 +590,10 @@ func visualTaskTerminationReason(task *visualTask, status string, cause error) s
 		return "owner_cancelled"
 	}
 	switch {
+	case errors.Is(cause, errVisualBudgetExhausted):
+		return "budget_exhausted"
+	case errors.Is(cause, errVisualCreditsExhausted):
+		return "credits_exhausted"
 	case errors.Is(cause, errVisualInputTokenBudget), errors.Is(cause, errVisualTotalTokenBudget):
 		return "token_budget_exhausted"
 	case errors.Is(cause, errVisualModelRequestBudget):
@@ -575,6 +624,10 @@ func sanitizeVisualTaskFailure(cause error) string {
 		return ""
 	}
 	switch {
+	case errors.Is(cause, errVisualBudgetExhausted):
+		return "Visual AI spending limit reached; native commands remain available."
+	case errors.Is(cause, errVisualCreditsExhausted):
+		return "AICredits balance is exhausted; native commands remain available."
 	case errors.Is(cause, errVisualInputTokenBudget):
 		return "The task reached its configured input-token budget."
 	case errors.Is(cause, errVisualTotalTokenBudget):

@@ -134,6 +134,16 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 			textContent("user", body.Message), textContent("model", replyText),
 		}})
 		b.aiSessions.cacheReply(entry, idempotencyKey, fingerprint, result, time.Now())
+		if b.costLedger != nil {
+			b.costLedger.RecordUsage(usageRecord{
+				Provider:  "native",
+				Model:     "native-router",
+				Event:     "chat_native",
+				RequestID: requestID,
+				LatencyMS: result.LatencyMS,
+				Outcome:   "ok",
+			})
+		}
 		b.logAIRequest(body.DeviceID, result, "native")
 		writeChatResponse(response, result)
 		return

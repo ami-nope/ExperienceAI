@@ -296,7 +296,48 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		}
 		res := siriResponse{OK: outcome.action.OK != nil && *outcome.action.OK,
 			Reply: reply, Model: model, LatencyMS: time.Since(started).Milliseconds()}
+		if b.costLedger != nil {
+			b.costLedger.RecordUsage(usageRecord{
+				Provider:  "native",
+				Model:     model,
+				Event:     "siri_native",
+				LatencyMS: res.LatencyMS,
+				Outcome:   "ok",
+			})
+		}
 		b.logSiriRequest(res, lat, "native")
+		return res
+	}
+	if needsVisualOrchestration(message) && ((b.terra != nil && b.visualAICfg.terraEnabled()) || (b.ai != nil && b.ai.apiKey != "")) {
+		if b.terra != nil && b.visualAICfg.terraEnabled() && b.costLedger != nil {
+			if err := b.costLedger.CanSpendVisual(0); err != nil {
+				msg := "Visual AI budget reached, try later."
+				if errors.Is(err, errVisualCreditsExhausted) {
+					msg = "Visual AI credits exhausted right now."
+				}
+				res := siriResponse{OK: false, Reply: msg, Model: "hybrid-router", LatencyMS: time.Since(started).Milliseconds()}
+				b.logSiriRequest(res, lat, "budget_blocked")
+				return res
+			}
+		}
+		taskReqID := "siri-" + siriFingerprint(message)[:16] + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		task, created, err := b.visualTasks.create(callerFingerprint(b.siriToken), b.siriDeviceID, taskReqID, message, time.Now())
+		if err != nil {
+			res := siriResponse{OK: false, Reply: "Could not queue visual task.", Model: "hybrid-router", LatencyMS: time.Since(started).Milliseconds()}
+			b.logSiriRequest(res, lat, "failed")
+			return res
+		}
+		if created {
+			if err := b.visualTasks.enqueue(task, b.runVisualTask); err != nil {
+				b.visualTasks.discard(task)
+				res := siriResponse{OK: false, Reply: "Visual task queue is full.", Model: "hybrid-router", LatencyMS: time.Since(started).Milliseconds()}
+				b.logSiriRequest(res, lat, "busy")
+				return res
+			}
+		}
+		// Acknowledge immediately and let the visual task execute independently of the Siri request.
+		res := siriResponse{OK: true, Reply: "Started visual task on your PC.", Model: "hybrid-router", LatencyMS: time.Since(started).Milliseconds()}
+		b.logSiriRequest(res, lat, "async_visual")
 		return res
 	}
 	if genPrompt, genApp, ok := parseGenerateAndTypeIntent(message); ok {
@@ -466,6 +507,18 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		reply = limitSiriOneLiner(reply, siriPersonalityMaxWords)
 	}
 	res := siriResponse{OK: true, Reply: reply, Model: model, LatencyMS: time.Since(started).Milliseconds()}
+	if b.costLedger != nil {
+		b.costLedger.RecordUsage(usageRecord{
+			Provider:        "gemini",
+			Model:           model,
+			Event:           "siri_gemini",
+			InputTokens:     run.usage.PromptTokens,
+			OutputTokens:    run.usage.CandidateTokens,
+			ReasoningTokens: run.usage.ThoughtsTokens,
+			LatencyMS:       res.LatencyMS,
+			Outcome:         "ok",
+		})
+	}
 	b.logSiriRequest(res, lat, "success")
 	return res
 }
