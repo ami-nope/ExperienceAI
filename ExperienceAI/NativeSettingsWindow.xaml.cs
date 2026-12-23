@@ -43,6 +43,7 @@ public partial class NativeSettingsWindow : Window
                 new ApplicationPathEditor(definition.Id, definition.DisplayName,
                     current.ApplicationPaths.GetValueOrDefault(definition.Id))));
         ApplicationList.ItemsSource = _applications;
+        ScreenshotFolderBox.Text = current.ScreenshotFolder;
         DocumentFolderBox.Text = current.DocumentFolder;
         RoutinesBox.Text = JsonSerializer.Serialize(current.Routines, new JsonSerializerOptions(JsonSerializerDefaults.Web)
         {
@@ -63,6 +64,19 @@ public partial class NativeSettingsWindow : Window
         };
         if (picker.ShowDialog() == Forms.DialogResult.OK)
             editor.ExecutablePath = picker.FileName;
+    }
+
+    private void BrowseScreenshotFolder_Click(object sender, RoutedEventArgs e)
+    {
+        using var picker = new Forms.FolderBrowserDialog
+        {
+            Description = "Choose the Downloads / screenshots folder for ExperienceAI.",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true,
+            SelectedPath = Directory.Exists(ScreenshotFolderBox.Text) ? ScreenshotFolderBox.Text : ""
+        };
+        if (picker.ShowDialog() == Forms.DialogResult.OK)
+            ScreenshotFolderBox.Text = picker.SelectedPath;
     }
 
     private void BrowseDocumentFolder_Click(object sender, RoutedEventArgs e)
@@ -94,6 +108,11 @@ public partial class NativeSettingsWindow : Window
                 applicationPaths.Add(editor.Id, fullPath);
             }
 
+            var screenshotFolder = string.IsNullOrWhiteSpace(ScreenshotFolderBox.Text)
+                ? NativeSettingsStore.DefaultScreenshotFolder
+                : Path.GetFullPath(ScreenshotFolderBox.Text.Trim());
+            if (!Directory.Exists(screenshotFolder))
+                Directory.CreateDirectory(screenshotFolder);
             var documentFolder = Path.GetFullPath(DocumentFolderBox.Text.Trim());
             if (!Directory.Exists(documentFolder))
                 throw new InvalidDataException("Choose an existing document folder.");
@@ -105,6 +124,7 @@ public partial class NativeSettingsWindow : Window
             {
                 ApplicationPaths = applicationPaths,
                 DocumentFolder = documentFolder,
+                ScreenshotFolder = screenshotFolder,
                 Routines = routines
             });
             DialogResult = true;

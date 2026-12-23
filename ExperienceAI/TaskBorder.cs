@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
@@ -49,7 +49,7 @@ internal sealed class TaskBorder : IDisposable
         foreach (var edge in _edges)
         {
             if (edge.Content is not FrameworkElement content) continue;
-            var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(300))
+            var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(320))
             {
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
             };
@@ -80,14 +80,17 @@ internal sealed class TaskBorder : IDisposable
         if (_mode == Mode.Off) return;
         try
         {
-            var depth = _mode == Mode.Orchestrating ? 26 : 18;
+            var depthDips = _mode == Mode.Orchestrating ? 48 : 24;
             foreach (var screen in Screen.AllScreens)
             {
                 var b = screen.Bounds;
-                AddEdge(new Rectangle(b.Left, b.Top, b.Width, depth), true, false);
-                AddEdge(new Rectangle(b.Left, b.Bottom - depth, b.Width, depth), true, true);
-                AddEdge(new Rectangle(b.Left, b.Top, depth, b.Height), false, false);
-                AddEdge(new Rectangle(b.Right - depth, b.Top, depth, b.Height), false, true);
+                var (scaleX, scaleY) = GetMonitorScale(b);
+                var depthX = Math.Max(16, (int)Math.Round(depthDips * scaleX));
+                var depthY = Math.Max(16, (int)Math.Round(depthDips * scaleY));
+                AddEdge(new Rectangle(b.Left, b.Top, b.Width, depthY), scaleX, scaleY, true, false);
+                AddEdge(new Rectangle(b.Left, b.Bottom - depthY, b.Width, depthY), scaleX, scaleY, true, true);
+                AddEdge(new Rectangle(b.Left, b.Top, depthX, b.Height), scaleX, scaleY, false, false);
+                AddEdge(new Rectangle(b.Right - depthX, b.Top, depthX, b.Height), scaleX, scaleY, false, true);
             }
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
@@ -99,7 +102,7 @@ internal sealed class TaskBorder : IDisposable
 
     internal event Action? Failed;
 
-    private void AddEdge(Rectangle bounds, bool horizontal, bool reverse)
+    private void AddEdge(Rectangle bounds, double scaleX, double scaleY, bool horizontal, bool reverse)
     {
         var along = horizontal ? new Point(1, 0) : new Point(0, 1);
         var inward = horizontal ? new Point(0, 1) : new Point(1, 0);
@@ -132,7 +135,7 @@ internal sealed class TaskBorder : IDisposable
         if (_mode is Mode.Active or Mode.Orchestrating && SystemParameters.ClientAreaAnimation)
         {
             var shift = new TranslateTransform();
-            var duration = _mode == Mode.Orchestrating ? 3.2 : 10.0;
+            var duration = _mode == Mode.Orchestrating ? 2.4 : 10.0;
             var motion = new DoubleAnimation(0, reverse ? 2 : -2, TimeSpan.FromSeconds(duration))
             {
                 RepeatBehavior = RepeatBehavior.Forever
@@ -149,52 +152,97 @@ internal sealed class TaskBorder : IDisposable
         };
         if (_mode == Mode.Orchestrating)
         {
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(250, 0, 0, 0), 0));
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(215, 0, 0, 0), .12));
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(92, 0, 0, 0), .35));
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 1));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(255, 0, 0, 0), 0.00));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(225, 0, 0, 0), 0.16));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(115, 0, 0, 0), 0.45));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 1.00));
         }
         else
         {
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(245, 0, 0, 0), 0));
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(205, 0, 0, 0), .10));
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(80, 0, 0, 0), .21));
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 1));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(245, 0, 0, 0), 0.00));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(205, 0, 0, 0), 0.12));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(85, 0, 0, 0), 0.28));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 1.00));
         }
 
+        var animateOrchestrating = _mode == Mode.Orchestrating && SystemParameters.ClientAreaAnimation;
         var borderContent = new System.Windows.Controls.Border
         {
             Background = spectrum,
             OpacityMask = fade,
-            Opacity = _mode == Mode.Orchestrating && SystemParameters.ClientAreaAnimation ? 0 : 1
+            Opacity = animateOrchestrating ? 0 : 1
         };
         var edge = new Window
         {
-            WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
-            AllowsTransparency = true, Background = System.Windows.Media.Brushes.Transparent,
-            ShowActivated = false, ShowInTaskbar = false, Focusable = false, IsHitTestVisible = false,
-            Width = 1, Height = 1, Topmost = true,
+            WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            AllowsTransparency = true,
+            Background = System.Windows.Media.Brushes.Transparent,
+            ShowActivated = false,
+            ShowInTaskbar = false,
+            Focusable = false,
+            IsHitTestVisible = false,
+            Topmost = true,
+            Left = bounds.X / scaleX,
+            Top = bounds.Y / scaleY,
+            Width = Math.Max(1, bounds.Width / scaleX),
+            Height = Math.Max(1, bounds.Height / scaleY),
             Content = borderContent
         };
         _edges.Add(edge);
         var hwnd = new WindowInteropHelper(edge).EnsureHandle();
         const int extendedStyle = -20;
         const int transparent = 0x20, toolWindow = 0x80, noActivate = 0x08000000;
-        var flags = GetWindowLong(hwnd, extendedStyle) | transparent | toolWindow | noActivate;
+        var required = transparent | toolWindow | noActivate;
+        var flags = GetWindowLong(hwnd, extendedStyle) | required;
         SetWindowLong(hwnd, extendedStyle, flags);
-        if ((GetWindowLong(hwnd, extendedStyle) & flags) != flags)
+        if ((GetWindowLong(hwnd, extendedStyle) & required) != required)
             throw new Win32Exception("Could not make the activity border click-through.");
         edge.Show();
         if (!SetWindowPos(hwnd, -1, bounds.X, bounds.Y, bounds.Width, bounds.Height, 0x0010))
             throw new Win32Exception(Marshal.GetLastWin32Error());
-        if (_mode == Mode.Orchestrating && SystemParameters.ClientAreaAnimation)
+
+        if (animateOrchestrating)
         {
-            borderContent.BeginAnimation(UIElement.OpacityProperty,
-                new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(220))
+            var fadeIn = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            var generation = _fadeGeneration;
+            fadeIn.Completed += (_, _) =>
+            {
+                if (_fadeGeneration != generation || _mode != Mode.Orchestrating) return;
+                var pulse = new DoubleAnimation(1.0, 0.80, TimeSpan.FromSeconds(1.1))
                 {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-                });
+                    AutoReverse = true,
+                    RepeatBehavior = RepeatBehavior.Forever,
+                    EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
+                };
+                Timeline.SetDesiredFrameRate(pulse, 24);
+                borderContent.BeginAnimation(UIElement.OpacityProperty, pulse);
+            };
+            borderContent.BeginAnimation(UIElement.OpacityProperty, fadeIn);
         }
+    }
+
+    private static (double ScaleX, double ScaleY) GetMonitorScale(Rectangle bounds)
+    {
+        try
+        {
+            var point = new NativePoint
+            {
+                X = bounds.Left + Math.Max(1, bounds.Width / 2),
+                Y = bounds.Top + Math.Max(1, bounds.Height / 2)
+            };
+            var monitor = MonitorFromPoint(point, 2); // MONITOR_DEFAULTTONEAREST
+            if (monitor != 0 && GetDpiForMonitor(monitor, 0, out var dpiX, out var dpiY) == 0 && dpiX > 0 && dpiY > 0)
+                return (dpiX / 96.0, dpiY / 96.0);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+        }
+        return (1.0, 1.0);
     }
 
     private static Color Rgb(int value) => Color.FromRgb((byte)(value >> 16), (byte)(value >> 8), (byte)value);
@@ -213,7 +261,16 @@ internal sealed class TaskBorder : IDisposable
         CloseEdges();
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(nint hwnd, int index);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongW")] private static extern int SetWindowLong(nint hwnd, int index, int value);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, int flags);
+    [DllImport("user32.dll")] private static extern nint MonitorFromPoint(NativePoint pt, uint flags);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(nint hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 }

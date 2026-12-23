@@ -11,6 +11,7 @@ internal sealed class NativeCapabilityRegistry
     private readonly NativeAudioCapability _audio;
     private readonly NativeDocumentCapability _documents;
     private readonly NativeMediaCapability _media = new();
+    private readonly NativeScreenshotCapability _screenshot;
     private readonly NativeSystemCapabilities _system;
 
     internal NativeCapabilityRegistry(
@@ -19,7 +20,9 @@ internal sealed class NativeCapabilityRegistry
         IProcessStarter? processStarter = null,
         IWindowBackend? windowBackend = null,
         IFocusedInputBackend? inputBackend = null,
-        ISpotifyPlaybackBackend? spotifyPlayback = null)
+        ISpotifyPlaybackBackend? spotifyPlayback = null,
+        IScreenshotBackend? screenshotBackend = null,
+        Func<string, bool>? executePowerAction = null)
     {
         _settings = settings;
         _windows = new NativeWindowManager(windowBackend);
@@ -29,7 +32,8 @@ internal sealed class NativeCapabilityRegistry
         _applications = new NativeApplicationCapability(catalog, settings, starter, approve, _windows, spotifyPlayback);
         _audio = new NativeAudioCapability(approve);
         _documents = new NativeDocumentCapability(settings, starter);
-        _system = new NativeSystemCapabilities(approve);
+        _screenshot = new NativeScreenshotCapability(settings, _windows, screenshotBackend);
+        _system = new NativeSystemCapabilities(approve, executePowerAction: executePowerAction);
     }
 
     internal Task<CommandReply?> DispatchAsync(RemoteCommand command, CancellationToken cancellationToken)
@@ -68,6 +72,7 @@ internal sealed class NativeCapabilityRegistry
             "document_action" => Wrap(_documents.ExecuteActionAsync(command, _windows, _textInput, cancellationToken)),
             "list_routines" => Task.FromResult<CommandReply?>(ListRoutines(command)),
             "run_routine" => Wrap(RunRoutineAsync(command, cancellationToken)),
+            "take_screenshot" => Wrap(_screenshot.CaptureAsync(command, cancellationToken)),
             "power_action" => Wrap(_system.PowerAsync(command, cancellationToken)),
             _ => null
         };

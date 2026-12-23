@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -31,6 +32,7 @@ internal sealed record NativeSettingsSnapshot
 {
     public Dictionary<string, string> ApplicationPaths { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public string DocumentFolder { get; init; } = NativeSettingsStore.DefaultDocumentFolder;
+    public string ScreenshotFolder { get; init; } = NativeSettingsStore.DefaultScreenshotFolder;
     public Dictionary<string, List<NativeRoutineStep>> Routines { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -39,12 +41,13 @@ internal sealed class NativeSettingsStore
     private const int MaxSettingsBytes = 64 * 1024;
     private const int MaxRoutines = 20;
     private const int MaxRoutineSteps = 10;
+    private static readonly Guid FolderIdDownloads = new("374DE290-123F-4565-9164-39C4925E467B");
     private static readonly Regex RoutineNamePattern = new("^[A-Za-z0-9 _-]{1,64}$", RegexOptions.Compiled);
     private static readonly HashSet<string> AllowedRoutineCommands = new(StringComparer.OrdinalIgnoreCase)
     {
         "launch_application", "manage_application", "window_action", "open_url", "search_web",
         "open_website", "spotify_search", "open_folder", "audio_control", "media_control",
-        "display_action", "browser_action", "keyboard_shortcut", "document_action"
+        "display_action", "browser_action", "keyboard_shortcut", "document_action", "take_screenshot"
     };
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -70,6 +73,28 @@ internal sealed class NativeSettingsStore
             if (string.IsNullOrWhiteSpace(documents))
                 documents = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             return Path.Combine(documents, "ExperienceAI");
+        }
+    }
+
+    internal static string DefaultScreenshotFolder
+    {
+        get
+        {
+            if (SHGetKnownFolderPath(FolderIdDownloads, 0, 0, out var ptr) == 0 && ptr != 0)
+            {
+                try
+                {
+                    var path = Marshal.PtrToStringUni(ptr);
+                    if (!string.IsNullOrWhiteSpace(path))
+                        return path;
+                }
+                finally
+                {
+                    Marshal.FreeCoTaskMem(ptr);
+                }
+            }
+            var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return Path.Combine(profile, "Downloads");
         }
     }
 
@@ -165,10 +190,15 @@ internal sealed class NativeSettingsStore
             }
         }
 
+        var screenshotFolder = string.IsNullOrWhiteSpace(settings.ScreenshotFolder)
+            ? DefaultScreenshotFolder
+            : ValidateLocalPath(settings.ScreenshotFolder);
+
         return new NativeSettingsSnapshot
         {
             ApplicationPaths = paths,
             DocumentFolder = ValidateLocalPath(settings.DocumentFolder),
+            ScreenshotFolder = screenshotFolder,
             Routines = routines
         };
     }
@@ -186,9 +216,13 @@ internal sealed class NativeSettingsStore
         {
             ApplicationPaths = new Dictionary<string, string>(settings.ApplicationPaths, StringComparer.OrdinalIgnoreCase),
             DocumentFolder = settings.DocumentFolder,
+            ScreenshotFolder = settings.ScreenshotFolder,
             Routines = settings.Routines.ToDictionary(
                 pair => pair.Key,
                 pair => new List<NativeRoutineStep>(pair.Value),
                 StringComparer.OrdinalIgnoreCase)
         };
+
+    [DllImport("shell32.dll")]
+    private static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid rfid, uint flags, nint token, out nint path);
 }

@@ -5,44 +5,123 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
-var nativeTypeIntent = regexp.MustCompile(`(?i)^type\s+(.+)$`)
+const maxNativeIntentCacheEntries = 512
+
+var (
+	nativeIntentCacheMu sync.RWMutex
+	nativeIntentCache   = make(map[string]geminiFunctionCall, 64)
+)
+
+var nativeTypeIntent = regexp.MustCompile(`(?i)^(?:(?:hey|hi|yo|ok|okay|please|pls|kindly|can\s+you|could\s+you|would\s+you|will\s+you|just)[,\s]+)*type\s+(.+)$`)
 var nativeGenerateAndTypeIntent = regexp.MustCompile(`(?i)^generate\s+(.+?)\s+and\s+type(?:\s+(?:it|that|this))?(?:\s+out)?(?:\s+(?:in|into)\s+(?:the\s+)?([A-Za-z ]+))?[.!?]*$`)
 var nativeSpotifyPlayOpenIntent = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+spotify\s+and\s+play(?:\s+(.+))?$`)
 var nativeSpotifyPlayOnIntent = regexp.MustCompile(`(?i)^play\s+(.+?)\s+on\s+spotify$`)
-var nativeLaunchIntent = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?(.+)$`)
-var nativeFolderIntent = regexp.MustCompile(`(?i)^open\s+(?:my\s+|the\s+)?(desktop|documents|downloads|pictures|music|videos|configured)\s+folder$`)
+var nativeLeadingPolite = regexp.MustCompile(`(?i)^(?:hey|hi|yo|ok|okay|jarvis|siri|experienceai|please|pls|kindly|can\s+you|could\s+you|would\s+you|will\s+you|can\s+u|could\s+u|i\s+want\s+you\s+to|i\s+need\s+you\s+to|just|go\s+ahead\s+and|help\s+me)(?:\s*,\s*|\s+)`)
+var nativeTrailingPolite = regexp.MustCompile(`(?i)(?:\s*,\s*|\s+)(?:please|pls|for\s+me|right\s+now|now|thanks|thank\s+you)$`)
+var nativeLaunchIntent = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+|my\s+)?(.+)$`)
+var nativeFolderIntent = regexp.MustCompile(`(?i)^open\s+(?:my\s+|the\s+)?(desktop|documents|downloads|pictures|music|videos|configured)(?:\s+folder)?$`)
 var nativeOpenDocIntent = regexp.MustCompile(`(?i)^open\s+document\s+(.+)$`)
+var nativeScreenshotAppIntent = regexp.MustCompile(`(?i)^(?:take\s+(?:a\s+)?)?(?:screenshot|screen\s*shot|capture)\s+(?:of\s+)?(?:the\s+|my\s+)?(.+)$`)
 var nativeSearchIntent = regexp.MustCompile(`(?i)^search\s+(google|youtube)\s+for\s+(.+)$`)
+var nativeSearchOnIntent = regexp.MustCompile(`(?i)^search\s+(?:for\s+)?(.+?)\s+on\s+(google|youtube)$`)
+var nativeGoogleQuickIntent = regexp.MustCompile(`(?i)^google\s+(.+)$`)
 var nativeSpotifySearchIntent = regexp.MustCompile(`(?i)^search\s+spotify\s+for\s+(.+)$`)
-var nativeVolumeIntent = regexp.MustCompile(`(?i)^set\s+(?:the\s+)?volume\s+to\s+(\d{1,3})%?$`)
-var nativeVolumeStepIntent = regexp.MustCompile(`(?i)^volume\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})%?)?$`)
-var nativeBrightnessSetIntent = regexp.MustCompile(`(?i)^(?:set\s+(?:the\s+)?(?:screen|display)?\s*brightness\s+to|brightness)\s+(\d{1,3})%?$`)
-var nativeBrightnessStepIntent = regexp.MustCompile(`(?i)^(?:brightness\s+(up|down)|(increase|decrease)\s+(?:the\s+)?(?:screen|display)?\s*brightness)(?:\s+(?:by\s+)?(\d{1,3})%?)?$`)
-var nativeAudioIntent = regexp.MustCompile(`(?i)^(mute|unmute)\s+(microphone|speakers?)$`)
-var nativeMediaIntent = regexp.MustCompile(`(?i)^(play|pause|next|previous)(?:\s+(?:track|song|music))?$`)
+var nativeVolumeIntent = regexp.MustCompile(`(?i)^(?:set\s+(?:the\s+)?volume\s+(?:to\s+)?|volume\s+)(\d{1,3})%?$`)
+var nativeVolumeStepIntent = regexp.MustCompile(`(?i)^(?:volume\s+(up|down)|(increase|raise|turn\s+up|decrease|lower|turn\s+down)\s+(?:the\s+)?volume)(?:\s+(?:by\s+)?(\d{1,3})%?)?$`)
+var nativeBrightnessSetIntent = regexp.MustCompile(`(?i)^(?:set\s+(?:the\s+)?(?:screen|display)?\s*brightness\s+(?:to\s+)?|(?:screen|display)?\s*brightness\s+)(\d{1,3})%?$`)
+var nativeBrightnessStepIntent = regexp.MustCompile(`(?i)^(?:brightness\s+(up|down)|(increase|raise|turn\s+up|decrease|lower|turn\s+down|dim|brighten)\s+(?:the\s+)?(?:(?:screen|display)\s+)?(?:brightness|screen|display)?)(?:\s+(?:by\s+)?(\d{1,3})%?)?$`)
+var nativeAudioIntent = regexp.MustCompile(`(?i)^(mute|unmute|toggle)\s+(?:my\s+|the\s+)?(mic|microphone|speakers?)$`)
+var nativeMediaIntent = regexp.MustCompile(`(?i)^(play|resume|pause|next|skip|previous|last)(?:\s+(?:the\s+)?(?:track|song|music))?$`)
 var nativeWindowOpIntent = regexp.MustCompile(`(?i)^(focus|switch\s+to|minimize|minimise|maximize|restore|close)\s+(?:the\s+)?(.+)$`)
 var nativeSnapAppIntent = regexp.MustCompile(`(?i)^snap\s+(?:the\s+)?(.+?)\s+(left|right|top|bottom|top[_\s]left|top[_\s]right|bottom[_\s]left|bottom[_\s]right|center)$`)
-var nativeSnapActiveIntent = regexp.MustCompile(`(?i)^snap\s+(left|right|top|bottom|top[_\s]left|top[_\s]right|bottom[_\s]left|bottom[_\s]right|center)$`)
+var nativeSnapActiveIntent = regexp.MustCompile(`(?i)^snap\s+(?:(?:the\s+)?window\s+)?(left|right|top|bottom|top[_\s]left|top[_\s]right|bottom[_\s]left|bottom[_\s]right|center)$`)
 var nativeSwitchTabIntent = regexp.MustCompile(`(?i)^switch\s+to\s+tab\s+([1-9])$`)
 var nativeRoutineIntent = regexp.MustCompile(`(?i)^(?:run|start)\s+routine\s+([A-Za-z0-9 _-]{1,64})$`)
+var nativeDriveSpaceIntent = regexp.MustCompile(`(?i)^(?:(?:check\s+|show\s+|get\s+)?free\s+space\s+on\s+(?:the\s+)?[a-z](?:\s*:)?(?:\s+drive)?|[a-z](?:\s*:)?\s+drive\s+(?:free\s+)?space)$`)
 
 var nativeApplicationPhrases = map[string]string{
 	"chrome": "chrome", "google chrome": "chrome",
-	"brave":   "brave",
-	"edge":    "edge", "microsoft edge": "edge",
+	"brave": "brave",
+	"edge":  "edge", "microsoft edge": "edge",
 	"firefox": "firefox", "mozilla firefox": "firefox",
 	"valorant":    "valorant",
 	"riot client": "riot_client",
 	"spotify":     "spotify",
 	"obs":         "obs", "obs studio": "obs",
 	"discord":     "discord",
-	"vs code":     "vscode", "visual studio code": "vscode",
+	"vs code":     "vscode", "vscode": "vscode", "visual studio code": "vscode",
 	"antigravity": "antigravity",
-	"word":        "word", "microsoft word": "word",
-	"notepad":     "notepad",
-	"calculator":  "calculator",
+	"word":        "word", "microsoft word": "word", "ms word": "word",
+	"notepad":    "notepad",
+	"calculator": "calculator", "calc": "calculator",
+}
+
+var nonAppTargets = map[string]bool{
+	"window": true, "this window": true, "active window": true,
+	"tab": true, "this tab": true, "current tab": true,
+	"pc": true, "computer": true, "laptop": true, "system": true,
+	"screen": true, "display": true, "desktop": true, "fullscreen": true, "full screen": true,
+	"music": true, "song": true, "track": true, "media": true,
+	"app": true, "application": true, "browser": true,
+	"it": true, "that": true, "this": true, "everything": true,
+}
+
+func clearNativeIntentCache() {
+	nativeIntentCacheMu.Lock()
+	nativeIntentCache = make(map[string]geminiFunctionCall, 64)
+	nativeIntentCacheMu.Unlock()
+}
+
+func cloneFunctionCall(call geminiFunctionCall) geminiFunctionCall {
+	cloned := geminiFunctionCall{Name: call.Name, ID: call.ID}
+	if call.Args != nil {
+		cloned.Args = make(map[string]json.RawMessage, len(call.Args))
+		for k, v := range call.Args {
+			copied := make(json.RawMessage, len(v))
+			copy(copied, v)
+			cloned.Args[k] = copied
+		}
+	}
+	return cloned
+}
+
+func shouldCacheIntent(call geminiFunctionCall) bool {
+	switch call.Name {
+	case "type_text", "search_web", "spotify_search", "open_url":
+		return false
+	case "spotify_play":
+		_, hasQuery := call.Args["query"]
+		return !hasQuery
+	case "document_action":
+		_, hasTitle := call.Args["title"]
+		return !hasTitle
+	default:
+		return true
+	}
+}
+
+func normalizeIntentText(raw string) string {
+	s := strings.TrimSpace(raw)
+	for i := 0; i < 6; i++ {
+		next := nativeLeadingPolite.ReplaceAllString(s, "")
+		if next == s {
+			break
+		}
+		s = strings.TrimSpace(next)
+	}
+	s = strings.TrimRight(s, ".!?,")
+	s = strings.TrimSpace(s)
+	for i := 0; i < 4; i++ {
+		next := nativeTrailingPolite.ReplaceAllString(s, "")
+		if next == s {
+			break
+		}
+		s = strings.TrimSpace(strings.TrimRight(next, ".!?,"))
+	}
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
@@ -51,7 +130,7 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 		return geminiFunctionCall{}, false
 	}
 
-	// Direct text input: anything starting with "type " types the exact text that follows.
+	// Direct text input: preserve exact payload after "type " (with optional polite prefix).
 	if matches := nativeTypeIntent.FindStringSubmatch(rawTrimmed); len(matches) == 2 {
 		payload := matches[1]
 		if len(payload) > 0 && len(payload) <= 4000 && !hasControlChar(payload) {
@@ -59,56 +138,115 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 		}
 	}
 
-	text := strings.TrimSpace(strings.TrimSuffix(rawTrimmed, "."))
+	text := normalizeIntentText(rawTrimmed)
+	if text == "" {
+		return geminiFunctionCall{}, false
+	}
 	lower := strings.ToLower(text)
 
+	nativeIntentCacheMu.RLock()
+	cached, found := nativeIntentCache[lower]
+	nativeIntentCacheMu.RUnlock()
+	if found {
+		return cloneFunctionCall(cached), true
+	}
+
+	call, matched := resolveNormalizedIntent(text, lower)
+	if matched && shouldCacheIntent(call) {
+		nativeIntentCacheMu.Lock()
+		if len(nativeIntentCache) >= maxNativeIntentCacheEntries {
+			nativeIntentCache = make(map[string]geminiFunctionCall, 64)
+		}
+		nativeIntentCache[lower] = cloneFunctionCall(call)
+		nativeIntentCacheMu.Unlock()
+	}
+	return call, matched
+}
+
+func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 	switch lower {
 	case "ping", "check connection":
 		return nativeCall("ping", map[string]any{}), true
-	case "status", "check status", "get status", "battery", "check battery", "cpu", "ram", "storage", "disk space":
+	case "status", "check status", "get status", "system status", "system stats", "system statistics",
+		"battery", "check battery", "battery percentage", "battery level", "battery status",
+		"cpu", "cpu usage", "check cpu", "check cpu usage", "what is my cpu usage", "what's my cpu usage",
+		"ram", "ram usage", "memory", "memory usage", "check ram", "check ram usage", "what is my ram usage", "what's my ram usage",
+		"storage", "disk space", "check storage", "free space", "how much free space", "how much storage",
+		"wifi status", "wi-fi status", "check wifi", "check wi-fi", "check wifi status", "check wi-fi status",
+		"connection speed", "internet speed", "network status", "check network", "check internet", "internet status":
 		return nativeCall("get_status", map[string]any{}), true
 	case "list windows", "show windows":
 		return nativeCall("window_action", map[string]any{"operation": "list"}), true
-	case "switch window", "next window":
+	case "maximize", "maximize window", "maximize this window":
+		return nativeCall("window_action", map[string]any{"operation": "maximize"}), true
+	case "minimize", "minimise", "minimize window", "minimise window", "minimize this window":
+		return nativeCall("window_action", map[string]any{"operation": "minimize"}), true
+	case "restore", "restore window", "restore this window":
+		return nativeCall("window_action", map[string]any{"operation": "restore"}), true
+	case "close window", "close this window", "close active window":
+		return nativeCall("window_action", map[string]any{"operation": "close"}), true
+	case "switch window", "switch windows", "next window":
 		return nativeCall("window_action", map[string]any{"operation": "switch", "direction": "next"}), true
 	case "previous window", "last window":
 		return nativeCall("window_action", map[string]any{"operation": "switch", "direction": "previous"}), true
-	case "copy", "cut", "paste", "undo", "redo", "save":
+	case "copy", "cut", "paste", "undo", "redo", "save", "find":
 		return nativeCall("keyboard_shortcut", map[string]any{"shortcut": lower}), true
 	case "select all":
 		return nativeCall("keyboard_shortcut", map[string]any{"shortcut": "select_all"}), true
-	case "new tab":
+	case "new tab", "open new tab", "open a new tab":
 		return nativeCall("browser_action", map[string]any{"operation": "new_tab"}), true
-	case "close tab":
+	case "close tab", "close this tab", "close current tab":
 		return nativeCall("browser_action", map[string]any{"operation": "close_tab"}), true
-	case "reopen tab":
+	case "reopen tab", "reopen closed tab":
 		return nativeCall("browser_action", map[string]any{"operation": "reopen_tab"}), true
 	case "next tab":
 		return nativeCall("browser_action", map[string]any{"operation": "next_tab"}), true
 	case "previous tab":
 		return nativeCall("browser_action", map[string]any{"operation": "previous_tab"}), true
-	case "refresh", "refresh page", "refresh tab":
+	case "refresh", "reload", "refresh page", "reload page", "refresh tab", "reload tab":
 		return nativeCall("browser_action", map[string]any{"operation": "refresh"}), true
-	case "go back":
+	case "go back", "back":
 		return nativeCall("browser_action", map[string]any{"operation": "back"}), true
-	case "go forward":
+	case "go forward", "forward":
 		return nativeCall("browser_action", map[string]any{"operation": "forward"}), true
-	case "mute":
+	case "mute", "mute audio", "mute sound":
 		return nativeCall("audio_control", map[string]any{"target": "speakers", "operation": "mute"}), true
-	case "unmute":
+	case "unmute", "unmute audio", "unmute sound":
 		return nativeCall("audio_control", map[string]any{"target": "speakers", "operation": "unmute"}), true
+	case "louder":
+		return nativeCall("audio_control", map[string]any{"target": "speakers", "operation": "volume_up"}), true
+	case "quieter", "softer":
+		return nativeCall("audio_control", map[string]any{"target": "speakers", "operation": "volume_down"}), true
+	case "check volume", "get volume", "what is my volume", "current volume":
+		return nativeCall("audio_control", map[string]any{"target": "speakers", "operation": "get"}), true
 	case "list documents", "show documents":
 		return nativeCall("document_action", map[string]any{"operation": "list", "folder": "configured"}), true
 	case "list routines", "show routines":
 		return nativeCall("list_routines", map[string]any{}), true
 	case "get brightness", "check brightness", "what is my brightness", "current brightness":
 		return nativeCall("display_action", map[string]any{"operation": "get_brightness", "display_index": 0}), true
-	case "brighter":
+	case "brighter", "brighten screen", "brighten the screen", "brighten display":
 		return nativeCall("display_action", map[string]any{"operation": "brightness_up", "display_index": 0}), true
-	case "dimmer":
+	case "dimmer", "dim screen", "dim the screen", "dim display":
 		return nativeCall("display_action", map[string]any{"operation": "brightness_down", "display_index": 0}), true
+	case "lock", "lock pc", "lock screen", "lock computer", "lock laptop":
+		return nativeCall("power_action", map[string]any{"operation": "lock"}), true
+	case "sleep", "sleep pc", "sleep computer", "put pc to sleep", "put computer to sleep", "go to sleep":
+		return nativeCall("power_action", map[string]any{"operation": "sleep"}), true
+	case "restart", "restart pc", "restart computer", "restart laptop", "reboot", "reboot pc", "reboot computer":
+		return nativeCall("power_action", map[string]any{"operation": "restart"}), true
+	case "shutdown", "shut down", "shutdown pc", "shut down pc", "shut down computer", "shutdown computer", "turn off pc", "turn off computer":
+		return nativeCall("power_action", map[string]any{"operation": "shutdown"}), true
+	case "screenshot", "take screenshot", "take a screenshot", "capture screen", "capture screenshot",
+		"take a fullscreen screenshot", "take fullscreen screenshot", "take full screenshot",
+		"fullscreen screenshot", "full screenshot", "screenshot screen", "screenshot my screen",
+		"take a screenshot of my screen", "take a screenshot of the screen":
+		return nativeCall("take_screenshot", map[string]any{}), true
 	}
 
+	if nativeDriveSpaceIntent.MatchString(text) {
+		return nativeCall("get_status", map[string]any{}), true
+	}
 	if matches := nativeSwitchTabIntent.FindStringSubmatch(text); len(matches) == 2 {
 		index, err := strconv.Atoi(matches[1])
 		if err == nil && index >= 1 && index <= 9 {
@@ -121,6 +259,7 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 			return nativeCall("run_routine", map[string]any{"target": name}), true
 		}
 	}
+	// Check folders before generic launch so "open downloads" routes to open_folder.
 	if matches := nativeFolderIntent.FindStringSubmatch(text); len(matches) == 2 {
 		return nativeCall("open_folder", map[string]any{"folder": strings.ToLower(matches[1]), "operation": "open"}), true
 	}
@@ -130,28 +269,33 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 			return nativeCall("document_action", map[string]any{"operation": "open", "title": title, "folder": "configured"}), true
 		}
 	}
+	if matches := nativeScreenshotAppIntent.FindStringSubmatch(text); len(matches) == 2 {
+		rawTarget := strings.TrimSpace(matches[1])
+		target := strings.ToLower(rawTarget)
+		if target == "screen" || target == "desktop" || target == "fullscreen" || target == "full screen" || target == "my screen" || target == "the screen" {
+			return nativeCall("take_screenshot", map[string]any{}), true
+		}
+		if app, exists := nativeApplicationPhrases[target]; exists {
+			return nativeCall("take_screenshot", map[string]any{"app": app}), true
+		}
+		if !nonAppTargets[target] && len(strings.Fields(rawTarget)) <= 3 && safeLaunchAppName(rawTarget) {
+			return nativeCall("take_screenshot", map[string]any{"app": rawTarget}), true
+		}
+	}
 	if matches := nativeSnapAppIntent.FindStringSubmatch(text); len(matches) == 3 {
-		appPhrase := strings.ToLower(strings.TrimSpace(matches[1]))
+		rawApp := strings.TrimSpace(matches[1])
+		appPhrase := strings.ToLower(rawApp)
+		pos := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(matches[2])), " ", "_")
 		if app, exists := nativeApplicationPhrases[appPhrase]; exists {
-			pos := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(matches[2])), " ", "_")
 			return nativeCall("window_action", map[string]any{"operation": "snap", "app": app, "position": pos}), true
+		}
+		if !nonAppTargets[appPhrase] && len(strings.Fields(rawApp)) <= 3 && safeLaunchAppName(rawApp) {
+			return nativeCall("window_action", map[string]any{"operation": "snap", "app": rawApp, "position": pos}), true
 		}
 	}
 	if matches := nativeSnapActiveIntent.FindStringSubmatch(text); len(matches) == 2 {
 		pos := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(matches[1])), " ", "_")
 		return nativeCall("window_action", map[string]any{"operation": "snap", "position": pos}), true
-	}
-	if matches := nativeWindowOpIntent.FindStringSubmatch(text); len(matches) == 3 {
-		op := strings.ToLower(strings.TrimSpace(matches[1]))
-		target := strings.ToLower(strings.TrimSpace(matches[2]))
-		if app, exists := nativeApplicationPhrases[target]; exists {
-			if strings.HasPrefix(op, "switch") {
-				op = "focus"
-			} else if op == "minimise" {
-				op = "minimize"
-			}
-			return nativeCall("window_action", map[string]any{"operation": op, "app": app}), true
-		}
 	}
 	if matches := nativeSpotifyPlayOpenIntent.FindStringSubmatch(text); len(matches) == 2 {
 		query := strings.TrimSpace(matches[1])
@@ -165,20 +309,6 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 		query := strings.TrimSpace(matches[1])
 		if query != "" && len(query) <= 512 {
 			return nativeCall("spotify_play", map[string]any{"query": query}), true
-		}
-	}
-	if matches := nativeLaunchIntent.FindStringSubmatch(text); len(matches) == 2 {
-		rawTarget := strings.TrimSpace(matches[1])
-		target := strings.ToLower(rawTarget)
-		if app, exists := nativeApplicationPhrases[target]; exists {
-			return nativeCall("launch_application", map[string]any{"app": app}), true
-		}
-		switch target {
-		case "google", "youtube", "twitch", "chatgpt":
-			return nativeCall("open_website", map[string]any{"target": target, "browser": "default"}), true
-		}
-		if !strings.Contains(target, " and ") && len(strings.Fields(rawTarget)) <= 3 && safeLaunchAppName(rawTarget) {
-			return nativeCall("launch_application", map[string]any{"app": rawTarget}), true
 		}
 	}
 	if matches := nativeSpotifySearchIntent.FindStringSubmatch(text); len(matches) == 2 {
@@ -195,6 +325,53 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 			}), true
 		}
 	}
+	if matches := nativeSearchOnIntent.FindStringSubmatch(text); len(matches) == 3 {
+		query := strings.TrimSpace(matches[1])
+		if query != "" && len(query) <= 512 {
+			return nativeCall("search_web", map[string]any{
+				"engine": strings.ToLower(matches[2]), "query": query, "browser": "default",
+			}), true
+		}
+	}
+	if matches := nativeGoogleQuickIntent.FindStringSubmatch(text); len(matches) == 2 {
+		query := strings.TrimSpace(matches[1])
+		if query != "" && len(query) <= 512 && strings.ToLower(query) != "chrome" {
+			return nativeCall("search_web", map[string]any{
+				"engine": "google", "query": query, "browser": "default",
+			}), true
+		}
+	}
+	if matches := nativeWindowOpIntent.FindStringSubmatch(text); len(matches) == 3 {
+		op := strings.ToLower(strings.TrimSpace(matches[1]))
+		rawTarget := strings.TrimSpace(matches[2])
+		target := strings.ToLower(rawTarget)
+		if strings.HasPrefix(op, "switch") {
+			op = "focus"
+		} else if op == "minimise" {
+			op = "minimize"
+		}
+		if app, exists := nativeApplicationPhrases[target]; exists {
+			return nativeCall("window_action", map[string]any{"operation": op, "app": app}), true
+		}
+		if !nonAppTargets[target] && len(strings.Fields(rawTarget)) <= 3 && safeLaunchAppName(rawTarget) {
+			return nativeCall("window_action", map[string]any{"operation": op, "app": rawTarget}), true
+		}
+	}
+	if matches := nativeLaunchIntent.FindStringSubmatch(text); len(matches) == 2 {
+		rawTarget := strings.TrimSpace(matches[1])
+		target := strings.ToLower(rawTarget)
+		if app, exists := nativeApplicationPhrases[target]; exists {
+			return nativeCall("launch_application", map[string]any{"app": app}), true
+		}
+		switch target {
+		case "google", "youtube", "twitch", "chatgpt":
+			return nativeCall("open_website", map[string]any{"target": target, "browser": "default"}), true
+		}
+		if !nonAppTargets[target] && !strings.Contains(target, " and ") &&
+			len(strings.Fields(rawTarget)) <= 3 && safeLaunchAppName(rawTarget) {
+			return nativeCall("launch_application", map[string]any{"app": rawTarget}), true
+		}
+	}
 	if matches := nativeBrightnessSetIntent.FindStringSubmatch(text); len(matches) == 2 {
 		value, err := strconv.Atoi(matches[1])
 		if err == nil && value <= 100 {
@@ -206,7 +383,8 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 	if matches := nativeBrightnessStepIntent.FindStringSubmatch(text); len(matches) == 4 {
 		dir := strings.ToLower(matches[1])
 		if dir == "" {
-			if strings.EqualFold(matches[2], "increase") {
+			verb := strings.ToLower(matches[2])
+			if verb == "increase" || verb == "raise" || strings.HasPrefix(verb, "turn up") || verb == "brighten" {
 				dir = "up"
 			} else {
 				dir = "down"
@@ -230,11 +408,19 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 			}), true
 		}
 	}
-	if matches := nativeVolumeStepIntent.FindStringSubmatch(text); len(matches) == 3 {
-		op := "volume_" + strings.ToLower(matches[1])
-		args := map[string]any{"target": "speakers", "operation": op}
-		if matches[2] != "" {
-			delta, err := strconv.Atoi(matches[2])
+	if matches := nativeVolumeStepIntent.FindStringSubmatch(text); len(matches) == 4 {
+		dir := strings.ToLower(matches[1])
+		if dir == "" {
+			verb := strings.ToLower(matches[2])
+			if verb == "increase" || verb == "raise" || strings.HasPrefix(verb, "turn up") {
+				dir = "up"
+			} else {
+				dir = "down"
+			}
+		}
+		args := map[string]any{"target": "speakers", "operation": "volume_" + dir}
+		if matches[3] != "" {
+			delta, err := strconv.Atoi(matches[3])
 			if err != nil || delta < 1 || delta > 100 {
 				return geminiFunctionCall{}, false
 			}
@@ -243,16 +429,30 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 		return nativeCall("audio_control", args), true
 	}
 	if matches := nativeAudioIntent.FindStringSubmatch(text); len(matches) == 3 {
+		op := strings.ToLower(matches[1])
+		if op == "toggle" {
+			op = "toggle_mute"
+		}
 		target := strings.ToLower(matches[2])
-		if target == "speaker" {
+		if target == "mic" {
+			target = "microphone"
+		} else if target == "speaker" {
 			target = "speakers"
 		}
 		return nativeCall("audio_control", map[string]any{
-			"target": target, "operation": strings.ToLower(matches[1]),
+			"target": target, "operation": op,
 		}), true
 	}
 	if matches := nativeMediaIntent.FindStringSubmatch(text); len(matches) == 2 {
 		operation := strings.ToLower(matches[1])
+		switch operation {
+		case "resume":
+			operation = "play"
+		case "skip":
+			operation = "next"
+		case "last":
+			operation = "previous"
+		}
 		return nativeCall("media_control", map[string]any{"operation": operation}), true
 	}
 	return geminiFunctionCall{}, false

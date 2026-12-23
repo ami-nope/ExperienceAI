@@ -152,15 +152,26 @@ internal sealed class NativeWindowManager(IWindowBackend? backend = null)
 
     private readonly IWindowBackend _backend = backend ?? new Win32WindowBackend();
 
+    internal bool IsMinimized(nint hwnd) => _backend.IsMinimized(hwnd);
+
     internal static bool MatchesApplication(DesktopWindow window, string app)
     {
-        var normalized = app.ToLowerInvariant();
+        var normalized = app.Trim().ToLowerInvariant();
         var definition = NativeApplicationCatalog.Definitions.FirstOrDefault(item =>
             string.Equals(item.Id, normalized, StringComparison.OrdinalIgnoreCase));
-        if (definition is null)
-            return false;
-
         var process = window.Content ?? window.Root;
+        if (definition is null)
+        {
+            if (string.IsNullOrWhiteSpace(normalized))
+                return false;
+            var compactTarget = normalized.Replace(" ", "").Replace("_", "").Replace("-", "");
+            var compactProc = (process.ProcessName ?? string.Empty).ToLowerInvariant().Replace(" ", "").Replace("_", "").Replace("-", "");
+            if (string.Equals(compactProc, compactTarget, StringComparison.OrdinalIgnoreCase) ||
+                (compactTarget.Length >= 3 && compactProc.Contains(compactTarget, StringComparison.OrdinalIgnoreCase)))
+                return true;
+            return window.Title.Contains(app.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+
         if (string.Equals(process.ProcessName, definition.ProcessName, StringComparison.OrdinalIgnoreCase))
             return true;
 
@@ -573,7 +584,7 @@ internal sealed class NativeWindowManager(IWindowBackend? backend = null)
     private DesktopWindow? ResolveTarget(RemoteCommand command, out string? error)
     {
         error = null;
-        if (!string.IsNullOrWhiteSpace(command.App) && !NativeApplicationCatalog.AppIds.Contains(command.App))
+        if (!string.IsNullOrWhiteSpace(command.App) && !NativeApplicationCatalog.IsSafeAppName(command.App))
         {
             error = "app must name a supported application.";
             return null;

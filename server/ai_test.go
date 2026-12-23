@@ -144,7 +144,7 @@ func TestChatFunctionCallingPreservesSignatureAndCallID(t *testing.T) {
 	}
 
 	response := harness.post(chatRequest{
-		Message: "Could you open Notepad for me?", SessionID: "signature-session", RequestID: "signature-request", DeviceID: testDeviceID,
+		Message: "I need to jot down a quick draft, bring up the right text editor.", SessionID: "signature-session", RequestID: "signature-request", DeviceID: testDeviceID,
 	}, testAPIToken)
 	if response.Code != http.StatusOK {
 		t.Fatalf("chat status=%d body=%s", response.Code, response.Body)
@@ -373,7 +373,7 @@ func TestChatDuplicateFunctionCallAndRequestRetryExecuteOnce(t *testing.T) {
 		return commandReply{OK: true, Message: "Started approved app: calculator."}, true, nil
 	}
 	body := chatRequest{
-		Message: "Could you start Calculator for me?", SessionID: "dedupe-session", RequestID: "dedupe-request", DeviceID: testDeviceID,
+		Message: "I want you to launch the app for doing math.", SessionID: "dedupe-session", RequestID: "dedupe-request", DeviceID: testDeviceID,
 	}
 	first := harness.post(body, testAPIToken)
 	second := harness.post(body, testAPIToken)

@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:ExperienceAI"
         ThemeMode="Dark" Title="ExperienceAI" Width="960" Height="802" MinWidth="640" MinHeight="480"
+        Icon="pack://application:,,,/ExperienceAI.ico"
         Background="#09141F" Foreground="#F2F1FA" FontFamily="Segoe UI" FontSize="14"
         UseLayoutRounding="True" WindowStartupLocation="CenterScreen" Closing="Window_Closing">
     <Window.Resources>
@@ -207,8 +208,8 @@
                                     <Path Data="M1,5 L4,8 L10,1" Stroke="#92DACE" StrokeThickness="1.4" Width="12" Height="10" Margin="0,2,7,0"/>
                                     <TextBlock Style="{StaticResource Note}" Text="No screenshots for ordinary native commands"/>
                                 </DockPanel>
-                                <TextBlock Style="{StaticResource Note}" Margin="0,8,0,0" Text="No shell or arbitrary command execution. Power actions require local approval."/>
-                                <Button x:Name="ConfigureNativeButton" Content="Configure app paths and document folder"
+                                <TextBlock Style="{StaticResource Note}" Margin="0,8,0,0" Text="No shell or arbitrary command execution. Shutdown and restart require local approval."/>
+                                <Button x:Name="ConfigureNativeButton" Content="Settings (apps, downloads &amp; documents)"
                                         Click="ConfigureNative_Click" Margin="0,11,0,0"
                                         Background="#192F40" BorderBrush="#345066" Foreground="#DAE9F6"/>
                                 <Button x:Name="EnableVisualButton" Content="Enable Visual Autopilot…" Click="EnableVisual_Click" Margin="0,11,0,0"/>

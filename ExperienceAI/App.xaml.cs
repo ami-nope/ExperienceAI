@@ -7,6 +7,7 @@ namespace ExperienceAI;
 public partial class App : System.Windows.Application
 {
     private Forms.NotifyIcon? _trayIcon;
+    private Icon? _customTrayIcon;
     private MainWindow? _mainWindow;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -23,14 +24,41 @@ public partial class App : System.Windows.Application
         menu.Items.Add("Emergency stop", null, (_, _) => _mainWindow?.EmergencyStopFromTray());
         menu.Items.Add("Exit", null, (_, _) => ExitApplication());
 
+        _customTrayIcon = LoadTrayIcon();
         _trayIcon = new Forms.NotifyIcon
         {
-            Icon = SystemIcons.Application,
+            Icon = _customTrayIcon ?? SystemIcons.Application,
             Text = "ExperienceAI",
             ContextMenuStrip = menu,
             Visible = true
         };
         _trayIcon.DoubleClick += (_, _) => ShowMainWindow();
+    }
+
+    private static Icon? LoadTrayIcon()
+    {
+        try
+        {
+            var resource = GetResourceStream(new Uri("pack://application:,,,/ExperienceAI.ico"));
+            if (resource?.Stream is { } stream)
+            {
+                using (stream)
+                    return new Icon(stream);
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            if (!string.IsNullOrEmpty(Environment.ProcessPath))
+                return Icon.ExtractAssociatedIcon(Environment.ProcessPath);
+        }
+        catch
+        {
+        }
+        return null;
     }
 
     protected override void OnExit(ExitEventArgs e)
@@ -40,6 +68,7 @@ public partial class App : System.Windows.Application
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
         }
+        _customTrayIcon?.Dispose();
 
         base.OnExit(e);
     }

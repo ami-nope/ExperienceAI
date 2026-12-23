@@ -139,6 +139,7 @@ internal static class ActivityEntryFormatter
             "document_action" => string.IsNullOrEmpty(op) ? "Document action" : $"Document ({op})",
             "list_routines" => "List routines",
             "run_routine" => string.IsNullOrWhiteSpace(command.Target) ? "Run routine" : $"Routine ({command.Target})",
+            "take_screenshot" => app is null ? "Fullscreen screenshot" : $"Screenshot ({app})",
             "power_action" => string.IsNullOrEmpty(op) ? "Power action" : $"Power ({op})",
             "native_action_cancel" => "Cancel native action",
             "visual_task_start" => "Visual task start",

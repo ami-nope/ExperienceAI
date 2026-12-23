@@ -146,6 +146,7 @@ public sealed class RestrictedCommandDispatcher
     private readonly object _activeNativeSync = new();
     private CancellationTokenSource? _activeNativeCts;
     private string? _activeNativeId;
+    private int _activeVisualCount;
 
     internal VisualDesktopController Desktop => _visualDesktop;
     public event Action<NativeActionStatus>? NativeActionChanged;
@@ -166,7 +167,9 @@ public sealed class RestrictedCommandDispatcher
         IProcessStarter? processStarter = null,
         IWindowBackend? windowBackend = null,
         IFocusedInputBackend? inputBackend = null,
-        ISpotifyPlaybackBackend? spotifyPlayback = null)
+        ISpotifyPlaybackBackend? spotifyPlayback = null,
+        IScreenshotBackend? screenshotBackend = null,
+        Func<string, bool>? executePowerAction = null)
     {
         _visualGate = visualGate ?? new VisualAutopilotGate();
         _log = log ?? (_ => { });
@@ -181,7 +184,9 @@ public sealed class RestrictedCommandDispatcher
             processStarter,
             windowBackend,
             inputBackend,
-            spotifyPlayback);
+            spotifyPlayback,
+            screenshotBackend,
+            executePowerAction);
     }
 
     public bool CancelActiveNativeAction(string? commandId = null)
@@ -241,7 +246,18 @@ public sealed class RestrictedCommandDispatcher
             case "get_status":
                 return await DispatchNativeAsync(command, cancellationToken);
             case "launch_approved_app":
-                return LaunchApprovedApp(command);
+            {
+                var (action, target) = DescribeNativeAction(command);
+                BeginVisualAction(action, target, command.Id!);
+                try
+                {
+                    return LaunchApprovedApp(command);
+                }
+                finally
+                {
+                    EndVisualAction();
+                }
+            }
             case "visual_task_start":
                 return StartVisualTask(command);
             case "visual_task_progress":
@@ -276,6 +292,21 @@ public sealed class RestrictedCommandDispatcher
         }
     }
 
+    private void BeginVisualAction(string action, string target, string commandId)
+    {
+        Interlocked.Increment(ref _activeVisualCount);
+        NativeActionChanged?.Invoke(new NativeActionStatus(true, action, target, commandId));
+    }
+
+    private void EndVisualAction()
+    {
+        if (Interlocked.Decrement(ref _activeVisualCount) <= 0)
+        {
+            Interlocked.Exchange(ref _activeVisualCount, 0);
+            NativeActionChanged?.Invoke(new NativeActionStatus(false, string.Empty, string.Empty));
+        }
+    }
+
     private async Task<CommandReply> DispatchNativeAsync(RemoteCommand command, CancellationToken cancellationToken)
     {
         var trackActive = !IsConcurrentReadOnlyCommand(command);
@@ -288,9 +319,9 @@ public sealed class RestrictedCommandDispatcher
                 _activeNativeCts = linked;
                 _activeNativeId = command.Id;
             }
-            var (action, target) = DescribeNativeAction(command);
-            NativeActionChanged?.Invoke(new NativeActionStatus(true, action, target, command.Id));
         }
+        var (action, target) = DescribeNativeAction(command);
+        BeginVisualAction(action, target, command.Id!);
 
         try
         {
@@ -327,8 +358,8 @@ public sealed class RestrictedCommandDispatcher
                         _activeNativeId = null;
                     }
                 }
-                NativeActionChanged?.Invoke(new NativeActionStatus(false, string.Empty, string.Empty));
             }
+            EndVisualAction();
         }
     }
 
@@ -337,8 +368,17 @@ public sealed class RestrictedCommandDispatcher
         var app = string.IsNullOrWhiteSpace(command.App) ? (command.WindowTitle ?? "Active window") : command.App;
         return command.Command?.ToLowerInvariant() switch
         {
-            "launch_application" => ($"Launching {command.App ?? "app"}", command.App ?? "Windows"),
+            "get_status" => ("Reading system stats", "Windows"),
+            "launch_approved_app" or "launch_application" => ($"Launching {command.App ?? "app"}", command.App ?? "Windows"),
             "manage_application" => ($"{command.Operation ?? "Managing"} {command.App ?? "app"}", app),
+            "list_applications" => ("Listing apps", "Windows"),
+            "list_audio_devices" => ("Listing audio devices", "Audio"),
+            "list_routines" => ("Listing routines", "ExperienceAI"),
+            "take_screenshot" => (string.IsNullOrWhiteSpace(command.App) && string.IsNullOrWhiteSpace(command.WindowTitle)
+                ? "Capturing screenshot"
+                : $"Capturing {app}", string.IsNullOrWhiteSpace(command.App) && string.IsNullOrWhiteSpace(command.WindowTitle)
+                ? "Fullscreen"
+                : app),
             "window_action" => (command.Operation?.ToLowerInvariant() == "snap"
                 ? $"Snapping window ({command.Position ?? "position"})"
                 : $"Window: {command.Operation ?? "action"}", app),

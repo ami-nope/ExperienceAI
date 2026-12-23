@@ -1,7 +1,8 @@
 <Window x:Class="ExperienceAI.NativeSettingsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Native capability settings" Width="760" Height="700" MinWidth="620" MinHeight="480"
+        Title="Native capability settings" Width="760" Height="760" MinWidth="620" MinHeight="520"
+        Icon="pack://application:,,,/ExperienceAI.ico"
         WindowStartupLocation="CenterOwner" Background="#09141F" Foreground="#F2F1FA"
         FontFamily="Segoe UI" FontSize="13">
     <Grid Margin="24">
@@ -9,6 +10,7 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -42,6 +44,16 @@
             </ListBox.ItemTemplate>
         </ListBox>
         <StackPanel Grid.Row="3" Margin="0,16,0,0">
+            <TextBlock Text="Downloads / screenshots folder" FontWeight="SemiBold"/>
+            <TextBlock Text="Fullscreen and app-wise screenshots are saved here as PNG and copied to your clipboard."
+                       Foreground="#A8BDCF" TextWrapping="Wrap" Margin="0,4,0,8"/>
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Content="Browse…" Padding="10,4" Margin="8,0,0,0"
+                        Click="BrowseScreenshotFolder_Click"/>
+                <TextBox x:Name="ScreenshotFolderBox" VerticalContentAlignment="Center"/>
+            </DockPanel>
+        </StackPanel>
+        <StackPanel Grid.Row="4" Margin="0,14,0,0">
             <TextBlock Text="Document folder" FontWeight="SemiBold"/>
             <TextBlock Text="New text and Word-compatible files are created here. Existing files are never overwritten."
                        Foreground="#A8BDCF" TextWrapping="Wrap" Margin="0,4,0,8"/>
@@ -51,7 +63,7 @@
                 <TextBox x:Name="DocumentFolderBox" VerticalContentAlignment="Center"/>
             </DockPanel>
         </StackPanel>
-        <StackPanel Grid.Row="4" Margin="0,14,0,0">
+        <StackPanel Grid.Row="5" Margin="0,14,0,0">
             <TextBlock Text="Routines (JSON)" FontWeight="SemiBold"/>
             <TextBlock Text="Map routine names to ordered safe native steps (max 20 routines, 10 steps each; power and visual actions are disallowed)."
                        Foreground="#A8BDCF" TextWrapping="Wrap" Margin="0,4,0,6"/>
@@ -59,7 +71,7 @@
                      HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"
                      Background="#112230" Foreground="#F2F1FA" BorderBrush="#283E50" CaretBrush="#F2F1FA"/>
         </StackPanel>
-        <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+        <StackPanel Grid.Row="6" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
             <Button Content="Cancel" Background="#203647" Foreground="#C2DFF6" Margin="0,0,8,0"
                     IsCancel="True" Padding="15,6"/>
             <Button Content="Save settings" IsDefault="True" Click="Save_Click" Padding="15,6"/>

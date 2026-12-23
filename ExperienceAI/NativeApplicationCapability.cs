@@ -186,10 +186,12 @@ internal sealed class NativeApplicationCapability(
 
     internal async Task<CommandReply> ManageAsync(RemoteCommand command, CancellationToken cancellationToken)
     {
-        var app = command.App?.ToLowerInvariant();
+        var app = command.App?.Trim();
         var operation = command.Operation?.ToLowerInvariant();
-        if (app is null || !NativeApplicationCatalog.AppIds.Contains(app))
+        if (string.IsNullOrWhiteSpace(app) || !NativeApplicationCatalog.IsSafeAppName(app))
             return Failure(command, "app must name a supported application.", "invalid_application");
+        if (NativeApplicationCatalog.AppIds.Contains(app))
+            app = app.ToLowerInvariant();
         if (operation is not ("focus" or "restore" or "minimize" or "minimise" or "maximize" or "close"))
             return Failure(command, "operation must be focus, restore, minimize, maximize, or close.", "invalid_application_operation");
 

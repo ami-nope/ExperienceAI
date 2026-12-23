@@ -656,6 +656,147 @@ public sealed class NativeAutomationV3Tests
         }
     }
 
+    [Fact]
+    public async Task ScreenshotFullscreenAndAppWiseSavePngAndCopyClipboard()
+    {
+        var root = Directory.CreateTempSubdirectory("experienceai-shot-");
+        try
+        {
+            var customFolder = Path.Combine(root.FullName, "Shots");
+            var settings = new NativeSettingsStore(root.FullName);
+            settings.Save(new NativeSettingsSnapshot { ScreenshotFolder = customFolder });
+
+            // Missing ScreenshotFolder in legacy JSON falls back to DefaultScreenshotFolder.
+            var legacyDir = Path.Combine(root.FullName, "legacy");
+            Directory.CreateDirectory(legacyDir);
+            File.WriteAllText(Path.Combine(legacyDir, "native-settings.json"), "{\"documentFolder\":\"" +
+                root.FullName.Replace("\\", "\\\\") + "\"}");
+            var legacySettings = new NativeSettingsStore(legacyDir);
+            Assert.Equal(NativeSettingsStore.DefaultScreenshotFolder, legacySettings.Current.ScreenshotFolder);
+
+            var chrome = MakeWindow(0x401, 4001, "chrome", "ExperienceAI - Google Chrome");
+            var winBackend = new FakeWindowBackend([chrome], new WindowBounds(0, 0, 1920, 1080));
+            var shotBackend = new FakeScreenshotBackend();
+            var dispatcher = new RestrictedCommandDispatcher(
+                null, (_, _) => Task.FromResult(false), _ => { }, settings, null, winBackend, new FakeFocusedInputBackend(), null, shotBackend);
+
+            var full1 = await dispatcher.DispatchAsync(new RemoteCommand { Id = "s-1", Command = "take_screenshot" }, CancellationToken.None);
+            Assert.True(full1.Ok, full1.Message);
+            var file1 = full1.Data!.Value.GetProperty("file_path").GetString()!;
+            Assert.True(File.Exists(file1));
+            Assert.Equal(customFolder, Path.GetDirectoryName(file1));
+            Assert.True(full1.Data!.Value.GetProperty("copied_to_clipboard").GetBoolean());
+            Assert.Equal(1, shotBackend.ClipboardCopies);
+
+            // Second rapid capture must never overwrite the first file.
+            var full2 = await dispatcher.DispatchAsync(new RemoteCommand { Id = "s-2", Command = "take_screenshot" }, CancellationToken.None);
+            Assert.True(full2.Ok, full2.Message);
+            var file2 = full2.Data!.Value.GetProperty("file_path").GetString()!;
+            Assert.NotEqual(file1, file2);
+            Assert.True(File.Exists(file2));
+
+            // App-wise capture activates Chrome and captures its window bounds.
+            var appReply = await dispatcher.DispatchAsync(new RemoteCommand { Id = "s-3", Command = "take_screenshot", App = "chrome" }, CancellationToken.None);
+            Assert.True(appReply.Ok, appReply.Message);
+            Assert.Equal("window", appReply.Data!.Value.GetProperty("mode").GetString());
+            Assert.Equal(chrome.Root.Handle, shotBackend.LastCapturedHwnd);
+            Assert.Equal(800, appReply.Data!.Value.GetProperty("width").GetInt32());
+            Assert.Equal(600, appReply.Data!.Value.GetProperty("height").GetInt32());
+
+            // Missing app returns window_unavailable.
+            var missing = await dispatcher.DispatchAsync(new RemoteCommand { Id = "s-4", Command = "take_screenshot", App = "obsidian" }, CancellationToken.None);
+            Assert.False(missing.Ok);
+            Assert.Equal("window_unavailable", missing.ErrorCode);
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task PowerOnlyRequiresApprovalForRestartAndShutdown()
+    {
+        var approvalPrompts = new List<string>();
+        var executed = new List<string>();
+        var system = new NativeSystemCapabilities(
+            (prompt, _) =>
+            {
+                approvalPrompts.Add(prompt);
+                return Task.FromResult(false);
+            },
+            executePowerAction: action =>
+            {
+                executed.Add(action);
+                return true;
+            });
+
+        var lockReply = await system.PowerAsync(new RemoteCommand { Id = "p-1", Command = "power_action", Operation = "lock" }, CancellationToken.None);
+        var sleepReply = await system.PowerAsync(new RemoteCommand { Id = "p-2", Command = "power_action", Operation = "sleep" }, CancellationToken.None);
+        Assert.True(lockReply.Ok, lockReply.Message);
+        Assert.True(sleepReply.Ok, sleepReply.Message);
+        Assert.Empty(approvalPrompts);
+        Assert.Equal(["lock", "sleep"], executed);
+
+        var restartReply = await system.PowerAsync(new RemoteCommand { Id = "p-3", Command = "power_action", Operation = "restart" }, CancellationToken.None);
+        var shutdownReply = await system.PowerAsync(new RemoteCommand { Id = "p-4", Command = "power_action", Operation = "shutdown" }, CancellationToken.None);
+        Assert.False(restartReply.Ok);
+        Assert.Equal("local_approval_denied", restartReply.ErrorCode);
+        Assert.False(shutdownReply.Ok);
+        Assert.Equal("local_approval_denied", shutdownReply.ErrorCode);
+        Assert.Equal(2, approvalPrompts.Count);
+        Assert.Equal(["lock", "sleep"], executed);
+    }
+
+    [Fact]
+    public async Task DispatcherEmitsAnimationStatusForStatusAndMutatingButNotPing()
+    {
+        var root = Directory.CreateTempSubdirectory("experienceai-anim-");
+        try
+        {
+            var settings = new NativeSettingsStore(root.FullName);
+            var statuses = new List<NativeActionStatus>();
+            var dispatcher = new RestrictedCommandDispatcher(null, (_, _) => Task.FromResult(false), _ => { }, settings);
+            dispatcher.NativeActionChanged += statuses.Add;
+
+            var ping = await dispatcher.DispatchAsync(new RemoteCommand { Id = "a-ping", Command = "ping" }, CancellationToken.None);
+            Assert.True(ping.Ok);
+            Assert.Empty(statuses);
+
+            var status = await dispatcher.DispatchAsync(new RemoteCommand { Id = "a-status", Command = "get_status" }, CancellationToken.None);
+            Assert.True(status.Ok, status.Message);
+            Assert.Contains(statuses, s => s.Active && s.CommandId == "a-status");
+            Assert.Contains(statuses, s => !s.Active);
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    private sealed class FakeScreenshotBackend : IScreenshotBackend
+    {
+        private static readonly byte[] FakePng = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0];
+        public nint LastCapturedHwnd { get; private set; }
+        public int ClipboardCopies { get; private set; }
+
+        public WindowBounds GetFullscreenBounds() => new(0, 0, 1920, 1080);
+
+        public WindowBounds GetWindowCaptureBounds(nint hwnd)
+        {
+            LastCapturedHwnd = hwnd;
+            return new WindowBounds(100, 100, 800, 600);
+        }
+
+        public byte[] CaptureRegionPng(WindowBounds bounds) => FakePng;
+
+        public bool CopyPngToClipboard(byte[] pngBytes)
+        {
+            ClipboardCopies++;
+            return true;
+        }
+    }
+
     private sealed class FakeWindowBackend(List<DesktopWindow> windows, WindowBounds workArea) : IWindowBackend
     {
         private readonly Dictionary<nint, WindowBounds> _bounds = windows.ToDictionary(w => w.Root.Handle, _ => new WindowBounds(100, 100, 800, 600));

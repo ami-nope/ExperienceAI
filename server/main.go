@@ -726,14 +726,14 @@ func validCommand(requested command) bool {
 	case "launch_application":
 		return safeLaunchAppName(requested.App)
 	case "manage_application":
-		return nativeApps[strings.ToLower(requested.App)] &&
+		return safeLaunchAppName(requested.App) &&
 			oneOf(strings.ToLower(requested.Operation), "focus", "restore", "minimize", "minimise", "maximize", "close")
 	case "window_action":
 		op := strings.ToLower(requested.Operation)
 		if !oneOf(op, "list", "focus", "restore", "minimize", "minimise", "maximize", "close", "resize", "snap", "switch") {
 			return false
 		}
-		if requested.App != "" && !nativeApps[strings.ToLower(requested.App)] {
+		if requested.App != "" && !safeLaunchAppName(requested.App) {
 			return false
 		}
 		if op == "resize" {
@@ -854,6 +854,8 @@ func validCommand(requested command) bool {
 		return oneOf(strings.ToLower(requested.Folder), "desktop", "documents", "downloads",
 			"pictures", "music", "videos", "configured") &&
 			oneOf(strings.ToLower(requested.Operation), "", "open", "list")
+	case "take_screenshot":
+		return (requested.App == "" || safeLaunchAppName(requested.App)) && len(requested.WindowTitle) <= 256
 	case "power_action":
 		return oneOf(strings.ToLower(requested.Operation), "lock", "sleep", "restart", "shutdown")
 	default:

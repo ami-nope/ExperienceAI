@@ -358,9 +358,46 @@ internal sealed class NativeDisplayBrightnessController(
 {
     private const int VerificationTolerance = 2;
 
+    private static readonly TimeSpan DisplayCacheTtl = TimeSpan.FromSeconds(5);
     private readonly IDisplayEnumerator _displays = displayEnumerator ?? new Win32DisplayEnumerator();
     private readonly IWmiBrightnessBackend _wmi = wmiBackend ?? new Win32WmiBrightnessBackend();
     private readonly IDdcCiBrightnessBackend _ddcCi = ddcCiBackend ?? new Win32DdcCiBrightnessBackend();
+    private readonly object _cacheSync = new();
+    private DateTimeOffset _cacheExpires;
+    private IReadOnlyList<DisplayHardwareInfo>? _cachedDisplays;
+    private IReadOnlyList<WmiMonitorInfo>? _cachedWmiMonitors;
+
+    private (IReadOnlyList<DisplayHardwareInfo> Displays, IReadOnlyList<WmiMonitorInfo> WmiMonitors) GetHardwareSnapshot(bool forceRefresh = false)
+    {
+        lock (_cacheSync)
+        {
+            if (!forceRefresh && _cachedDisplays is not null && _cachedWmiMonitors is not null &&
+                DateTimeOffset.UtcNow < _cacheExpires)
+            {
+                return (_cachedDisplays, _cachedWmiMonitors);
+            }
+        }
+
+        var displays = _displays.EnumerateDisplays();
+        var wmiMonitors = _wmi.ListActiveMonitors();
+        lock (_cacheSync)
+        {
+            _cachedDisplays = displays;
+            _cachedWmiMonitors = wmiMonitors;
+            _cacheExpires = DateTimeOffset.UtcNow + DisplayCacheTtl;
+        }
+        return (displays, wmiMonitors);
+    }
+
+    private void InvalidateHardwareCache()
+    {
+        lock (_cacheSync)
+        {
+            _cacheExpires = DateTimeOffset.MinValue;
+            _cachedDisplays = null;
+            _cachedWmiMonitors = null;
+        }
+    }
 
     internal static string NormalizeDisplayId(string? raw)
     {
@@ -422,18 +459,19 @@ internal sealed class NativeDisplayBrightnessController(
 
     internal IReadOnlyList<ResolvedDisplayInfo> ListDisplays()
     {
-        var displays = _displays.EnumerateDisplays();
-        var wmiMonitors = _wmi.ListActiveMonitors();
+        var (displays, wmiMonitors) = GetHardwareSnapshot(forceRefresh: true);
         return ResolveAssociations(displays, wmiMonitors, probeDdcCi: true);
     }
 
     internal NativeBrightnessResult GetBrightness(int displayIndex)
     {
-        var displays = _displays.EnumerateDisplays();
+        var (displays, wmiMonitors) = GetHardwareSnapshot();
         if (displayIndex < 0 || displayIndex >= displays.Count)
+        {
+            InvalidateHardwareCache();
             return new NativeBrightnessResult(false, "display_unavailable", "The requested display is not connected.");
+        }
 
-        var wmiMonitors = _wmi.ListActiveMonitors();
         var resolved = ResolveAssociations(displays, wmiMonitors, probeDdcCi: false)[displayIndex];
 
         if (resolved.WmiInstanceName is not null)
@@ -441,6 +479,7 @@ internal sealed class NativeDisplayBrightnessController(
             var wmiResult = _wmi.GetBrightness(resolved.WmiInstanceName);
             if (wmiResult.Success)
                 return wmiResult with { DisplayId = resolved.Hardware.DisplayId };
+            InvalidateHardwareCache();
         }
 
         var ddcResult = _ddcCi.GetBrightness(resolved.Hardware);
@@ -454,6 +493,7 @@ internal sealed class NativeDisplayBrightnessController(
                 return fallbackWmi with { DisplayId = resolved.Hardware.DisplayId };
         }
 
+        InvalidateHardwareCache();
         return ddcResult;
     }
 
@@ -463,11 +503,13 @@ internal sealed class NativeDisplayBrightnessController(
         CancellationToken cancellationToken)
     {
         var clamped = Math.Clamp(targetPercent, 0, 100);
-        var displays = _displays.EnumerateDisplays();
+        var (displays, wmiMonitors) = GetHardwareSnapshot();
         if (displayIndex < 0 || displayIndex >= displays.Count)
+        {
+            InvalidateHardwareCache();
             return new NativeBrightnessResult(false, "display_unavailable", "The requested display is not connected.");
+        }
 
-        var wmiMonitors = _wmi.ListActiveMonitors();
         var resolved = ResolveAssociations(displays, wmiMonitors, probeDdcCi: false)[displayIndex];
 
         // 1. Prefer WMI for associated internal laptop displays.
@@ -475,8 +517,11 @@ internal sealed class NativeDisplayBrightnessController(
         {
             var wmiInfo = wmiMonitors.FirstOrDefault(m =>
                 string.Equals(m.InstanceName, resolved.WmiInstanceName, StringComparison.OrdinalIgnoreCase));
-            return await SetAndVerifyWmiAsync(resolved.Hardware, resolved.WmiInstanceName, wmiInfo?.Levels, clamped, cancellationToken)
+            var wmiSet = await SetAndVerifyWmiAsync(resolved.Hardware, resolved.WmiInstanceName, wmiInfo?.Levels, clamped, cancellationToken)
                 .ConfigureAwait(false);
+            if (!wmiSet.Success)
+                InvalidateHardwareCache();
+            return wmiSet;
         }
 
         // 2. Try DDC/CI for external monitors (and unassociated displays).
@@ -487,6 +532,7 @@ internal sealed class NativeDisplayBrightnessController(
                 () => _ddcCi.GetBrightness(resolved.Hardware), clamped, cancellationToken).ConfigureAwait(false);
             if (verified.Success)
                 return verified with { Backend = "ddc_ci", DisplayId = resolved.Hardware.DisplayId };
+            InvalidateHardwareCache();
             return verified;
         }
 
@@ -497,12 +543,16 @@ internal sealed class NativeDisplayBrightnessController(
                 .Any(d => string.Equals(d.WmiInstanceName, wmiMonitors[0].InstanceName, StringComparison.OrdinalIgnoreCase));
             if (!claimed)
             {
-                return await SetAndVerifyWmiAsync(
+                var fallbackSet = await SetAndVerifyWmiAsync(
                     resolved.Hardware, wmiMonitors[0].InstanceName, wmiMonitors[0].Levels, clamped, cancellationToken)
                     .ConfigureAwait(false);
+                if (!fallbackSet.Success)
+                    InvalidateHardwareCache();
+                return fallbackSet;
             }
         }
 
+        InvalidateHardwareCache();
         return ddcProbe;
     }
 

@@ -470,7 +470,7 @@ func TestV3SiriDoesNotClaimSuccessWhenOnlyReadOnlyToolRan(t *testing.T) {
 		return commandReply{OK: true, Message: "Supported installed applications listed.", Data: json.RawMessage(`[]`)}, true, nil
 	}
 
-	resp := postSiri(server, b.siriToken, `{"message":"Please open obsidian for me.","request_id":"req-obsidian-readonly"}`)
+	resp := postSiri(server, b.siriToken, `{"message":"I need you to launch the app for my markdown notes.","request_id":"req-obsidian-readonly"}`)
 	var result siriResponse
 	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
@@ -534,5 +534,149 @@ func TestV3DisplayBrightnessValidationAndRouting(t *testing.T) {
 		if err := json.Unmarshal(call.Args["operation"], &op); err != nil || op != tc.op {
 			t.Fatalf("%q: op=%q err=%v want=%q", tc.msg, op, err, tc.op)
 		}
+	}
+}
+
+func TestV3InstantConversationalRoutingAndAllCategories(t *testing.T) {
+	clearNativeIntentCache()
+	cases := []struct {
+		msg     string
+		wantCmd string
+		wantKey string
+		wantVal string
+	}{
+		// Application launch & polite variants
+		{"open calculator", "launch_application", "app", "calculator"},
+		{"can you open calculator", "launch_application", "app", "calculator"},
+		{"please open calculator", "launch_application", "app", "calculator"},
+		{"hey could you please open calculator for me?", "launch_application", "app", "calculator"},
+		{"Could you open Notepad for me?", "launch_application", "app", "notepad"},
+		{"Open Chrome", "launch_application", "app", "chrome"},
+		{"launch Valorant", "launch_application", "app", "valorant"},
+		{"open Obsidian", "launch_application", "app", "Obsidian"},
+		// Application management
+		{"Close Spotify", "window_action", "operation", "close"},
+		{"minimize Discord", "window_action", "operation", "minimize"},
+		{"close Obsidian", "window_action", "operation", "close"},
+		// Typing (exact payload preservation with polite prefix)
+		{"Type hello world", "type_text", "text", "hello world"},
+		{"please type Hello World!", "type_text", "text", "Hello World!"},
+		// Window management
+		{"Maximize", "window_action", "operation", "maximize"},
+		{"minimize", "window_action", "operation", "minimize"},
+		{"switch windows", "window_action", "operation", "switch"},
+		{"snap left", "window_action", "position", "left"},
+		// Browser
+		{"New tab", "browser_action", "operation", "new_tab"},
+		{"close tab", "browser_action", "operation", "close_tab"},
+		{"refresh", "browser_action", "operation", "refresh"},
+		{"go back", "browser_action", "operation", "back"},
+		// Web navigation
+		{"Open Twitch", "open_website", "target", "twitch"},
+		{"open ChatGPT", "open_website", "target", "chatgpt"},
+		{"search Google for cats", "search_web", "query", "cats"},
+		// Volume
+		{"Set volume to 50%", "audio_control", "operation", "set_volume"},
+		{"increase volume", "audio_control", "operation", "volume_up"},
+		{"decrease volume by 15%", "audio_control", "operation", "volume_down"},
+		// Microphone
+		{"Mute mic", "audio_control", "target", "microphone"},
+		{"unmute mic", "audio_control", "operation", "unmute"},
+		// Brightness
+		{"Set brightness to 70%", "display_action", "operation", "set_brightness"},
+		{"dim the screen", "display_action", "operation", "brightness_down"},
+		{"brighten the screen", "display_action", "operation", "brightness_up"},
+		// Media
+		{"Pause", "media_control", "operation", "pause"},
+		{"resume", "media_control", "operation", "play"},
+		{"next song", "media_control", "operation", "next"},
+		{"previous song", "media_control", "operation", "previous"},
+		// System stats, storage, connectivity
+		{"CPU usage", "get_status", "", ""},
+		{"RAM usage", "get_status", "", ""},
+		{"battery percentage", "get_status", "", ""},
+		{"Free space on C drive", "get_status", "", ""},
+		{"Check Wi-Fi status", "get_status", "", ""},
+		{"connection speed", "get_status", "", ""},
+		// Folders (without requiring "folder")
+		{"Open Downloads", "open_folder", "folder", "downloads"},
+		{"open documents", "open_folder", "folder", "documents"},
+		{"open pictures", "open_folder", "folder", "pictures"},
+		// Editing
+		{"Undo", "keyboard_shortcut", "shortcut", "undo"},
+		{"redo", "keyboard_shortcut", "shortcut", "redo"},
+		{"select all", "keyboard_shortcut", "shortcut", "select_all"},
+		{"paste", "keyboard_shortcut", "shortcut", "paste"},
+		{"save", "keyboard_shortcut", "shortcut", "save"},
+		// Power
+		{"Lock", "power_action", "operation", "lock"},
+		{"sleep", "power_action", "operation", "sleep"},
+		{"restart", "power_action", "operation", "restart"},
+		{"shutdown", "power_action", "operation", "shutdown"},
+		// Screenshots
+		{"take a screenshot", "take_screenshot", "", ""},
+		{"please take a fullscreen screenshot", "take_screenshot", "", ""},
+		{"take a screenshot of chrome", "take_screenshot", "app", "chrome"},
+		{"screenshot Obsidian", "take_screenshot", "app", "Obsidian"},
+	}
+
+	for _, tc := range cases {
+		call, ok := deterministicNativeIntent(tc.msg)
+		if !ok || call.Name != tc.wantCmd {
+			t.Fatalf("%q: got name=%q ok=%t want=%q", tc.msg, call.Name, ok, tc.wantCmd)
+		}
+		if tc.wantKey != "" {
+			var got string
+			if err := json.Unmarshal(call.Args[tc.wantKey], &got); err != nil || got != tc.wantVal {
+				t.Fatalf("%q: arg %s=%q err=%v want=%q", tc.msg, tc.wantKey, got, err, tc.wantVal)
+			}
+		}
+	}
+
+	// Verify cache isolation & that unique payloads (type_text, search_web) are NOT cached.
+	first, ok := deterministicNativeIntent("open calculator")
+	if !ok {
+		t.Fatal("expected open calculator match")
+	}
+	first.Args["app"] = json.RawMessage(`"mutated"`)
+	second, ok := deterministicNativeIntent("please open calculator!")
+	if !ok {
+		t.Fatal("expected cached open calculator match")
+	}
+	var app string
+	if err := json.Unmarshal(second.Args["app"], &app); err != nil || app != "calculator" {
+		t.Fatalf("cache was mutated: app=%q err=%v", app, err)
+	}
+	nativeIntentCacheMu.RLock()
+	for k, v := range nativeIntentCache {
+		if v.Name == "type_text" || v.Name == "search_web" || v.Name == "spotify_search" {
+			t.Fatalf("unique payload intent should not be cached: key=%q cmd=%q", k, v.Name)
+		}
+	}
+	nativeIntentCacheMu.RUnlock()
+}
+
+func TestV3ScreenshotValidation(t *testing.T) {
+	if !validCommand(command{Command: "take_screenshot"}) {
+		t.Fatal("fullscreen take_screenshot should be valid")
+	}
+	if !validCommand(command{Command: "take_screenshot", App: "chrome"}) {
+		t.Fatal("app-wise take_screenshot should be valid")
+	}
+	if validCommand(command{Command: "take_screenshot", App: "powershell"}) {
+		t.Fatal("blocked app should be rejected for take_screenshot")
+	}
+	cmd, _, err := commandForFunction(geminiFunctionCall{
+		Name: "take_screenshot",
+		Args: map[string]json.RawMessage{"app": json.RawMessage(`"Obsidian"`)},
+	})
+	if err != nil || cmd.Command != "take_screenshot" || cmd.App != "Obsidian" {
+		t.Fatalf("unexpected take_screenshot command: %#v err=%v", cmd, err)
+	}
+	if _, _, err := commandForFunction(geminiFunctionCall{
+		Name: "take_screenshot",
+		Args: map[string]json.RawMessage{"app": json.RawMessage(`"cmd.exe"`)},
+	}); err == nil {
+		t.Fatal("expected blocked app to fail take_screenshot validation")
 	}
 }

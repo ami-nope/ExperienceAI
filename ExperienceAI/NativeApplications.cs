@@ -127,6 +127,21 @@ internal sealed class NativeApplicationCatalog
         return BlockedAppNames.Contains(stem);
     }
 
+    internal static bool IsSafeAppName(string name)
+    {
+        var trimmed = name.Trim();
+        if (trimmed.Length is 0 or > 64 || IsBlockedAppName(trimmed))
+            return false;
+        if (AppIds.Contains(trimmed))
+            return true;
+        foreach (var ch in trimmed)
+        {
+            if (!(char.IsLetterOrDigit(ch) || ch is ' ' or '.' or '_' or '-' or '+'))
+                return false;
+        }
+        return true;
+    }
+
     internal IReadOnlyList<NativeApplicationInfo> DiscoverInstalled(bool forceRefresh = false)
     {
         lock (_sync)

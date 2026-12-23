@@ -43,7 +43,7 @@ var modelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 var approvedAppIntentPattern = regexp.MustCompile(`\b(open|launch|start)\b.*\b(notepad|calculator)\b|\b(notepad|calculator)\b.*\b(open|launch|start)\b`)
 var deviceProbeIntentPattern = regexp.MustCompile(`\b(ping|check (the )?(connection|status)|get status|status of (the )?(agent|device)|is (the )?(agent|device) (online|connected))\b`)
-var directActionVerbs = `(?:open|launch|start|run|click|type|press|take|get|capture|share|control|use|access|check|view|browse|read|write|delete|move|copy|paste|cut|undo|redo|save|refresh|close|create|execute|install|uninstall|shutdown|restart|send|connect|disconnect|enable|disable|turn|snap|resize|minimize|minimise|maximize|restore|switch|mute|unmute|volume|battery|routine|screenshot|screen share)`
+var directActionVerbs = `(?:open|launch|start|run|click|type|press|take|get|capture|share|control|use|access|check|view|browse|read|write|delete|move|copy|paste|cut|undo|redo|save|refresh|reload|close|create|execute|install|uninstall|shutdown|restart|reboot|lock|sleep|send|connect|disconnect|enable|disable|turn|snap|resize|minimize|minimise|maximize|restore|switch|mute|unmute|volume|dim|brighten|skip|resume|louder|quieter|battery|routine|screenshot|screen share)`
 var directDesktopActionPattern = regexp.MustCompile(
 	`(?i)^\s*(please\s+)?` + directActionVerbs + `\b|^\s*(can|could|would)\s+you\s+(please\s+)?` +
 		directActionVerbs + `\b|^\s*i\s+(want|need)\s+you\s+to\s+` + directActionVerbs + `\b|\band\s+type\b`,
@@ -1016,7 +1016,12 @@ func nativeGeminiTools() []geminiToolSet {
 					},
 				},
 			}, "steps")},
-		{Name: "power_action", Description: "Lock, sleep, restart, or shut down Windows. Every action requires explicit local approval.",
+		{Name: "take_screenshot", Description: "Capture a fullscreen screenshot or an application window screenshot, save it as PNG in the configured Downloads/screenshots folder, and copy it to the Windows clipboard.",
+			Parameters: objectSchema(map[string]any{
+				"app":          stringSchema("Optional application ID or safe installed app name to capture its window area."),
+				"window_title": stringSchema("Optional window title substring to capture."),
+			})},
+		{Name: "power_action", Description: "Lock, sleep, restart, or shut down Windows. Lock and sleep run automatically; restart and shutdown require explicit local approval.",
 			Parameters: objectSchema(map[string]any{
 				"operation": stringSchema("Power action.", "lock", "sleep", "restart", "shutdown"),
 			}, "operation")},
@@ -1416,10 +1421,13 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 		if err := validateKeys([]string{"app", "operation"}); err != nil {
 			return command{}, args, err
 		}
-		app, appErr := stringValue("app", mapKeys(nativeApps)...)
+		app, appErr := readString("app")
 		operation, operationErr := stringValue("operation", "focus", "restore", "minimize", "minimise", "maximize", "close")
-		if appErr != nil || operationErr != nil {
+		if appErr != nil || !safeLaunchAppName(app) || operationErr != nil {
 			return command{}, args, errors.New("app or operation is not allowlisted")
+		}
+		if nativeApps[strings.ToLower(app)] {
+			app = strings.ToLower(app)
 		}
 		return command{Command: call.Name, App: app, Operation: operation}, args, nil
 	case "window_action":
@@ -1432,9 +1440,12 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 		}
 		requested := command{Command: call.Name, Operation: operation}
 		if _, exists := call.Args["app"]; exists {
-			requested.App, err = stringValue("app", mapKeys(nativeApps)...)
-			if err != nil {
+			requested.App, err = readString("app")
+			if err != nil || !safeLaunchAppName(requested.App) {
 				return command{}, args, errors.New("app is not allowlisted")
+			}
+			if nativeApps[strings.ToLower(requested.App)] {
+				requested.App = strings.ToLower(requested.App)
 			}
 		}
 		if _, exists := call.Args["window_title"]; exists {
@@ -1797,6 +1808,27 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			}
 		}
 		return requested, args, nil
+	case "take_screenshot":
+		if err := validateKeys(nil, "app", "window_title"); err != nil {
+			return command{}, args, err
+		}
+		requested := command{Command: call.Name}
+		if _, exists := call.Args["app"]; exists {
+			requested.App, err = readString("app")
+			if err != nil || !safeLaunchAppName(requested.App) {
+				return command{}, args, errors.New("app must be a safe application name")
+			}
+			if nativeApps[strings.ToLower(requested.App)] {
+				requested.App = strings.ToLower(requested.App)
+			}
+		}
+		if _, exists := call.Args["window_title"]; exists {
+			requested.WindowTitle, err = stringValue("window_title")
+			if err != nil || len(requested.WindowTitle) > 256 {
+				return command{}, args, errors.New("window_title is invalid")
+			}
+		}
+		return requested, args, nil
 	case "power_action":
 		if err := validateKeys([]string{"operation"}); err != nil {
 			return command{}, args, err
@@ -1938,7 +1970,7 @@ func canonicalActionNames(actions []chatAction) string {
 			"open_url", "search_web", "open_website", "spotify_search", "spotify_play",
 			"list_audio_devices", "audio_control", "media_control", "display_action",
 			"create_document", "document_action", "open_folder", "list_routines", "run_routine",
-			"execute_action_plan", "power_action":
+			"execute_action_plan", "take_screenshot", "power_action":
 		default:
 			name = "unallowlisted"
 		}

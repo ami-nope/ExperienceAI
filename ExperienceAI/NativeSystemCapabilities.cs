@@ -20,15 +20,18 @@ internal sealed class NativeSystemCapabilities
     private readonly Func<string, CancellationToken, Task<bool>> _approve;
     private readonly Func<int, int, NativeBrightnessResult>? _setBrightnessOverride;
     private readonly NativeDisplayBrightnessController _brightnessController;
+    private readonly Func<string, bool> _executePowerAction;
 
     internal NativeSystemCapabilities(
         Func<string, CancellationToken, Task<bool>> approve,
         Func<int, int, NativeBrightnessResult>? setBrightness = null,
-        NativeDisplayBrightnessController? brightnessController = null)
+        NativeDisplayBrightnessController? brightnessController = null,
+        Func<string, bool>? executePowerAction = null)
     {
         _approve = approve;
         _setBrightnessOverride = setBrightness;
         _brightnessController = brightnessController ?? new NativeDisplayBrightnessController();
+        _executePowerAction = executePowerAction ?? ExecuteWindowsPowerAction;
     }
 
     internal async Task<CommandReply> GetStatusAsync(RemoteCommand command, CancellationToken cancellationToken)
@@ -37,7 +40,7 @@ internal sealed class NativeSystemCapabilities
         {
             if (!GetSystemTimes(out var idleBefore, out var kernelBefore, out var userBefore))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-            await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(80, cancellationToken).ConfigureAwait(false);
             if (!GetSystemTimes(out var idleAfter, out var kernelAfter, out var userAfter))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             cancellationToken.ThrowIfCancellationRequested();
@@ -106,6 +109,11 @@ internal sealed class NativeSystemCapabilities
             {
                 var first = drives[0];
                 parts.Add($"{first.name.TrimEnd('\\')} {first.free_display} free");
+            }
+            if (networks.Length > 0)
+            {
+                var primaryNet = networks[0];
+                parts.Add($"{primaryNet.name} {FormatSpeed(primaryNet.speed_bps)}");
             }
             var summary = string.Join(", ", parts) + ".";
             return new CommandReply(command.Id, true, summary, Json(data));
@@ -264,25 +272,47 @@ internal sealed class NativeSystemCapabilities
         var action = command.Operation?.ToLowerInvariant();
         if (action is not ("lock" or "sleep" or "restart" or "shutdown"))
             return Failure(command, "operation must be lock, sleep, restart, or shutdown.", "invalid_power_action");
-        var approved = await _approve(
-            $"Confirm the Windows {action} action. Unsaved work may be interrupted for restart or shutdown.",
-            cancellationToken).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!approved)
-            return Failure(command, "The local user did not approve the power action.", "local_approval_denied");
 
-        var succeeded = action switch
+        // Only restart and shutdown require explicit local approval; lock and sleep run automatically.
+        if (action is "restart" or "shutdown")
         {
-            "lock" => LockWorkStation(),
-            "sleep" => SetSuspendState(false, false, false),
-            "restart" => InitiateSystemShutdownEx(null, null, 0, false, true, 0x80000000),
-            "shutdown" => InitiateSystemShutdownEx(null, null, 0, false, false, 0x80000000),
-            _ => false
-        };
+            var approved = await _approve(
+                $"Confirm the Windows {action} action. Unsaved work may be interrupted.",
+                cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!approved)
+                return Failure(command, "The local user did not approve the power action.", "local_approval_denied");
+        }
+        else
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        var succeeded = _executePowerAction(action);
         if (!succeeded)
             return Failure(command, "Windows declined the power action: " + new Win32Exception(Marshal.GetLastWin32Error()).Message,
                 "power_action_failed");
         return new CommandReply(command.Id, true, $"Windows accepted the {action} request.");
+    }
+
+    private static bool ExecuteWindowsPowerAction(string action) => action switch
+    {
+        "lock" => LockWorkStation(),
+        "sleep" => SetSuspendState(false, false, false),
+        "restart" => InitiateSystemShutdownEx(null, null, 0, false, true, 0x80000000),
+        "shutdown" => InitiateSystemShutdownEx(null, null, 0, false, false, 0x80000000),
+        _ => false
+    };
+
+    internal static string FormatSpeed(long bitsPerSecond)
+    {
+        if (bitsPerSecond >= 1_000_000_000)
+            return $"{bitsPerSecond / 1_000_000_000.0:0.#} Gbps";
+        if (bitsPerSecond >= 1_000_000)
+            return $"{bitsPerSecond / 1_000_000.0:0.#} Mbps";
+        if (bitsPerSecond >= 1_000)
+            return $"{bitsPerSecond / 1_000.0:0.#} Kbps";
+        return $"{Math.Max(0, bitsPerSecond)} bps";
     }
 
     private static string GetBatteryStatus(PowerStatus power)

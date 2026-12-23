@@ -57,7 +57,7 @@ public partial class MainWindow : Window
         _manualInputMonitor = new ManualInputMonitor(_visualGate, () => IsActive, LogActivity);
         DeviceNameText.Text = $"{Environment.MachineName} · {_deviceId[..8]}";
         DeviceNameText.ToolTip = _deviceId;
-        _borderHoldTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
+        _borderHoldTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1350) };
         _borderHoldTimer.Tick += (_, _) =>
         {
             _borderHoldTimer.Stop();

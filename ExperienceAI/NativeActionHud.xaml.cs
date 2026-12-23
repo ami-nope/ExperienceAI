@@ -17,13 +17,14 @@ public partial class NativeActionHud : Window
 
     private readonly DispatcherTimer _holdTimer;
     private bool _animating;
+    private int _hideGeneration;
 
     public event Action? CancelRequested;
 
     public NativeActionHud()
     {
         InitializeComponent();
-        _holdTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
+        _holdTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1350) };
         _holdTimer.Tick += (_, _) =>
         {
             _holdTimer.Stop();
@@ -59,6 +60,7 @@ public partial class NativeActionHud : Window
         }
 
         _holdTimer.Stop();
+        _hideGeneration++;
         ActionText.Text = status.Action;
         TargetText.Text = status.Target;
         TargetText.Visibility = string.IsNullOrWhiteSpace(status.Target) ? Visibility.Collapsed : Visibility.Visible;
@@ -67,6 +69,8 @@ public partial class NativeActionHud : Window
         if (!IsVisible)
         {
             Show();
+            UpdateLayout();
+            PositionBottomRight();
             StartMotion();
         }
         else
@@ -120,6 +124,7 @@ public partial class NativeActionHud : Window
 
     private void HideSmooth()
     {
+        var generation = ++_hideGeneration;
         if (!SystemParameters.ClientAreaAnimation)
         {
             StopMotion();
@@ -133,7 +138,7 @@ public partial class NativeActionHud : Window
         };
         fade.Completed += (_, _) =>
         {
-            if (!_holdTimer.IsEnabled && OuterFrame.Opacity <= 0.01)
+            if (_hideGeneration == generation && !_holdTimer.IsEnabled && OuterFrame.Opacity <= 0.01)
             {
                 StopMotion();
                 Hide();

@@ -248,7 +248,7 @@ func TestSiriDoesNotClaimActionWhenGeminiSkipsExecutionTool(t *testing.T) {
 	b.ai = newGeminiClient(cfg)
 	b.aiConfig = cfg
 	b.siriPersonality.model = "gemini-personality"
-	response := postSiri(server, b.siriToken, `{"message":"Please open Calculator for me.","request_id":"req-no-tool-call"}`)
+	response := postSiri(server, b.siriToken, `{"message":"I want you to open the app for doing math.","request_id":"req-no-tool-call"}`)
 	var result siriResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
@@ -350,7 +350,7 @@ func TestSiriFailedResponsesSkipPersonalityAndStayWithinSevenWords(t *testing.T)
 		return commandReply{OK: false, Message: "Calculator failed to launch because the Windows package is missing right now."}, true, nil
 	}
 
-	response := postSiri(server, b.siriToken, `{"message":"Please open Calculator for me.","request_id":"req-gemini-tool-fail"}`)
+	response := postSiri(server, b.siriToken, `{"message":"I need to crunch some numbers, bring up the right app.","request_id":"req-gemini-tool-fail"}`)
 	var result siriResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
@@ -417,7 +417,7 @@ func TestSiriGeminiCommandUsesToolFreePersonalityPass(t *testing.T) {
 		return commandReply{OK: true, Message: "Calculator launched."}, true, nil
 	}
 
-	response := postSiri(server, b.siriToken, `{"message":"Please open Calculator for me.","request_id":"req-gemini-personality"}`)
+	response := postSiri(server, b.siriToken, `{"message":"I need to crunch some numbers, bring up the right app.","request_id":"req-gemini-personality"}`)
 	var result siriResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
@@ -540,7 +540,7 @@ func TestSiriPersonalityModesAndTemperature(t *testing.T) {
 			return commandReply{OK: true, Message: "Calculator launched."}, true, nil
 		}
 
-		response := postSiri(server, b.siriToken, `{"message":"Please open Calculator for me.","request_id":"req-temp"}`)
+		response := postSiri(server, b.siriToken, `{"message":"I need to crunch some numbers, bring up the right app.","request_id":"req-temp"}`)
 		provider.Close()
 		if response.Code != http.StatusOK || calls.Load() != 3 {
 			t.Fatalf("intensity=%d: unexpected response status=%d calls=%d", tc.intensity, response.Code, calls.Load())
@@ -789,7 +789,7 @@ func TestSiriGeminiPersonalityFailureFallsBackToConfirmedReply(t *testing.T) {
 		return commandReply{OK: true, Message: "Calculator launched."}, true, nil
 	}
 
-	response := postSiri(server, b.siriToken, `{"message":"Please open Calculator for me.","request_id":"req-gemini-fallback"}`)
+	response := postSiri(server, b.siriToken, `{"message":"I need to crunch some numbers, bring up the right app.","request_id":"req-gemini-fallback"}`)
 	var result siriResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
