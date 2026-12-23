@@ -42,16 +42,17 @@ type agentRegistration struct {
 }
 
 type config struct {
-	addr          string
-	token         string
-	apiToken      string
-	logDir        string
-	maxLogBytes   int64
-	maxLogBackups int
-	ai            aiConfig
-	siriEnabled   bool
-	siriToken     string
-	siriDeviceID  string
+	addr            string
+	token           string
+	apiToken        string
+	logDir          string
+	maxLogBytes     int64
+	maxLogBackups   int
+	ai              aiConfig
+	siriEnabled     bool
+	siriToken       string
+	siriDeviceID    string
+	siriPersonality siriPersonalityConfig
 }
 
 type commandRequest struct {
@@ -72,6 +73,10 @@ func loadConfig() (config, error) {
 	cfg.siriEnabled, err = strconv.ParseBool(envOrDefault("SIRI_ENABLED", "false"))
 	if err != nil {
 		return config{}, errors.New("SIRI_ENABLED must be true or false")
+	}
+	cfg.siriPersonality, err = loadSiriPersonalityConfig()
+	if err != nil {
+		return config{}, err
 	}
 	if err := validateToken("BRIDGE_TOKEN", cfg.token); err != nil {
 		return config{}, err
@@ -188,25 +193,26 @@ type commandReply struct {
 }
 
 type bridge struct {
-	token        string
-	apiToken     string
-	logger       *jsonLineLogger
-	upgrader     websocket.Upgrader
-	sessions     map[string]*deviceSession
-	sessionsM    sync.RWMutex
-	ai           *geminiClient
-	aiConfig     aiConfig
-	aiSessions   *aiSessionStore
-	aiSemaphore  chan struct{}
-	aiLimiter    *aiRateLimiter
-	aiExecutor   commandExecutor
-	visualTasks  *visualTaskManager
-	visualSem    chan struct{}
-	siriEnabled  bool
-	siriToken    string
-	siriDeviceID string
-	siriLimiter  *aiRateLimiter
-	siriRequests *siriRequestStore
+	token           string
+	apiToken        string
+	logger          *jsonLineLogger
+	upgrader        websocket.Upgrader
+	sessions        map[string]*deviceSession
+	sessionsM       sync.RWMutex
+	ai              *geminiClient
+	aiConfig        aiConfig
+	aiSessions      *aiSessionStore
+	aiSemaphore     chan struct{}
+	aiLimiter       *aiRateLimiter
+	aiExecutor      commandExecutor
+	visualTasks     *visualTaskManager
+	visualSem       chan struct{}
+	siriEnabled     bool
+	siriToken       string
+	siriDeviceID    string
+	siriPersonality siriPersonalityConfig
+	siriLimiter     *aiRateLimiter
+	siriRequests    *siriRequestStore
 }
 
 type pendingCommand struct {
@@ -240,19 +246,20 @@ func newBridge(token, apiToken string, logger *jsonLineLogger) *bridge {
 
 func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg aiConfig) *bridge {
 	b := &bridge{
-		token:        token,
-		apiToken:     apiToken,
-		logger:       logger,
-		sessions:     make(map[string]*deviceSession),
-		ai:           newGeminiClient(aiCfg),
-		aiConfig:     aiCfg,
-		aiSessions:   newAISessionStore(aiCfg.maxSessions, aiCfg.historyTurns, aiCfg.sessionTTL),
-		aiSemaphore:  make(chan struct{}, aiCfg.maxConcurrent),
-		aiLimiter:    newAIRateLimiter(aiCfg.requestsPerMinute),
-		visualTasks:  newVisualTaskManager(aiCfg.maxVisualQueued, 128, 24*time.Hour, aiCfg.visualTaskTimeout),
-		visualSem:    make(chan struct{}, aiCfg.maxVisualTasks),
-		siriLimiter:  newAIRateLimiter(aiCfg.requestsPerMinute),
-		siriRequests: newSiriRequestStore(256, idempotencyTTL),
+		token:           token,
+		apiToken:        apiToken,
+		logger:          logger,
+		sessions:        make(map[string]*deviceSession),
+		ai:              newGeminiClient(aiCfg),
+		aiConfig:        aiCfg,
+		aiSessions:      newAISessionStore(aiCfg.maxSessions, aiCfg.historyTurns, aiCfg.sessionTTL),
+		aiSemaphore:     make(chan struct{}, aiCfg.maxConcurrent),
+		aiLimiter:       newAIRateLimiter(aiCfg.requestsPerMinute),
+		visualTasks:     newVisualTaskManager(aiCfg.maxVisualQueued, 128, 24*time.Hour, aiCfg.visualTaskTimeout),
+		visualSem:       make(chan struct{}, aiCfg.maxVisualTasks),
+		siriLimiter:     newAIRateLimiter(aiCfg.requestsPerMinute),
+		siriRequests:    newSiriRequestStore(256, idempotencyTTL),
+		siriPersonality: defaultSiriPersonalityConfig(),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(request *http.Request) bool {
 				return request.Header.Get("Origin") == ""
@@ -268,6 +275,7 @@ func configuredBridge(cfg config, logger *jsonLineLogger) *bridge {
 	b.siriEnabled = cfg.siriEnabled
 	b.siriToken = cfg.siriToken
 	b.siriDeviceID = cfg.siriDeviceID
+	b.siriPersonality = cfg.siriPersonality
 	return b
 }
 

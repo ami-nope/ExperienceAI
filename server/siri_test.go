@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -104,6 +105,7 @@ func TestSiriComplexRequestUsesGeminiWithoutConversationHistory(t *testing.T) {
 	cfg.apiKey = "mock-google-key"
 	cfg.endpoint = provider.URL + "/v1beta"
 	b, server := newSiriHarness(t, "mock-google-key")
+	b.siriPersonality.enabled = false
 	b.ai = newGeminiClient(cfg)
 	b.aiConfig = cfg
 	response := postSiri(server, b.siriToken, `{"message":"Explain the weather in one sentence.","request_id":"req-complex"}`)
@@ -113,5 +115,579 @@ func TestSiriComplexRequestUsesGeminiWithoutConversationHistory(t *testing.T) {
 	}
 	if response.Code != http.StatusOK || !result.OK || result.Reply != "It is clear and mild." || result.Model != defaultAIModel || calls.Load() != 1 {
 		t.Fatalf("unexpected complex Siri result: status=%d result=%#v calls=%d", response.Code, result, calls.Load())
+	}
+}
+
+func TestSiriNativePersonalityUsesSanitizedContextWithoutTools(t *testing.T) {
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		var payload geminiRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		if len(payload.Tools) != 0 || payload.ToolConfig != nil {
+			t.Errorf("personality model received execution tools: %#v", payload)
+		}
+		if payload.GenerationConfig.MaxOutputTokens != siriPersonalityMaxOutputTokens {
+			t.Errorf("personality output limit=%d", payload.GenerationConfig.MaxOutputTokens)
+		}
+		var input struct {
+			Command     string `json:"command"`
+			ContextType string `json:"context_type"`
+			Context     string `json:"grounded_context"`
+		}
+		if len(payload.Contents) != 1 || json.Unmarshal([]byte(rawPartText(payload.Contents[0].Parts[0])), &input) != nil {
+			t.Errorf("personality context was not a single compact JSON message: %#v", payload.Contents)
+		}
+		if input.Command != "open chrome" || input.ContextType != "confirmed_result" ||
+			!strings.Contains(input.Context, "Chrome opened.") ||
+			strings.Contains(input.Context, "supersecret") || strings.Contains(input.Context, "sensitive-token") ||
+			strings.Contains(input.Context, "C:\\Users\\example") || !strings.Contains(input.Context, "[local path]") {
+			t.Errorf("personality context was not safely sanitized: %#v", input)
+		}
+		calls.Add(1)
+		writeGeminiText(response, "Chrome is open. My tab count remains a cry for help.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	var executions atomic.Int32
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		executions.Add(1)
+		return commandReply{OK: true, Message: `Chrome opened. password=supersecret Bearer sensitive-token C:\Users\example\private.docx`}, true, nil
+	}
+
+	response := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-personality-native"}`)
+	var result siriResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || !result.OK || result.Model != cfg.model ||
+		result.Reply != "Chrome is open. My tab count remains a cry for help." ||
+		calls.Load() != 1 || executions.Load() != 1 {
+		t.Fatalf("unexpected personalized native response: status=%d result=%#v model=%q calls=%d executions=%d",
+			response.Code, result, cfg.model, calls.Load(), executions.Load())
+	}
+}
+
+func TestSiriPersonalityFailureFallsBackToNativeReply(t *testing.T) {
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		http.Error(response, "provider unavailable", http.StatusBadRequest)
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: true, Message: "Calculator launched."}, true, nil
+	}
+	response := postSiri(server, b.siriToken, `{"message":"open calculator","request_id":"req-personality-fallback"}`)
+	var result siriResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || !result.OK || result.Reply != "Calculator launched." ||
+		result.Model != "native-router" || calls.Load() != 1 {
+		t.Fatalf("personality failure interrupted native success: status=%d result=%#v calls=%d", response.Code, result, calls.Load())
+	}
+}
+
+func TestSiriDoesNotRewritePendingNativeApproval(t *testing.T) {
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		writeGeminiText(response, "Done!")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: false, Message: "Waiting for local approval."}, true, nil
+	}
+	response := postSiri(server, b.siriToken, `{"message":"set volume to 40%","request_id":"req-pending-approval"}`)
+	var result siriResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || result.OK || result.Reply != "This action is waiting for approval on your PC." || calls.Load() != 0 {
+		t.Fatalf("pending approval was rewritten or misrepresented: status=%d result=%#v calls=%d", response.Code, result, calls.Load())
+	}
+}
+
+func TestSiriDoesNotClaimActionWhenGeminiSkipsExecutionTool(t *testing.T) {
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		writeGeminiText(response, "Calculator is open!")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.siriPersonality.model = "gemini-personality"
+	response := postSiri(server, b.siriToken, `{"message":"Please open Calculator for me.","request_id":"req-no-tool-call"}`)
+	var result siriResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || result.OK ||
+		result.Reply != "I did not receive confirmation from the Windows agent, so I cannot say that action succeeded." ||
+		result.Model != cfg.model || calls.Load() != 1 {
+		t.Fatalf("Siri claimed an unexecuted action: status=%d result=%#v calls=%d", response.Code, result, calls.Load())
+	}
+}
+
+func TestSiriGeminiCommandUsesToolFreePersonalityPass(t *testing.T) {
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		var payload geminiRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		call := calls.Add(1)
+		if strings.Contains(request.URL.Path, "/models/gemini-personality:") {
+			if len(payload.Tools) != 0 || payload.ToolConfig != nil {
+				t.Errorf("personality pass received execution tools: %#v", payload)
+			}
+			if payload.GenerationConfig.MaxOutputTokens != siriPersonalityMaxOutputTokens {
+				t.Errorf("personality token limit=%d", payload.GenerationConfig.MaxOutputTokens)
+			}
+			if payload.SystemInstruction == nil ||
+				!strings.Contains(rawPartText(payload.SystemInstruction.Parts[0]), "Humor intensity: 10/10") {
+				t.Errorf("personality settings missing from final pass: %#v", payload.SystemInstruction)
+			}
+			writeGeminiText(response, "Calculator is ready. Math has entered the chat.")
+			return
+		}
+		if len(payload.Tools) == 0 || payload.GenerationConfig.MaxOutputTokens != siriMaxOutputTokens {
+			t.Errorf("execution pass did not retain the bounded native tool workflow: %#v", payload)
+		}
+		if !strings.Contains(rawPartText(payload.SystemInstruction.Parts[0]), "spoken Siri responses") {
+			t.Errorf("execution pass did not receive Siri response constraints")
+		}
+		if call == 1 {
+			_, _ = response.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"launch_application","args":{"app":"calculator"},"id":"launch-1"}}]}}]}`))
+			return
+		}
+		writeGeminiText(response, "Calculator launched.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.model = "gemini-execution"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.siriPersonality.model = "gemini-personality"
+	var executions atomic.Int32
+	b.aiExecutor = func(_ context.Context, deviceID string, requested command) (commandReply, bool, error) {
+		executions.Add(1)
+		if deviceID != testDeviceID || requested.Command != "launch_application" || requested.App != "calculator" {
+			t.Errorf("unexpected command dispatch: device=%q command=%#v", deviceID, requested)
+		}
+		return commandReply{OK: true, Message: "Calculator launched."}, true, nil
+	}
+
+	response := postSiri(server, b.siriToken, `{"message":"Please open Calculator for me.","request_id":"req-gemini-personality"}`)
+	var result siriResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || !result.OK || result.Model != "gemini-personality" ||
+		result.Reply != "Calculator is ready. Math has entered the chat." ||
+		calls.Load() != 3 || executions.Load() != 1 {
+		t.Fatalf("unexpected Gemini/personality workflow: status=%d result=%#v calls=%d executions=%d",
+			response.Code, result, calls.Load(), executions.Load())
+	}
+}
+
+func TestSiriPersonalityConfigurationValidation(t *testing.T) {
+	t.Setenv("SIRI_PERSONALITY_ENABLED", "")
+	t.Setenv("SIRI_PERSONALITY_MODE", "")
+	t.Setenv("SIRI_HUMOR_INTENSITY", "")
+	t.Setenv("SIRI_PERSONALITY_MODEL", "")
+	cfg, err := loadSiriPersonalityConfig()
+	if err != nil || !cfg.enabled || cfg.mode != "chaotic" || cfg.intensity != 10 || cfg.model != defaultAIModel {
+		t.Fatalf("unexpected default Siri personality: %#v err=%v", cfg, err)
+	}
+
+	t.Setenv("SIRI_PERSONALITY_ENABLED", "false")
+	t.Setenv("SIRI_PERSONALITY_MODE", "dry")
+	t.Setenv("SIRI_HUMOR_INTENSITY", "4")
+	t.Setenv("SIRI_PERSONALITY_MODEL", "gemini-custom")
+	cfg, err = loadSiriPersonalityConfig()
+	if err != nil || cfg.enabled || cfg.mode != "dry" || cfg.intensity != 4 || cfg.model != "gemini-custom" {
+		t.Fatalf("unexpected configured Siri personality: %#v err=%v", cfg, err)
+	}
+
+	t.Setenv("SIRI_PERSONALITY_MODE", "unrestricted")
+	if _, err := loadSiriPersonalityConfig(); err == nil {
+		t.Fatal("invalid personality mode was accepted")
+	}
+	t.Setenv("SIRI_PERSONALITY_MODE", "chaotic")
+	t.Setenv("SIRI_HUMOR_INTENSITY", "11")
+	if _, err := loadSiriPersonalityConfig(); err == nil {
+		t.Fatal("out-of-range humor intensity was accepted")
+	}
+	t.Setenv("SIRI_HUMOR_INTENSITY", "10")
+	t.Setenv("SIRI_PERSONALITY_MODEL", "bad/model")
+	if _, err := loadSiriPersonalityConfig(); err == nil {
+		t.Fatal("invalid personality model name was accepted")
+	}
+}
+
+func TestSiriPersonalityModesAndTemperature(t *testing.T) {
+	modes := []string{"chaotic", "flirty", "savage", "dry", "villain", "wholesome", "balanced"}
+	seenGuidance := make(map[string]bool, len(modes))
+	for _, mode := range modes {
+		cfg := siriPersonalityConfig{enabled: true, mode: mode, intensity: 10, model: defaultAIModel}
+		guidance := cfg.modeGuidance()
+		if guidance == "" || seenGuidance[guidance] {
+			t.Fatalf("mode %q did not produce unique guidance: %q", mode, guidance)
+		}
+		seenGuidance[guidance] = true
+		instruction := cfg.instruction()
+		if len(instruction) > 1100 {
+			t.Fatalf("mode %q instruction exceeded compact budget: %d bytes", mode, len(instruction))
+		}
+		if !strings.Contains(instruction, "Mode: "+mode+". "+guidance) {
+			t.Fatalf("mode %q guidance missing from instruction: %q", mode, instruction)
+		}
+	}
+
+	disabled := siriPersonalityConfig{enabled: false, mode: "chaotic", intensity: 10, model: defaultAIModel}
+	if math.Abs(disabled.temperature()-defaultGeminiTemperature) > 1e-9 {
+		t.Fatalf("disabled temperature=%v want=%v", disabled.temperature(), defaultGeminiTemperature)
+	}
+
+	for _, tc := range []struct {
+		intensity int
+		wantTemp  float64
+	}{
+		{intensity: 1, wantTemp: 0.50},
+		{intensity: 2, wantTemp: 0.55},
+		{intensity: 10, wantTemp: 0.95},
+	} {
+		var personalityTemp, executionTemp float64
+		var calls atomic.Int32
+		provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+			var payload geminiRequest
+			if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+				t.Error(err)
+				return
+			}
+			call := calls.Add(1)
+			if strings.Contains(request.URL.Path, "/models/gemini-personality:") {
+				personalityTemp = payload.GenerationConfig.Temperature
+				writeGeminiText(response, "Calculator is up.")
+				return
+			}
+			executionTemp = payload.GenerationConfig.Temperature
+			if call == 1 {
+				_, _ = response.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"launch_application","args":{"app":"calculator"},"id":"launch-1"}}]}}]}`))
+				return
+			}
+			writeGeminiText(response, "Calculator launched.")
+		}))
+		cfg := defaultAIConfig()
+		cfg.apiKey = "mock-google-key"
+		cfg.model = "gemini-execution"
+		cfg.endpoint = provider.URL + "/v1beta"
+		b, server := newSiriHarness(t, cfg.apiKey)
+		b.ai = newGeminiClient(cfg)
+		b.aiConfig = cfg
+		b.siriPersonality = siriPersonalityConfig{
+			enabled:   true,
+			mode:      "chaotic",
+			intensity: tc.intensity,
+			model:     "gemini-personality",
+		}
+		b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+			return commandReply{OK: true, Message: "Calculator launched."}, true, nil
+		}
+
+		response := postSiri(server, b.siriToken, `{"message":"Please open Calculator for me.","request_id":"req-temp"}`)
+		provider.Close()
+		if response.Code != http.StatusOK || calls.Load() != 3 {
+			t.Fatalf("intensity=%d: unexpected response status=%d calls=%d", tc.intensity, response.Code, calls.Load())
+		}
+		if math.Abs(executionTemp-defaultGeminiTemperature) > 1e-9 {
+			t.Fatalf("intensity=%d: execution temperature=%v want=%v", tc.intensity, executionTemp, defaultGeminiTemperature)
+		}
+		if math.Abs(personalityTemp-tc.wantTemp) > 1e-9 {
+			t.Fatalf("intensity=%d: personality temperature=%v want=%v", tc.intensity, personalityTemp, tc.wantTemp)
+		}
+	}
+}
+
+func TestSiriDetailedRequestUsesExpandedBudgetAndAllowsMultipleSentences(t *testing.T) {
+	var detailedTokens, normalTokens int
+	var detailedFlag bool
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		var payload geminiRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		if strings.Contains(request.URL.Path, "/models/gemini-personality:") {
+			var input struct {
+				Detailed bool `json:"detailed"`
+			}
+			if err := json.Unmarshal([]byte(rawPartText(payload.Contents[0].Parts[0])), &input); err != nil {
+				t.Error(err)
+				return
+			}
+			if input.Detailed {
+				detailedFlag = true
+				detailedTokens = payload.GenerationConfig.MaxOutputTokens
+				writeGeminiText(response, "Sentence one. Sentence two. Sentence three.")
+				return
+			}
+			normalTokens = payload.GenerationConfig.MaxOutputTokens
+			writeGeminiText(response, `She said "bet." Chrome is open. Extra sentence.`)
+			return
+		}
+		writeGeminiText(response, "DNS maps names to IP addresses. It resolves domains in layers. Clients cache records.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.model = "gemini-execution"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.siriPersonality.model = "gemini-personality"
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: true, Message: "Chrome opened."}, true, nil
+	}
+
+	detailedResp := postSiri(server, b.siriToken, `{"message":"Explain DNS in detail.","request_id":"req-detailed"}`)
+	var detailedResult siriResponse
+	if err := json.Unmarshal(detailedResp.Body.Bytes(), &detailedResult); err != nil {
+		t.Fatal(err)
+	}
+	if detailedResp.Code != http.StatusOK || !detailedResult.OK || !detailedFlag ||
+		detailedTokens != siriDetailedPersonalityMaxOutputTokens ||
+		detailedResult.Reply != "Sentence one. Sentence two. Sentence three." {
+		t.Fatalf("unexpected detailed response: status=%d tokens=%d flag=%t result=%#v",
+			detailedResp.Code, detailedTokens, detailedFlag, detailedResult)
+	}
+
+	normalResp := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-normal"}`)
+	var normalResult siriResponse
+	if err := json.Unmarshal(normalResp.Body.Bytes(), &normalResult); err != nil {
+		t.Fatal(err)
+	}
+	if normalResp.Code != http.StatusOK || !normalResult.OK ||
+		normalTokens != siriPersonalityMaxOutputTokens ||
+		normalResult.Reply != `She said "bet." Chrome is open.` {
+		t.Fatalf("unexpected normal response: status=%d tokens=%d result=%#v",
+			normalResp.Code, normalTokens, normalResult)
+	}
+}
+
+func TestSiriPersonalityMaxTokensTrimsIncompleteSentenceOrFallsBack(t *testing.T) {
+	var replyText string
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := json.Marshal(map[string]any{
+			"candidates": []map[string]any{{
+				"finishReason": "MAX_TOKENS",
+				"content": map[string]any{
+					"role":  "model",
+					"parts": []map[string]string{{"text": replyText}},
+				},
+			}},
+		})
+		_, _ = response.Write(body)
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: true, Message: "Chrome opened."}, true, nil
+	}
+
+	replyText = "Chrome is open. And I was about to"
+	trimmedResp := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-max-trim"}`)
+	var trimmedResult siriResponse
+	if err := json.Unmarshal(trimmedResp.Body.Bytes(), &trimmedResult); err != nil {
+		t.Fatal(err)
+	}
+	if trimmedResp.Code != http.StatusOK || !trimmedResult.OK || trimmedResult.Reply != "Chrome is open." {
+		t.Fatalf("expected trimmed complete sentence: status=%d result=%#v", trimmedResp.Code, trimmedResult)
+	}
+
+	replyText = "Chrome is currently opening and"
+	fallbackResp := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-max-fallback"}`)
+	var fallbackResult siriResponse
+	if err := json.Unmarshal(fallbackResp.Body.Bytes(), &fallbackResult); err != nil {
+		t.Fatal(err)
+	}
+	if fallbackResp.Code != http.StatusOK || !fallbackResult.OK ||
+		fallbackResult.Reply != "Chrome opened." || fallbackResult.Model != "native-router" {
+		t.Fatalf("expected fallback to original native reply: status=%d result=%#v", fallbackResp.Code, fallbackResult)
+	}
+}
+
+func TestSiriPersonalityHandlesLongSanitizedInputsWithinBudget(t *testing.T) {
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		var payload geminiRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		raw := rawPartText(payload.Contents[0].Parts[0])
+		if len(raw) > maxSiriPersonalityInputBytes {
+			t.Errorf("personality payload exceeded budget: %d > %d", len(raw), maxSiriPersonalityInputBytes)
+		}
+		var input struct {
+			Command string `json:"command"`
+			Context string `json:"grounded_context"`
+		}
+		if err := json.Unmarshal([]byte(raw), &input); err != nil {
+			t.Errorf("unmarshal personality payload: %v", err)
+		}
+		if len(input.Command) > maxSiriPersonalityCommandBytes || len(input.Context) > maxSiriPersonalityContextBytes {
+			t.Errorf("sanitized fields exceeded bounds: command=%d context=%d", len(input.Command), len(input.Context))
+		}
+		calls.Add(1)
+		writeGeminiText(response, "Search launched. Good luck down that rabbit hole.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: true, Message: strings.Repeat("r", 600)}, true, nil
+	}
+
+	longCommand := "search google for " + strings.Repeat("a", 482)
+	if len(longCommand) != 500 {
+		t.Fatalf("expected 500-byte command, got %d", len(longCommand))
+	}
+	body, _ := json.Marshal(map[string]string{"message": longCommand, "request_id": "req-long-inputs"})
+	response := postSiri(server, b.siriToken, string(body))
+	var result siriResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || !result.OK || calls.Load() != 1 ||
+		result.Reply != "Search launched. Good luck down that rabbit hole." || result.Model != cfg.model {
+		t.Fatalf("unexpected long-input personality result: status=%d calls=%d result=%#v", response.Code, calls.Load(), result)
+	}
+}
+
+func TestSiriGeminiPersonalityFailureFallsBackToConfirmedReply(t *testing.T) {
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		call := calls.Add(1)
+		if strings.Contains(request.URL.Path, "/models/gemini-personality:") {
+			http.Error(response, "personality unavailable", http.StatusBadRequest)
+			return
+		}
+		if call == 1 {
+			_, _ = response.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"launch_application","args":{"app":"calculator"},"id":"launch-1"}}]}}]}`))
+			return
+		}
+		writeGeminiText(response, "Calculator launched.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.model = "gemini-execution"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.siriPersonality.model = "gemini-personality"
+	var executions atomic.Int32
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		executions.Add(1)
+		return commandReply{OK: true, Message: "Calculator launched."}, true, nil
+	}
+
+	response := postSiri(server, b.siriToken, `{"message":"Please open Calculator for me.","request_id":"req-gemini-fallback"}`)
+	var result siriResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || !result.OK || result.Model != "gemini-execution" ||
+		result.Reply != "Calculator launched." || calls.Load() != 3 || executions.Load() != 1 {
+		t.Fatalf("unexpected fallback after personality failure: status=%d result=%#v calls=%d executions=%d",
+			response.Code, result, calls.Load(), executions.Load())
+	}
+}
+
+func TestSiriNativeExecutionSucceedsWhenAISemaphoreBusy(t *testing.T) {
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		writeGeminiText(response, "Should not be called.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.maxConcurrent = 1
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.aiSemaphore = make(chan struct{}, 1)
+	b.aiSemaphore <- struct{}{}
+	defer func() { <-b.aiSemaphore }()
+
+	var executions atomic.Int32
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		executions.Add(1)
+		return commandReply{OK: true, Message: "Chrome opened."}, true, nil
+	}
+
+	response := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-busy-semaphore"}`)
+	var result siriResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || !result.OK || result.Reply != "Chrome opened." ||
+		result.Model != "native-router" || executions.Load() != 1 || calls.Load() != 0 {
+		t.Fatalf("native execution failed when AI semaphore busy: status=%d result=%#v executions=%d calls=%d",
+			response.Code, result, executions.Load(), calls.Load())
 	}
 }

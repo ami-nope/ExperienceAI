@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	defaultAIModel        = "gemini-3.1-flash-lite"
-	maxAIRequestBytes     = 16 * 1024
+	defaultAIModel           = "gemini-3.1-flash-lite"
+	defaultGeminiTemperature = 0.3
+	maxAIRequestBytes        = 16 * 1024
 	maxGeminiRequestBytes = 2 * 1024 * 1024
 	maxAIResponseBytes    = 128 * 1024
 	maxCachedChatReplies  = 64
@@ -540,8 +541,11 @@ func newGeminiClient(cfg aiConfig) *geminiClient {
 }
 
 func (c *geminiClient) generate(ctx context.Context, model string, contents []geminiContent, tools bool) (geminiResponse, string, error) {
-	instruction := "You are ExperienceAI, a Windows personal assistant. Use only the typed native capabilities provided when the user explicitly requests an action. Prefer native application, browser, audio, media, display, document, folder, and system APIs; do not use Visual Autopilot for tasks those capabilities can complete. Never invent or claim success; rely on the confirmed function response. Sensitive Windows settings, application closing, and power actions require local approval and may be denied. Never request shell, arbitrary code execution, credentials, or unrestricted file paths. Document creation is limited to the configured local folder and never overwrites."
-	return c.generateWithInstruction(ctx, model, contents, tools, instruction)
+	return c.generateWithInstruction(ctx, model, contents, tools, defaultGeminiSystemInstruction())
+}
+
+func defaultGeminiSystemInstruction() string {
+	return "You are ExperienceAI, a Windows personal assistant. Use only the typed native capabilities provided when the user explicitly requests an action. Prefer native application, browser, audio, media, display, document, folder, and system APIs; do not use Visual Autopilot for tasks those capabilities can complete. Never invent or claim success; rely on the confirmed function response. Sensitive Windows settings, application closing, and power actions require local approval and may be denied. Never request shell, arbitrary code execution, credentials, or unrestricted file paths. Document creation is limited to the configured local folder and never overwrites."
 }
 
 func (c *geminiClient) generateWithInstruction(
@@ -552,6 +556,34 @@ func (c *geminiClient) generateWithInstruction(
 	instruction string,
 ) (geminiResponse, string, error) {
 	return c.generateWithToolSet(ctx, model, contents, tools, instruction, nativeGeminiTools())
+}
+
+func (c *geminiClient) generateWithInstructionLimit(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	tools bool,
+	instruction string,
+	maxOutputTokens int,
+) (geminiResponse, string, error) {
+	result, usedModel, _, err := c.generateWithToolSetMeasuredLimit(
+		ctx, model, contents, tools, instruction, nativeGeminiTools(), maxOutputTokens, nil, nil,
+	)
+	return result, usedModel, err
+}
+
+func (c *geminiClient) generateToolFree(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	instruction string,
+	maxOutputTokens int,
+	temperature float64,
+) (geminiResponse, string, error) {
+	result, usedModel, _, err := c.generateWithToolSetMeasuredOptions(
+		ctx, model, contents, false, instruction, nil, maxOutputTokens, temperature, nil, nil,
+	)
+	return result, usedModel, err
 }
 
 func (c *geminiClient) generateWithToolSet(
@@ -594,6 +626,23 @@ func (c *geminiClient) generateWithToolSetMeasuredLimit(
 	beforeRequest func(string) (int, error),
 	observeRequest func(visualInferenceDiagnostic),
 ) (geminiResponse, string, []visualInferenceDiagnostic, error) {
+	return c.generateWithToolSetMeasuredOptions(
+		ctx, model, contents, tools, instruction, toolSet, maxOutputTokens, defaultGeminiTemperature, beforeRequest, observeRequest,
+	)
+}
+
+func (c *geminiClient) generateWithToolSetMeasuredOptions(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	tools bool,
+	instruction string,
+	toolSet []geminiToolSet,
+	maxOutputTokens int,
+	temperature float64,
+	beforeRequest func(string) (int, error),
+	observeRequest func(visualInferenceDiagnostic),
+) (geminiResponse, string, []visualInferenceDiagnostic, error) {
 	diagnostics := make([]visualInferenceDiagnostic, 0, 3)
 	activeModel := model
 	generate := func(requestModel string) (geminiResponse, error) {
@@ -606,7 +655,7 @@ func (c *geminiClient) generateWithToolSetMeasuredLimit(
 			}
 		}
 		started := time.Now()
-		result, err := c.generateOnce(ctx, requestModel, contents, tools, instruction, toolSet, maxOutputTokens)
+		result, err := c.generateOnce(ctx, requestModel, contents, tools, instruction, toolSet, maxOutputTokens, temperature)
 		diagnostic := visualInferenceDiagnostic{
 			Model: requestModel, LatencyMS: time.Since(started).Milliseconds(),
 			EstimatedInputTokens: estimatedInput,
@@ -671,10 +720,14 @@ func (c *geminiClient) generateOnce(
 	instructionText string,
 	toolSet []geminiToolSet,
 	maxOutputTokens int,
+	temperature float64,
 ) (geminiResponse, error) {
 	instruction := textContent("", instructionText)
 	requestBody := geminiRequest{Contents: contents, SystemInstruction: &instruction}
-	requestBody.GenerationConfig.Temperature = 0.3
+	if temperature <= 0 {
+		temperature = defaultGeminiTemperature
+	}
+	requestBody.GenerationConfig.Temperature = temperature
 	requestBody.GenerationConfig.MaxOutputTokens = maxOutputTokens
 	if requestBody.GenerationConfig.MaxOutputTokens < 1 {
 		requestBody.GenerationConfig.MaxOutputTokens = defaultAIConfig().maxOutputTokens
@@ -885,17 +938,35 @@ func (c *geminiClient) runChat(
 	maxCalls int,
 	execute commandExecutor,
 ) (chatRun, error) {
-	run := chatRun{turn: []geminiContent{textContent("user", message)}, model: c.model}
+	return c.runChatWithInstruction(
+		ctx, history, message, deviceID, maxCalls, execute, c.model, c.maxOutputTokens, defaultGeminiSystemInstruction(),
+	)
+}
+
+func (c *geminiClient) runChatWithInstruction(
+	ctx context.Context,
+	history []chatTurn,
+	message string,
+	deviceID string,
+	maxCalls int,
+	execute commandExecutor,
+	model string,
+	maxOutputTokens int,
+	instruction string,
+) (chatRun, error) {
+	run := chatRun{turn: []geminiContent{textContent("user", message)}, model: model}
 	seenCalls := make(map[string]toolOutcome)
 	seenIDs := make(map[string]string)
 	contents := flattenTurns(history)
 	contents = append(contents, run.turn...)
 	toolCallCount := 0
-	activeModel := c.model
+	activeModel := model
 
 	for generation := 0; generation < maxFunctionRounds+2; generation++ {
 		useTools := generation < maxFunctionRounds && toolCallCount < maxCalls
-		providerResponse, usedModel, err := c.generate(ctx, activeModel, contents, useTools)
+		providerResponse, usedModel, err := c.generateWithInstructionLimit(
+			ctx, activeModel, contents, useTools, instruction, maxOutputTokens,
+		)
 		run.model = usedModel
 		activeModel = usedModel
 		if err != nil {
