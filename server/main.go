@@ -22,12 +22,18 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const maxMessageBytes = 64 * 1024
+const maxMessageBytes = 1024 * 1024
 const maxAPIRequestBytes = 4 * 1024
 const commandTimeout = 15 * time.Second
+const visualCommandTimeout = 2 * time.Minute
 
 var deviceIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 var approvedApps = map[string]bool{"notepad": true, "calculator": true}
+
+type agentRegistration struct {
+	Type     string `json:"type"`
+	DeviceID string `json:"device_id"`
+}
 
 type config struct {
 	addr          string
@@ -113,15 +119,29 @@ func envInt(key string, fallback int) (int, error) {
 }
 
 type command struct {
-	ID      string `json:"id"`
-	Command string `json:"command"`
-	App     string `json:"app,omitempty"`
+	ID          string `json:"id"`
+	Command     string `json:"command"`
+	App         string `json:"app,omitempty"`
+	TaskID      string `json:"task_id,omitempty"`
+	Objective   string `json:"objective,omitempty"`
+	Progress    string `json:"progress,omitempty"`
+	Action      string `json:"action,omitempty"`
+	X           int    `json:"x,omitempty"`
+	Y           int    `json:"y,omitempty"`
+	ToX         int    `json:"to_x,omitempty"`
+	ToY         int    `json:"to_y,omitempty"`
+	ScrollX     int    `json:"scroll_x,omitempty"`
+	ScrollY     int    `json:"scroll_y,omitempty"`
+	Text        string `json:"text,omitempty"`
+	Key         string `json:"key,omitempty"`
+	WindowTitle string `json:"window_title,omitempty"`
 }
 
 type commandReply struct {
-	ID      string `json:"id"`
-	OK      bool   `json:"ok"`
-	Message string `json:"message"`
+	ID      string          `json:"id"`
+	OK      bool            `json:"ok"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
 type bridge struct {
@@ -137,6 +157,8 @@ type bridge struct {
 	aiSemaphore chan struct{}
 	aiLimiter   *aiRateLimiter
 	aiExecutor  commandExecutor
+	visualTasks *visualTaskManager
+	visualSem   chan struct{}
 }
 
 type pendingCommand struct {
@@ -179,6 +201,8 @@ func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg a
 		aiSessions:  newAISessionStore(aiCfg.maxSessions, aiCfg.historyTurns, aiCfg.sessionTTL),
 		aiSemaphore: make(chan struct{}, aiCfg.maxConcurrent),
 		aiLimiter:   newAIRateLimiter(aiCfg.requestsPerMinute),
+		visualTasks: newVisualTaskManager(aiCfg.maxVisualQueued, 128, 24*time.Hour, aiCfg.visualTaskTimeout),
+		visualSem:   make(chan struct{}, aiCfg.maxVisualTasks),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(request *http.Request) bool {
 				return request.Header.Get("Origin") == ""
@@ -196,6 +220,9 @@ func (b *bridge) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/devices/{deviceID}/commands", b.apiCommand)
 	mux.HandleFunc("POST /api/v1/devices/{deviceID}/voice", b.voiceCommand)
 	mux.HandleFunc("POST /api/v1/chat", b.chat)
+	mux.HandleFunc("POST /api/v1/tasks", b.startVisualTask)
+	mux.HandleFunc("GET /api/v1/tasks/{taskID}", b.getVisualTask)
+	mux.HandleFunc("DELETE /api/v1/tasks/{taskID}", b.cancelVisualTask)
 	return mux
 }
 
@@ -217,19 +244,28 @@ func (b *bridge) websocket(response http.ResponseWriter, request *http.Request) 
 		return
 	}
 
-	deviceID := request.Header.Get("X-Device-ID")
-	if !deviceIDPattern.MatchString(deviceID) {
-		http.Error(response, "a UUID X-Device-ID header is required", http.StatusBadRequest)
-		return
-	}
-
 	connection, err := b.upgrader.Upgrade(response, request, nil)
 	if err != nil {
 		return
 	}
 	defer connection.Close()
 	connection.SetReadLimit(maxMessageBytes)
+	if err := connection.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		return
+	}
+	var registration agentRegistration
+	if err := connection.ReadJSON(&registration); err != nil ||
+		registration.Type != "register" || !deviceIDPattern.MatchString(registration.DeviceID) {
+		_ = connection.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "invalid device registration"),
+			time.Now().Add(time.Second))
+		return
+	}
+	if err := connection.SetReadDeadline(time.Time{}); err != nil {
+		return
+	}
 
+	deviceID := registration.DeviceID
 	session := newDeviceSession(deviceID, connection)
 	b.register(session)
 	defer b.unregister(session, nil)
@@ -330,6 +366,38 @@ func (b *bridge) executeCommand(ctx context.Context, deviceID string, requested 
 	if !validCommand(requested) {
 		return commandReply{}, false, errors.New("command is not allowlisted")
 	}
+	return b.sendCommand(ctx, deviceID, requested, commandTimeout)
+}
+
+func (b *bridge) executeVisualCommand(ctx context.Context, deviceID string, requested command) (commandReply, bool, error) {
+	if !validVisualTaskCommand(requested) {
+		return commandReply{}, false, errors.New("visual task command is not allowlisted")
+	}
+	return b.sendCommand(ctx, deviceID, requested, visualCommandTimeout)
+}
+
+func (b *bridge) executeVisualCancellation(ctx context.Context, deviceID string, requested command) (commandReply, bool, error) {
+	if requested.Command != "visual_task_cancel" || !validVisualTaskCommand(requested) {
+		return commandReply{}, false, errors.New("visual cancellation command is not allowlisted")
+	}
+	return b.sendCommandInterrupt(ctx, deviceID, requested, 5*time.Second)
+}
+
+func (b *bridge) sendCommand(ctx context.Context, deviceID string, requested command, timeout time.Duration) (commandReply, bool, error) {
+	return b.sendCommandWithMode(ctx, deviceID, requested, timeout, true)
+}
+
+func (b *bridge) sendCommandInterrupt(ctx context.Context, deviceID string, requested command, timeout time.Duration) (commandReply, bool, error) {
+	return b.sendCommandWithMode(ctx, deviceID, requested, timeout, false)
+}
+
+func (b *bridge) sendCommandWithMode(
+	ctx context.Context,
+	deviceID string,
+	requested command,
+	timeout time.Duration,
+	serialize bool,
+) (commandReply, bool, error) {
 	b.sessionsM.RLock()
 	session := b.sessions[deviceID]
 	b.sessionsM.RUnlock()
@@ -342,9 +410,9 @@ func (b *bridge) executeCommand(ctx context.Context, deviceID string, requested 
 		return commandReply{}, false, fmt.Errorf("create API request id: %w", err)
 	}
 	requested.ID = requestID
-	commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)
+	commandCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	reply, attempted, err := session.sendWithAttempt(commandCtx, requested)
+	reply, attempted, err := session.sendWithMode(commandCtx, requested, serialize)
 	if err != nil {
 		return commandReply{}, attempted, err
 	}
@@ -359,8 +427,14 @@ func (s *deviceSession) send(ctx context.Context, requested command) (commandRep
 }
 
 func (s *deviceSession) sendWithAttempt(ctx context.Context, requested command) (commandReply, bool, error) {
-	s.commandMu.Lock()
-	defer s.commandMu.Unlock()
+	return s.sendWithMode(ctx, requested, true)
+}
+
+func (s *deviceSession) sendWithMode(ctx context.Context, requested command, serialize bool) (commandReply, bool, error) {
+	if serialize {
+		s.commandMu.Lock()
+		defer s.commandMu.Unlock()
+	}
 	if err := ctx.Err(); err != nil {
 		return commandReply{}, false, err
 	}

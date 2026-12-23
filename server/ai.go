@@ -26,6 +26,7 @@ import (
 const (
 	defaultAIModel        = "gemini-3.1-flash-lite"
 	maxAIRequestBytes     = 16 * 1024
+	maxGeminiRequestBytes = 2 * 1024 * 1024
 	maxAIResponseBytes    = 128 * 1024
 	maxCachedChatReplies  = 64
 	idempotencyTTL        = time.Hour
@@ -58,6 +59,10 @@ type aiConfig struct {
 	maxSessions       int
 	requestsPerMinute int
 	maxToolCalls      int
+	maxVisualTasks    int
+	maxVisualQueued   int
+	maxVisualCalls    int
+	visualTaskTimeout time.Duration
 }
 
 func loadAIConfig() (aiConfig, error) {
@@ -90,6 +95,20 @@ func loadAIConfig() (aiConfig, error) {
 	if cfg.maxToolCalls, err = envBoundedInt("AI_MAX_TOOL_CALLS", 3, 1, 10); err != nil {
 		return aiConfig{}, err
 	}
+	if cfg.maxVisualTasks, err = envBoundedInt("VISUAL_MAX_ACTIVE_TASKS", 2, 1, 8); err != nil {
+		return aiConfig{}, err
+	}
+	if cfg.maxVisualQueued, err = envBoundedInt("VISUAL_MAX_QUEUED_PER_DEVICE", 4, 1, 32); err != nil {
+		return aiConfig{}, err
+	}
+	if cfg.maxVisualCalls, err = envBoundedInt("VISUAL_MAX_TOOL_CALLS", 40, 1, 100); err != nil {
+		return aiConfig{}, err
+	}
+	taskMinutes, err := envBoundedInt("VISUAL_TASK_TIMEOUT_MINUTES", 10, 1, 30)
+	if err != nil {
+		return aiConfig{}, err
+	}
+	cfg.visualTaskTimeout = time.Duration(taskMinutes) * time.Minute
 
 	if !modelNamePattern.MatchString(cfg.model) {
 		return aiConfig{}, errors.New("GOOGLE_AI_MODEL must contain 1-128 letters, digits, dots, underscores, or hyphens")
@@ -114,6 +133,10 @@ func defaultAIConfig() aiConfig {
 		maxSessions:       64,
 		requestsPerMinute: 20,
 		maxToolCalls:      3,
+		maxVisualTasks:    2,
+		maxVisualQueued:   4,
+		maxVisualCalls:    40,
+		visualTaskTimeout: 10 * time.Minute,
 	}
 }
 
@@ -395,13 +418,15 @@ type geminiFunctionDeclaration struct {
 	Parameters  map[string]any `json:"parameters"`
 }
 
+type geminiToolSet struct {
+	FunctionDeclarations []geminiFunctionDeclaration `json:"functionDeclarations"`
+}
+
 type geminiRequest struct {
 	Contents          []geminiContent `json:"contents"`
 	SystemInstruction *geminiContent  `json:"systemInstruction,omitempty"`
-	Tools             []struct {
-		FunctionDeclarations []geminiFunctionDeclaration `json:"functionDeclarations"`
-	} `json:"tools,omitempty"`
-	ToolConfig *struct {
+	Tools             []geminiToolSet `json:"tools,omitempty"`
+	ToolConfig        *struct {
 		FunctionCallingConfig struct {
 			Mode string `json:"mode"`
 		} `json:"functionCallingConfig"`
@@ -481,9 +506,31 @@ func newGeminiClient(cfg aiConfig) *geminiClient {
 }
 
 func (c *geminiClient) generate(ctx context.Context, model string, contents []geminiContent, tools bool) (geminiResponse, string, error) {
+	instruction := "You are ExperienceAI. Respond conversationally. Only request the provided ping, get_status, or launch_approved_app functions when the user explicitly asks for those actions. Never invent or claim an action succeeded; use the function response and its confirmed result. You do not have shell, file, screenshot, or desktop-control tools."
+	return c.generateWithInstruction(ctx, model, contents, tools, instruction)
+}
+
+func (c *geminiClient) generateWithInstruction(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	tools bool,
+	instruction string,
+) (geminiResponse, string, error) {
+	return c.generateWithToolSet(ctx, model, contents, tools, instruction, nativeGeminiTools())
+}
+
+func (c *geminiClient) generateWithToolSet(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	tools bool,
+	instruction string,
+	toolSet []geminiToolSet,
+) (geminiResponse, string, error) {
 	activeModel := model
 	for attempt := 0; attempt < 2; attempt++ {
-		result, err := c.generateOnce(ctx, activeModel, contents, tools)
+		result, err := c.generateOnce(ctx, activeModel, contents, tools, instruction, toolSet)
 		if err == nil {
 			return result, activeModel, nil
 		}
@@ -498,7 +545,7 @@ func (c *geminiClient) generate(ctx context.Context, model string, contents []ge
 			continue
 		}
 		if c.fallbackModel != "" && activeModel != c.fallbackModel {
-			fallbackResult, fallbackErr := c.generateOnce(ctx, c.fallbackModel, contents, tools)
+			fallbackResult, fallbackErr := c.generateOnce(ctx, c.fallbackModel, contents, tools, instruction, toolSet)
 			if fallbackErr == nil {
 				return fallbackResult, c.fallbackModel, nil
 			}
@@ -509,13 +556,20 @@ func (c *geminiClient) generate(ctx context.Context, model string, contents []ge
 	return geminiResponse{}, activeModel, errors.New("Gemini request did not complete")
 }
 
-func (c *geminiClient) generateOnce(ctx context.Context, model string, contents []geminiContent, useTools bool) (geminiResponse, error) {
-	instruction := textContent("", "You are ExperienceAI. Respond conversationally. Only request the provided ping, get_status, or launch_approved_app functions when the user explicitly asks for those actions. Never invent or claim an action succeeded; use the function response and its confirmed result. You do not have shell, file, screenshot, or desktop-control tools.")
+func (c *geminiClient) generateOnce(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	useTools bool,
+	instructionText string,
+	toolSet []geminiToolSet,
+) (geminiResponse, error) {
+	instruction := textContent("", instructionText)
 	requestBody := geminiRequest{Contents: contents, SystemInstruction: &instruction}
 	requestBody.GenerationConfig.Temperature = 0.3
 	requestBody.GenerationConfig.MaxOutputTokens = 512
 	if useTools {
-		requestBody.Tools = nativeGeminiTools()
+		requestBody.Tools = toolSet
 		requestBody.ToolConfig = &struct {
 			FunctionCallingConfig struct {
 				Mode string `json:"mode"`
@@ -526,6 +580,9 @@ func (c *geminiClient) generateOnce(ctx context.Context, model string, contents 
 	body, err := json.Marshal(requestBody)
 	if err != nil {
 		return geminiResponse{}, fmt.Errorf("encode Gemini request: %w", err)
+	}
+	if len(body) > maxGeminiRequestBytes {
+		return geminiResponse{}, errors.New("Gemini request exceeded the size limit")
 	}
 	target := c.endpoint + "/models/" + url.PathEscape(model) + ":generateContent"
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
@@ -594,9 +651,7 @@ func waitForRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func nativeGeminiTools() []struct {
-	FunctionDeclarations []geminiFunctionDeclaration `json:"functionDeclarations"`
-} {
+func nativeGeminiTools() []geminiToolSet {
 	declarations := []geminiFunctionDeclaration{
 		{
 			Name:        "ping",
@@ -624,9 +679,7 @@ func nativeGeminiTools() []struct {
 			},
 		},
 	}
-	return []struct {
-		FunctionDeclarations []geminiFunctionDeclaration `json:"functionDeclarations"`
-	}{{FunctionDeclarations: declarations}}
+	return []geminiToolSet{{FunctionDeclarations: declarations}}
 }
 
 func (c *geminiClient) runChat(

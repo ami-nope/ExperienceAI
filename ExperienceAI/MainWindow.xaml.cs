@@ -15,9 +15,11 @@ public sealed record ActivityEntry(string Time, string Message);
 public partial class MainWindow : Window
 {
     private readonly ActivityLogger _activityLogger = new();
+    private readonly VisualAutopilotGate _visualGate = new();
     private readonly WebSocketConnection _connection;
     private readonly string _deviceId;
     private CancellationTokenSource? _session;
+    private TaskCompletionSource<bool>? _pendingApproval;
     private bool _allowClose;
     private enum ConnectionState { Disconnected, Connecting, Connected, Stopping }
     private ConnectionState _state = ConnectionState.Disconnected;
@@ -28,7 +30,23 @@ public partial class MainWindow : Window
         _deviceId = DeviceIdentity.GetOrCreate();
         DeviceNameText.Text = $"{Environment.MachineName} · {_deviceId[..8]}";
         DeviceNameText.ToolTip = _deviceId;
-        _connection = new WebSocketConnection(new RestrictedCommandDispatcher(), LogActivity, _deviceId);
+        _connection = new WebSocketConnection(
+            new RestrictedCommandDispatcher(_visualGate, RequestSensitiveApprovalAsync, LogActivity),
+            LogActivity);
+        _visualGate.EnabledChanged += enabled => Dispatcher.BeginInvoke(() =>
+        {
+            VisualModeText.Text = enabled ? "Visual Autopilot" : "Restricted";
+            VisualModeWarning.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+            EnableVisualButton.IsEnabled = !enabled;
+            StopButton.IsEnabled = enabled || _session is not null;
+        });
+        _visualGate.TaskChanged += update => Dispatcher.BeginInvoke(() =>
+        {
+            TaskStateText.Text = update.Active ? "Active task" : "No active task";
+            TaskObjectiveText.Text = update.Active ? update.Objective : "No objective is running.";
+            TaskProgressText.Text = update.Progress;
+            TaskObjectiveText.ToolTip = update.Active ? update.Objective : null;
+        });
         Loaded += (_, _) => UpdateMapMotion();
         IsVisibleChanged += (_, _) => UpdateMapMotion();
         StateChanged += (_, _) => UpdateMapMotion();
@@ -43,6 +61,8 @@ public partial class MainWindow : Window
         EmergencyStop();
         Close();
     }
+
+    public void EmergencyStopFromTray() => EmergencyStop();
 
     private async void Connect_Click(object sender, RoutedEventArgs e)
     {
@@ -75,7 +95,7 @@ public partial class MainWindow : Window
         LogActivity($"Connecting to {endpoint.Host}.");
         try
         {
-            await _connection.RunAsync(endpoint, token, () =>
+            await _connection.RunAsync(endpoint, token, _deviceId, () =>
             {
                 TokenBox.Clear();
                 ConnectButton.Content = "Connected";
@@ -97,6 +117,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            _visualGate.EmergencyStop();
             _session = null;
             EndpointTextBox.IsEnabled = TokenBox.IsEnabled = ConnectButton.IsEnabled = true;
             StopButton.IsEnabled = false;
@@ -123,6 +144,7 @@ public partial class MainWindow : Window
         ConnectionStatus.Text = state.ToString();
         ConnectionStatusDot.Fill = (MediaBrush)FindResource(brushKey);
         RouteSummary.Text = summary;
+        StopButton.IsEnabled = _visualGate.IsEnabled || state is ConnectionState.Connecting or ConnectionState.Connected;
         var connected = state == ConnectionState.Connected;
         RouteLine.StrokeDashArray = connected ? null : new DoubleCollection { 3, 3 };
         AgentNode.Fill = (MediaBrush)FindResource(connected ? "OnlineBrush" : "MapIdleNode");
@@ -179,11 +201,83 @@ public partial class MainWindow : Window
 
     private void EmergencyStop()
     {
-        if (_session is null || _session.IsCancellationRequested) return;
-        StopButton.IsEnabled = false;
-        SetState(ConnectionState.Stopping, "Closing the connection…");
-        LogActivity("Emergency stop activated.");
-        _session.Cancel();
+        var wasEnabled = _visualGate.IsEnabled;
+        _visualGate.EmergencyStop();
+        ResolveSensitiveApproval(false);
+        if (_session is not null && !_session.IsCancellationRequested)
+        {
+            StopButton.IsEnabled = false;
+            SetState(ConnectionState.Stopping, "Stopping the task and connection…");
+            _session.Cancel();
+        }
+        if (wasEnabled || _session is not null)
+            LogActivity("Emergency stop activated; Visual Autopilot is disabled.");
+    }
+
+    private void EnableVisual_Click(object sender, RoutedEventArgs e)
+    {
+        var consent = System.Windows.MessageBox.Show(
+            this,
+            "Visual Autopilot can send desktop screenshots to the configured AI provider and use mouse, keyboard, and window controls for an authorized task. It cannot run shell commands, and some sensitive actions will ask you first. Enable it for this app session?",
+            "Enable Visual Autopilot",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (consent != MessageBoxResult.Yes) return;
+
+        if (_visualGate.Enable())
+            LogActivity("Visual Autopilot enabled locally; screenshot and desktop actions are authorized for this session.");
+    }
+
+    private async Task<bool> RequestSensitiveApprovalAsync(string description, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return false;
+
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (cancellationToken.IsCancellationRequested || _pendingApproval is not null)
+            {
+                completion.TrySetResult(false);
+                return;
+            }
+
+            _pendingApproval = completion;
+            ApprovalDescription.Text = description;
+            SensitiveApprovalPanel.Visibility = Visibility.Visible;
+            LogActivity("A sensitive desktop action is awaiting local approval.");
+        });
+        if (completion.Task.IsCompleted) return await completion.Task;
+        using var registration = cancellationToken.Register(() =>
+            Dispatcher.BeginInvoke(() => ResolveSensitiveApproval(false)));
+        return await completion.Task.ConfigureAwait(false);
+    }
+
+    private void ApproveSensitiveAction_Click(object sender, RoutedEventArgs e)
+    {
+        LogActivity("Sensitive desktop action approved locally.");
+        ResolveSensitiveApproval(true);
+    }
+
+    private void DenySensitiveAction_Click(object sender, RoutedEventArgs e)
+    {
+        LogActivity("Sensitive desktop action denied locally.");
+        ResolveSensitiveApproval(false);
+    }
+
+    private void ResolveSensitiveApproval(bool approved)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.BeginInvoke(() => ResolveSensitiveApproval(approved));
+            return;
+        }
+
+        SensitiveApprovalPanel.Visibility = Visibility.Collapsed;
+        ApprovalDescription.Text = string.Empty;
+        var completion = _pendingApproval;
+        _pendingApproval = null;
+        completion?.TrySetResult(approved);
     }
 
     private void Window_Closing(object? sender, CancelEventArgs e)

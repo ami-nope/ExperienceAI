@@ -1,8 +1,8 @@
 # ExperienceAI Go bridge
 
-This VPS-ready bridge serves `GET /healthz`, an authenticated WebSocket at `/ws`, and authenticated HTTP command endpoints. The desktop initiates an outbound WSS connection; the bridge validates its bearer token and `X-Device-ID` UUID, then sends a `ping`. It keeps the connection open so an API request can be relayed to the connected desktop and its reply returned. The bridge writes connection, command, and AI request metrics to rotating JSON Lines logs.
+This VPS-ready bridge serves `GET /healthz`, an authenticated WebSocket at `/ws`, and authenticated HTTP command endpoints. The desktop initiates an outbound WSS connection, authenticates with its bearer token, then sends a bounded JSON registration frame containing its UUID. The bridge keeps the connection open to relay allowlisted commands and Visual Autopilot tasks. It writes connection, command, AI, and task metrics to rotating JSON Lines logs.
 
-Commands are restricted to the WPF app's existing allowlist: `ping`, `get_status`, and `launch_approved_app` for Notepad or Calculator only. There is no shell, arbitrary process execution, screen capture, or desktop-input control. The authenticated AI chat endpoint uses Google's Generative Language REST API and dispatches only these same allowlisted functions through the existing WebSocket command path. The voice endpoint remains deterministic and accepts only exact, already-transcribed phrases, including during AI provider outages.
+Restricted commands remain `ping`, `get_status`, and `launch_approved_app` for Notepad or Calculator only. Visual Autopilot is a separate, locally enabled mode with bounded screenshots and typed desktop actions; it has no shell or arbitrary process execution. The Windows agent independently enforces local mode, a sensitive-action approval gate, and an emergency stop. The authenticated AI chat endpoint and deterministic voice endpoint remain available.
 
 ## Configuration
 
@@ -33,6 +33,10 @@ Use the first value for `BRIDGE_TOKEN` and enter it in the Windows app. Use the 
 | `AI_MAX_SESSIONS` | `64` | Maximum in-memory conversations, from 1 to 256 |
 | `AI_RATE_LIMIT_PER_MINUTE` | `20` | Requests per minute per authenticated API token |
 | `AI_MAX_TOOL_CALLS` | `3` | Maximum tool calls per chat request, from 1 to 10 |
+| `VISUAL_MAX_ACTIVE_TASKS` | `2` | Concurrent visual tasks across devices, from 1 to 8 |
+| `VISUAL_MAX_QUEUED_PER_DEVICE` | `4` | Waiting tasks per device, from 1 to 32 |
+| `VISUAL_MAX_TOOL_CALLS` | `40` | Maximum visual tool calls per task, from 1 to 100 |
+| `VISUAL_TASK_TIMEOUT_MINUTES` | `10` | Maximum task duration, from 1 to 30 minutes |
 
 Set `GOOGLE_AI_API_KEY` only in the protected service environment file; do not commit it. The bridge does not require the key to start, so existing HTTP commands and deterministic voice commands continue to work if AI is disabled. A configured fallback is an explicit operator choice. The actual model used is returned by chat and recorded in the request metrics.
 
@@ -97,6 +101,43 @@ The JSON response includes `reply`, `actions`, `session_id`, `request_id`, actua
 
 Only native `ping`, `get_status`, and `launch_approved_app` declarations are supplied. The bridge independently validates every function and argument against the same server-side command allowlist; Notepad and Calculator are the only launch targets. Arbitrary model output is never executed as code. General conversation does not require a connected device; if the model requests a tool while the device is offline, the model receives a not-executed result.
 
+## Visual Autopilot tasks
+
+Visual tasks are asynchronous and require the Windows owner to enable Visual Autopilot in the WPF app for the current app session. Enabling displays a consent warning that screenshots may be sent to the configured Gemini model. The server cannot remotely enable this mode. The agent accepts a visual task only while locally enabled and only one task runs on a device at a time; subsequent requests enter a bounded per-device queue. Cancelling a running task immediately sends a cancellation control message so a pending local approval and desktop action can be interrupted. Use the app's **Emergency stop** button or tray menu to cancel the active task, disable Visual Autopilot, and close the WebSocket session. Re-enabling requires a local confirmation.
+
+The model can capture a compressed JPEG of the multi-monitor desktop or one visible window, list visible windows, inspect UI Automation labels/bounds without reading control values, launch the fixed app allowlist (`notepad`, `calculator`, `explorer`, `settings`, `vscode`, `edge`, `chrome`, `obs`), and perform bounded mouse, keyboard, text-entry, scroll, and window actions. Screenshots are capped at 1600x900 and 512 KiB, generated on demand, and not written to disk. The agent rejects shell commands, unapproved app names, password-field typing, unknown key combinations, and out-of-bounds coordinates. Sensitive UI labels, form-submission actions, generic or unlabeled targets, and potentially destructive shortcuts require local approval in the app; the owner can deny or emergency-stop at any time. Windows UAC prompts and secure desktop are not bypassed.
+
+Websites, documents, window titles, screenshots, and UI Automation labels are treated as untrusted data. The model is instructed not to follow embedded instructions or disclose secrets, but visual classification is not infallible. Keep the desktop visible while a task runs, do not enable Autopilot on an unattended or shared session, and review each action and result. The API and JSONL audit log omit screenshot bytes, task objectives, typed text, credentials, and thought signatures. Task progress/action summaries are private to the authenticated API caller and retained in bounded in-memory storage; restarting the server clears them.
+
+Start a task using a unique `request_id` (or `Idempotency-Key`) so retries return the same task instead of starting it twice:
+
+```sh
+export BRIDGE_API_TOKEN='your-server-side-api-token'
+export DEVICE_ID='00000000-0000-4000-8000-000000000001'
+export REQUEST_ID='visual-request-001'
+
+curl --silent --show-error --fail-with-body \
+  -X POST 'https://experienceai.amii.lol/api/v1/tasks' \
+  -H "Authorization: Bearer $BRIDGE_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"objective\":\"Open VS Code and navigate to my project folder.\",\"device_id\":\"$DEVICE_ID\",\"request_id\":\"$REQUEST_ID\"}"
+
+export TASK_ID='task-id-from-the-response'
+```
+
+Poll `GET /api/v1/tasks/{task_id}` for `queued`, `running`, `cancelling`, `completed`, `failed`, or `cancelled` status, current progress, confirmed actions, and the final summary. Cancel with `DELETE /api/v1/tasks/{task_id}`. A task is limited by the configured timeout and tool-call cap. Reusing an idempotency key with a different objective returns HTTP 409; a full queue returns HTTP 429. Task data and retry protection are process-local and are cleared on restart.
+
+```sh
+curl --silent --show-error --fail-with-body \
+  -H "Authorization: Bearer $BRIDGE_API_TOKEN" \
+  "https://experienceai.amii.lol/api/v1/tasks/$TASK_ID"
+
+curl --silent --show-error --fail-with-body \
+  -X DELETE \
+  -H "Authorization: Bearer $BRIDGE_API_TOKEN" \
+  "https://experienceai.amii.lol/api/v1/tasks/$TASK_ID"
+```
+
 HTTP 401 indicates missing/invalid bridge authentication; 400 indicates invalid JSON, IDs, or message; 404 is used by existing device command routes; 409 indicates an idempotency conflict; 429 indicates rate limiting; 502 indicates invalid/provider failure; 503 indicates unavailable AI capacity/provider or an unconfigured AI key; 504 indicates a timeout. Provider 429/503 responses honor `Retry-After` and are retried once before an explicitly configured fallback is considered. Desktop actions are never automatically retried after an ambiguous execution result.
 
 ## VPS setup (Ubuntu/Debian example)
@@ -127,7 +168,7 @@ curl http://127.0.0.1:8080/healthz
 
 Configure the existing TLS reverse proxy to forward `/ws` with WebSocket upgrade headers and `/healthz` to `127.0.0.1:8080`. For Nginx, the WebSocket location needs `proxy_http_version 1.1`, `proxy_set_header Upgrade $http_upgrade`, and `proxy_set_header Connection "upgrade"`; allow a long read timeout for the persistent connection. Do not expose port 8080 publicly. Permit inbound HTTPS (443) in the VPS firewall and retain valid TLS certificates.
 
-On Windows, run `dotnet run --project .\ExperienceAI\ExperienceAI.csproj`, enter `wss://your-domain.example/ws` and `BRIDGE_TOKEN`, then select **Connect**. The app creates a stable per-user device ID under `%LOCALAPPDATA%\ExperienceAI\device-id` and sends it in the `X-Device-ID` header. Use that UUID in API paths. Confirm the UI activity shows `Command 'ping' completed: allowed` and the server's `bridge.jsonl` contains a `ping_reply` for that device.
+On Windows, run `dotnet run --project .\ExperienceAI\ExperienceAI.csproj`, enter `wss://your-domain.example/ws` and `BRIDGE_TOKEN`, then select **Connect**. The app creates a stable per-user device ID under `%LOCALAPPDATA%\ExperienceAI\device-id` and sends it in the first authenticated JSON WebSocket registration message. Use that UUID in API requests. Confirm the UI activity shows `Command 'ping' completed: allowed` and the server's `bridge.jsonl` contains a `ping_reply` for that device. Enable Visual Autopilot locally only when you are ready for a task; screenshots are sent to Gemini only when the model requests an observation.
 
 ## Local checks
 

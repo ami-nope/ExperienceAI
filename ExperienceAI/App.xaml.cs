@@ -11,6 +11,7 @@ public partial class App : System.Windows.Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        VisualDesktopController.EnablePerMonitorDpiAwareness();
         base.OnStartup(e);
 
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
@@ -19,6 +20,7 @@ public partial class App : System.Windows.Application
 
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Open", null, (_, _) => ShowMainWindow());
+        menu.Items.Add("Emergency stop", null, (_, _) => _mainWindow?.EmergencyStopFromTray());
         menu.Items.Add("Exit", null, (_, _) => ExitApplication());
 
         _trayIcon = new Forms.NotifyIcon

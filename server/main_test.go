@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,12 +39,11 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 }
 
-func TestWebSocketRequiresBearerTokenAndDeviceID(t *testing.T) {
+func TestWebSocketRequiresBearerTokenAndValidRegistration(t *testing.T) {
 	server, _ := newTestServer(t)
 	defer server.Close()
 
 	header := make(http.Header)
-	header.Set("X-Device-ID", testDeviceID)
 	if _, response, err := websocket.DefaultDialer.Dial(websocketURL(server.URL), header); err == nil {
 		t.Fatal("expected missing bearer token to be rejected")
 	} else if response == nil || response.StatusCode != http.StatusUnauthorized {
@@ -57,11 +58,21 @@ func TestWebSocketRequiresBearerTokenAndDeviceID(t *testing.T) {
 	}
 
 	header.Set("Authorization", "Bearer "+testToken)
-	header.Set("X-Device-ID", "invalid-device")
-	if _, response, err := websocket.DefaultDialer.Dial(websocketURL(server.URL), header); err == nil {
-		t.Fatal("expected invalid device ID to be rejected")
-	} else if response == nil || response.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid device ID, got response=%v err=%v", response, err)
+	connection, response, err := websocket.DefaultDialer.Dial(websocketURL(server.URL), header)
+	if err != nil {
+		t.Fatalf("authenticated WebSocket dial failed: response=%v err=%v", response, err)
+	}
+	defer connection.Close()
+	if err := connection.WriteJSON(agentRegistration{Type: "register", DeviceID: "invalid-device"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := connection.ReadMessage(); err == nil {
+		t.Fatal("expected invalid device registration to be rejected")
+	} else {
+		var closeError *websocket.CloseError
+		if !errors.As(err, &closeError) || closeError.Code != websocket.ClosePolicyViolation {
+			t.Fatalf("expected policy-violation close for invalid registration, got %v", err)
+		}
 	}
 }
 
@@ -69,15 +80,15 @@ func TestAuthenticatedWebSocketPingRoundTrip(t *testing.T) {
 	server, logPath := newTestServer(t)
 	defer server.Close()
 
-	header := http.Header{
-		"Authorization": []string{"Bearer " + testToken},
-		"X-Device-ID":   []string{testDeviceID},
-	}
+	header := http.Header{"Authorization": []string{"Bearer " + testToken}}
 	connection, response, err := websocket.DefaultDialer.Dial(websocketURL(server.URL), header)
 	if err != nil {
 		t.Fatalf("dial failed: response=%v err=%v", response, err)
 	}
 	defer connection.Close()
+	if err := connection.WriteJSON(agentRegistration{Type: "register", DeviceID: testDeviceID}); err != nil {
+		t.Fatal(err)
+	}
 
 	var received command
 	if err := connection.ReadJSON(&received); err != nil {
@@ -113,12 +124,14 @@ func TestAuthenticatedAPICommandRoundTrip(t *testing.T) {
 
 	header := make(http.Header)
 	header.Set("Authorization", "Bearer "+testToken)
-	header.Set("X-Device-ID", testDeviceID)
 	connection, response, err := websocket.DefaultDialer.Dial(websocketURL(server.URL), header)
 	if err != nil {
 		t.Fatalf("dial failed: response=%v err=%v", response, err)
 	}
 	defer connection.Close()
+	if err := connection.WriteJSON(agentRegistration{Type: "register", DeviceID: testDeviceID}); err != nil {
+		t.Fatal(err)
+	}
 	if err := connection.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -203,6 +216,112 @@ func TestAuthenticatedAPICommandRoundTrip(t *testing.T) {
 	defer voiceResponse.response.Body.Close()
 	if voiceResponse.response.StatusCode != http.StatusOK {
 		t.Fatalf("unexpected voice API status: %d", voiceResponse.response.StatusCode)
+	}
+}
+
+func TestVisualCancellationInterruptsInFlightCommand(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "bridge.jsonl")
+	logger, err := newJSONLineLogger(logPath, 1024*1024, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := logger.close(); err != nil {
+			t.Errorf("close test logger: %v", err)
+		}
+	})
+	bridge := newBridge(testToken, testAPIToken, logger)
+	server := httptest.NewServer(bridge.routes())
+	t.Cleanup(server.Close)
+
+	header := http.Header{"Authorization": []string{"Bearer " + testToken}}
+	connection, response, err := websocket.DefaultDialer.Dial(websocketURL(server.URL), header)
+	if err != nil {
+		t.Fatalf("dial failed: response=%v err=%v", response, err)
+	}
+	defer connection.Close()
+	if err := connection.WriteJSON(agentRegistration{Type: "register", DeviceID: testDeviceID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := connection.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var ping command
+	if err := connection.ReadJSON(&ping); err != nil {
+		t.Fatal(err)
+	}
+	if err := connection.WriteJSON(commandReply{ID: ping.ID, OK: true, Message: "pong"}); err != nil {
+		t.Fatal(err)
+	}
+
+	task, created, err := bridge.visualTasks.create(
+		callerFingerprint(testAPIToken), testDeviceID, "interrupt-request", "Cancel the active action.", time.Now(),
+	)
+	if err != nil || !created {
+		t.Fatalf("create task: created=%t err=%v", created, err)
+	}
+	task.setStatus("running", "Waiting for a local action.", time.Now())
+	taskID := task.snapshot().TaskID
+	type commandResult struct {
+		reply     commandReply
+		attempted bool
+		err       error
+	}
+	actionResult := make(chan commandResult, 1)
+	go func() {
+		reply, attempted, err := bridge.executeVisualCommand(context.Background(), testDeviceID, command{
+			Command: "visual_action", TaskID: taskID, Action: "type_text", Text: "safe text",
+		})
+		actionResult <- commandResult{reply: reply, attempted: attempted, err: err}
+	}()
+	var action command
+	if err := connection.ReadJSON(&action); err != nil {
+		t.Fatal(err)
+	}
+	if action.Command != "visual_action" {
+		t.Fatalf("unexpected in-flight command: %#v", action)
+	}
+
+	deleteResult := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		request := httptest.NewRequest(http.MethodDelete, "/api/v1/tasks/"+taskID, nil)
+		request.Header.Set("Authorization", "Bearer "+testAPIToken)
+		response := httptest.NewRecorder()
+		bridge.routes().ServeHTTP(response, request)
+		deleteResult <- response
+	}()
+	var cancellation command
+	if err := connection.ReadJSON(&cancellation); err != nil {
+		t.Fatalf("cancellation did not interrupt the active command: %v", err)
+	}
+	if cancellation.Command != "visual_task_cancel" || cancellation.TaskID != taskID {
+		t.Fatalf("unexpected cancellation command: %#v", cancellation)
+	}
+	if err := connection.WriteJSON(commandReply{ID: cancellation.ID, OK: true, Message: "Task cancellation requested."}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case response := <-deleteResult:
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("cancellation API returned status %d: %s", response.Code, response.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation API did not complete")
+	}
+	if !errors.Is(task.ctx.Err(), context.Canceled) {
+		t.Fatal("task context was not cancelled")
+	}
+
+	if err := connection.WriteJSON(commandReply{ID: action.ID, OK: false, Message: "Visual action cancelled."}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-actionResult:
+		if result.err != nil || !result.attempted || result.reply.OK {
+			t.Fatalf("active action did not return its cancellation result: %#v", result)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("active action did not complete")
 	}
 }
 

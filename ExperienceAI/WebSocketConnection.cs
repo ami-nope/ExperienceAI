@@ -1,35 +1,42 @@
 using System.IO;
 using System.Net.WebSockets;
 using System.Text.Json;
+using System.Threading.Channels;
 
 namespace ExperienceAI;
 
 public sealed class WebSocketConnection
 {
-    private const int MaxMessageBytes = 64 * 1024;
+    private const int MaxMessageBytes = 1024 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly RestrictedCommandDispatcher _dispatcher;
     private readonly Action<string> _log;
-    private readonly string _deviceId;
 
-    public WebSocketConnection(RestrictedCommandDispatcher dispatcher, Action<string> log, string deviceId)
+    public WebSocketConnection(RestrictedCommandDispatcher dispatcher, Action<string> log)
     {
         _dispatcher = dispatcher;
         _log = log;
-        _deviceId = deviceId;
     }
 
-    public async Task RunAsync(Uri endpoint, string bearerToken, Action onConnected, CancellationToken cancellationToken)
+    public async Task RunAsync(
+        Uri endpoint,
+        string bearerToken,
+        string deviceId,
+        Action onConnected,
+        CancellationToken cancellationToken)
     {
         if (endpoint.Scheme != "wss")
         {
             throw new ArgumentException("Only secure wss:// endpoints are supported.", nameof(endpoint));
         }
+        if (!Guid.TryParseExact(deviceId, "D", out _))
+        {
+            throw new ArgumentException("A valid device ID is required.", nameof(deviceId));
+        }
 
         using var socket = new ClientWebSocket();
         socket.Options.SetRequestHeader("Authorization", $"Bearer {bearerToken}");
-        socket.Options.SetRequestHeader("X-Device-ID", _deviceId);
         using var stop = cancellationToken.Register(socket.Abort);
         using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
@@ -46,51 +53,104 @@ public sealed class WebSocketConnection
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        var registration = JsonSerializer.SerializeToUtf8Bytes(
+            new { type = "register", device_id = deviceId }, JsonOptions);
+        await socket.SendAsync(registration, WebSocketMessageType.Text, true, cancellationToken);
         onConnected();
         await Task.Run(() => ReceiveLoopAsync(socket, cancellationToken), cancellationToken);
     }
 
     private async Task ReceiveLoopAsync(WebSocket socket, CancellationToken cancellationToken)
     {
-        while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
+        using var dispatchCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var sendLock = new SemaphoreSlim(1, 1);
+        var dispatchQueue = Channel.CreateBounded<RemoteCommand>(new BoundedChannelOptions(8)
         {
-            var payload = await ReceiveMessageAsync(socket, cancellationToken);
-            if (payload is null)
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.Wait
+        });
+        var dispatchWorker = DispatchQueueAsync(
+            socket, dispatchQueue.Reader, dispatchCancellation.Token, sendLock);
+        try
+        {
+            while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
             {
-                await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, cancellationToken);
-                break;
+                var payload = await ReceiveMessageAsync(socket, cancellationToken);
+                if (payload is null)
+                {
+                    dispatchCancellation.Cancel();
+                    await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, cancellationToken);
+                    break;
+                }
+
+                var command = DeserializeCommand(payload);
+                if (command is null)
+                    continue;
+
+                if (string.Equals(command.Command, "visual_task_cancel", StringComparison.OrdinalIgnoreCase))
+                {
+                    await ProcessCommandAsync(socket, command, dispatchCancellation.Token, sendLock);
+                    continue;
+                }
+
+                if (!dispatchQueue.Writer.TryWrite(command))
+                    throw new WebSocketException("Too many commands are waiting for local execution.");
             }
-            await ProcessMessageAsync(socket, payload, cancellationToken);
+        }
+        finally
+        {
+            dispatchCancellation.Cancel();
+            dispatchQueue.Writer.TryComplete();
+            await dispatchWorker;
         }
     }
 
-    private async Task ProcessMessageAsync(
+    private async Task DispatchQueueAsync(
         WebSocket socket,
-        byte[] payload,
-        CancellationToken cancellationToken)
+        ChannelReader<RemoteCommand> commands,
+        CancellationToken cancellationToken,
+        SemaphoreSlim sendLock)
     {
-        RemoteCommand? command;
+        await foreach (var command in commands.ReadAllAsync(cancellationToken))
+            await ProcessCommandAsync(socket, command, cancellationToken, sendLock);
+    }
+
+    private RemoteCommand? DeserializeCommand(byte[] payload)
+    {
         try
         {
-            command = JsonSerializer.Deserialize<RemoteCommand>(payload, JsonOptions);
+            var command = JsonSerializer.Deserialize<RemoteCommand>(payload, JsonOptions);
+            if (command is null)
+                _log("Rejected empty command message.");
+            return command;
         }
         catch (JsonException ex)
         {
             _log("Rejected malformed command message: " + ex.Message);
-            return;
+            return null;
         }
+    }
 
-        if (command is null)
-        {
-            _log("Rejected empty command message.");
-            return;
-        }
-
+    private async Task ProcessCommandAsync(
+        WebSocket socket,
+        RemoteCommand command,
+        CancellationToken cancellationToken,
+        SemaphoreSlim sendLock)
+    {
         cancellationToken.ThrowIfCancellationRequested();
-        var reply = _dispatcher.Dispatch(command);
+        var reply = await _dispatcher.DispatchAsync(command, cancellationToken);
         _log($"Command '{command.Command ?? "(missing)"}' completed: {(reply.Ok ? "allowed" : "rejected")}.");
         var response = JsonSerializer.SerializeToUtf8Bytes(reply, JsonOptions);
-        await socket.SendAsync(response, WebSocketMessageType.Text, true, cancellationToken);
+        await sendLock.WaitAsync(cancellationToken);
+        try
+        {
+            await socket.SendAsync(response, WebSocketMessageType.Text, true, cancellationToken);
+        }
+        finally
+        {
+            sendLock.Release();
+        }
     }
 
     private static async Task<byte[]?> ReceiveMessageAsync(
@@ -115,7 +175,7 @@ public sealed class WebSocketConnection
 
             if (buffer.Length + result.Count > MaxMessageBytes)
             {
-                throw new WebSocketException("Command message exceeded the 64 KiB limit.");
+                throw new WebSocketException("WebSocket message exceeded the 1 MiB limit.");
             }
 
             buffer.Write(chunk, 0, result.Count);

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.ComponentModel;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace ExperienceAI;
@@ -14,9 +15,48 @@ public sealed class RemoteCommand
 
     [JsonPropertyName("app")]
     public string? App { get; set; }
+
+    [JsonPropertyName("task_id")]
+    public string? TaskId { get; set; }
+
+    [JsonPropertyName("objective")]
+    public string? Objective { get; set; }
+
+    [JsonPropertyName("progress")]
+    public string? Progress { get; set; }
+
+    [JsonPropertyName("action")]
+    public string? Action { get; set; }
+
+    [JsonPropertyName("x")]
+    public int X { get; set; }
+
+    [JsonPropertyName("y")]
+    public int Y { get; set; }
+
+    [JsonPropertyName("to_x")]
+    public int ToX { get; set; }
+
+    [JsonPropertyName("to_y")]
+    public int ToY { get; set; }
+
+    [JsonPropertyName("scroll_x")]
+    public int ScrollX { get; set; }
+
+    [JsonPropertyName("scroll_y")]
+    public int ScrollY { get; set; }
+
+    [JsonPropertyName("text")]
+    public string? Text { get; set; }
+
+    [JsonPropertyName("key")]
+    public string? Key { get; set; }
+
+    [JsonPropertyName("window_title")]
+    public string? WindowTitle { get; set; }
 }
 
-public sealed record CommandReply(string? Id, bool Ok, string Message);
+public sealed record CommandReply(string? Id, bool Ok, string Message, JsonElement? Data = null);
 
 public sealed class RestrictedCommandDispatcher
 {
@@ -26,24 +66,82 @@ public sealed class RestrictedCommandDispatcher
             ["notepad"] = "notepad.exe",
             ["calculator"] = "calc.exe"
         };
+    private readonly VisualAutopilotGate _visualGate;
+    private readonly VisualDesktopController _visualDesktop;
+    private readonly Action<string> _log;
 
-    public CommandReply Dispatch(RemoteCommand command)
+    public RestrictedCommandDispatcher(
+        VisualAutopilotGate? visualGate = null,
+        Func<string, CancellationToken, Task<bool>>? approve = null,
+        Action<string>? log = null)
+    {
+        _visualGate = visualGate ?? new VisualAutopilotGate();
+        _log = log ?? (_ => { });
+        _visualDesktop = new VisualDesktopController(
+            _visualGate,
+            approve ?? ((_, _) => Task.FromResult(false)));
+    }
+
+    public async Task<CommandReply> DispatchAsync(RemoteCommand command, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(command.Id) || command.Id.Length > 128)
         {
             return new CommandReply(null, false, "A command id of 1-128 characters is required.");
         }
 
-        return command.Command?.ToLowerInvariant() switch
+        switch (command.Command?.ToLowerInvariant())
         {
-            "ping" => new CommandReply(command.Id, true, "pong"),
-            "get_status" => new CommandReply(
-                command.Id,
-                true,
-                $"Restricted mode; Windows {Environment.OSVersion.Version}."),
-            "launch_approved_app" => LaunchApprovedApp(command),
-            _ => new CommandReply(command.Id, false, "Command is not allowlisted.")
-        };
+            case "ping":
+                return new CommandReply(command.Id, true, "pong");
+            case "get_status":
+                return new CommandReply(
+                    command.Id,
+                    true,
+                    _visualGate.IsEnabled
+                        ? $"Visual Autopilot enabled; Windows {Environment.OSVersion.Version}."
+                        : $"Restricted mode; Windows {Environment.OSVersion.Version}.");
+            case "launch_approved_app":
+                return LaunchApprovedApp(command);
+            case "visual_task_start":
+                return StartVisualTask(command);
+            case "visual_task_progress":
+                return _visualGate.UpdateTask(command.TaskId ?? "", command.Progress ?? "")
+                    ? new CommandReply(command.Id, true, "Task progress updated.")
+                    : new CommandReply(command.Id, false, "No locally authorised task is active.");
+            case "visual_task_cancel":
+                return _visualGate.CancelTask(command.TaskId ?? "")
+                    ? new CommandReply(command.Id, true, "Task cancellation requested.")
+                    : new CommandReply(command.Id, false, "The task is not active.");
+            case "visual_task_complete":
+                _visualGate.CompleteTask(command.TaskId ?? "", command.Progress ?? "Task finished.");
+                return new CommandReply(command.Id, true, "Task completion recorded.");
+            case "capture_screen":
+            case "list_windows":
+            case "list_accessible_elements":
+            case "launch_visual_app":
+            case "visual_action":
+                try
+                {
+                    return await _visualDesktop.DispatchAsync(command, cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    return new CommandReply(command.Id, false, "Visual action cancelled.");
+                }
+            default:
+                _log($"Rejected command '{command.Command ?? "(missing)"}'.");
+                return new CommandReply(command.Id, false, "Command is not allowlisted.");
+        }
+    }
+
+    private CommandReply StartVisualTask(RemoteCommand command)
+    {
+        if (string.IsNullOrWhiteSpace(command.TaskId) || string.IsNullOrWhiteSpace(command.Objective) ||
+            command.Objective.Length > 4096)
+            return new CommandReply(command.Id, false, "A task ID and objective are required.");
+        return _visualGate.StartTask(command.TaskId, command.Objective, out _)
+            ? new CommandReply(command.Id, true, "Locally authorised Visual Autopilot task started.")
+            : new CommandReply(command.Id, false, "Enable Visual Autopilot locally and stop any current task first.");
     }
 
     private static CommandReply LaunchApprovedApp(RemoteCommand command)

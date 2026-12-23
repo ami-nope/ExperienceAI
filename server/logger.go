@@ -17,6 +17,7 @@ type logRecord struct {
 	Command         string    `json:"command,omitempty"`
 	DeviceID        string    `json:"device_id,omitempty"`
 	RequestID       string    `json:"request_id,omitempty"`
+	TaskID          string    `json:"task_id,omitempty"`
 	OK              *bool     `json:"ok,omitempty"`
 	Message         string    `json:"message,omitempty"`
 	Model           string    `json:"model,omitempty"`
