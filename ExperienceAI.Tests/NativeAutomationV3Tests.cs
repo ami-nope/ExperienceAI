@@ -1,0 +1,412 @@
+using System.IO;
+using System.Text.Json;
+using ExperienceAI;
+using Xunit;
+
+namespace ExperienceAI.Tests;
+
+public sealed class NativeAutomationV3Tests
+{
+    private static DesktopWindow MakeWindow(nint hwnd, uint pid, string process, string title, string className = "WindowClass", string package = "") =>
+        new(title, new WindowIdentity(hwnd, pid, process, className, package), null);
+
+    [Fact]
+    public async Task WindowManagerSupportsListFocusRestoreMinimizeMaximizeCloseResizeSnapAndSwitch()
+    {
+        var notepad = MakeWindow(0x101, 2001, "Notepad", "notes.txt - Notepad");
+        var chrome = MakeWindow(0x202, 2002, "chrome", "Docs - Google Chrome");
+        var backend = new FakeWindowBackend([notepad, chrome], workArea: new WindowBounds(0, 0, 1920, 1080))
+        {
+            ForegroundHandle = chrome.Root.Handle
+        };
+        var manager = new NativeWindowManager(backend);
+
+        var listed = await manager.ExecuteActionAsync(new RemoteCommand { Id = "w-list", Command = "window_action", Operation = "list" }, CancellationToken.None);
+        Assert.True(listed.Ok, listed.Message);
+        Assert.Equal(2, listed.Data!.Value.GetArrayLength());
+
+        var focused = await manager.ExecuteActionAsync(new RemoteCommand { Id = "w-focus", Command = "window_action", Operation = "focus", App = "notepad" }, CancellationToken.None);
+        Assert.True(focused.Ok, focused.Message);
+        Assert.NotNull(focused.WindowActivationMs);
+        Assert.Equal(notepad.Root.Handle, backend.ForegroundHandle);
+
+        var minimized = await manager.ExecuteActionAsync(new RemoteCommand { Id = "w-min", Command = "window_action", Operation = "minimize", App = "notepad" }, CancellationToken.None);
+        Assert.True(minimized.Ok);
+        Assert.True(backend.IsMinimized(notepad.Root.Handle));
+
+        var restored = await manager.ExecuteActionAsync(new RemoteCommand { Id = "w-res", Command = "window_action", Operation = "restore", App = "notepad" }, CancellationToken.None);
+        Assert.True(restored.Ok);
+        Assert.False(backend.IsMinimized(notepad.Root.Handle));
+
+        var maximized = await manager.ExecuteActionAsync(new RemoteCommand { Id = "w-max", Command = "window_action", Operation = "maximize", App = "notepad" }, CancellationToken.None);
+        Assert.True(maximized.Ok);
+        Assert.True(backend.IsMaximized(notepad.Root.Handle));
+
+        var resized = await manager.ExecuteActionAsync(new RemoteCommand { Id = "w-size", Command = "window_action", Operation = "resize", App = "notepad", Width = 2500, Height = 900 }, CancellationToken.None);
+        Assert.True(resized.Ok, resized.Message);
+        Assert.Equal(1920, backend.GetBounds(notepad.Root.Handle).Width);
+        Assert.Equal(900, backend.GetBounds(notepad.Root.Handle).Height);
+
+        foreach (var position in new[] { "left", "right", "top", "bottom", "top_left", "top_right", "bottom_left", "bottom_right", "center" })
+        {
+            var snapped = await manager.ExecuteActionAsync(new RemoteCommand
+            {
+                Id = "w-snap-" + position, Command = "window_action", Operation = "snap", App = "notepad", Position = position
+            }, CancellationToken.None);
+            Assert.True(snapped.Ok, $"{position}: {snapped.Message}");
+            Assert.True(NativeWindowManager.TryCalculateSnapBounds(new WindowBounds(0, 0, 1920, 1080), position, out var expected));
+            Assert.Equal(expected, backend.GetBounds(notepad.Root.Handle));
+        }
+
+        backend.ForegroundHandle = notepad.Root.Handle;
+        var switched = await manager.ExecuteActionAsync(new RemoteCommand { Id = "w-sw", Command = "window_action", Operation = "switch", Direction = "next" }, CancellationToken.None);
+        Assert.True(switched.Ok, switched.Message);
+        Assert.Equal(chrome.Root.Handle, backend.ForegroundHandle);
+
+        var closed = await manager.ExecuteActionAsync(new RemoteCommand { Id = "w-close", Command = "window_action", Operation = "close", App = "notepad" }, CancellationToken.None);
+        Assert.True(closed.Ok);
+        Assert.Contains(notepad.Root.Handle, backend.ClosedHandles);
+    }
+
+    [Fact]
+    public async Task WindowManagerHandlesForegroundLockGracefully()
+    {
+        var notepad = MakeWindow(0x111, 2101, "Notepad", "Locked - Notepad");
+        var other = MakeWindow(0x222, 2202, "chrome", "Other - Chrome");
+        var backend = new FakeWindowBackend([notepad, other], new WindowBounds(0, 0, 1920, 1080))
+        {
+            ForegroundHandle = other.Root.Handle,
+            AllowForegroundChanges = false
+        };
+        var manager = new NativeWindowManager(backend);
+
+        var result = await manager.ExecuteActionAsync(new RemoteCommand
+        {
+            Id = "w-lock", Command = "window_action", Operation = "focus", App = "notepad"
+        }, CancellationToken.None);
+
+        Assert.False(result.Ok);
+        Assert.Equal("foreground_unavailable", result.ErrorCode);
+        Assert.NotNull(result.WindowActivationMs);
+    }
+
+    [Fact]
+    public void WindowManagerMatchesValorantAndUwpPackages()
+    {
+        var val = MakeWindow(0x301, 3001, "VALORANT-Win64-Shipping", "VALORANT");
+        var calc = new DesktopWindow("Calculator",
+            new WindowIdentity(0x302, 3002, "ApplicationFrameHost", "ApplicationFrameWindow", ""),
+            new WindowIdentity(0x303, 3003, "CalculatorApp", "Windows.UI.Core.CoreWindow", "Microsoft.WindowsCalculator_8wekyb3d8bbwe"));
+
+        Assert.True(NativeWindowManager.MatchesApplication(val, "valorant"));
+        Assert.True(NativeWindowManager.MatchesApplication(calc, "calculator"));
+        Assert.Equal("valorant", NativeWindowManager.ResolveAppId(val));
+        Assert.Equal("calculator", NativeWindowManager.ResolveAppId(calc));
+    }
+
+    [Fact]
+    public async Task TextInputPreservesUnicodePrefersValuePatternAndBlocksUnsafeTargets()
+    {
+        var notepad = MakeWindow(0x401, 4001, "Notepad", "draft.txt - Notepad");
+        var winBackend = new FakeWindowBackend([notepad], new WindowBounds(0, 0, 1920, 1080))
+        {
+            ForegroundHandle = notepad.Root.Handle
+        };
+        var inputBackend = new FakeFocusedInputBackend
+        {
+            Target = new FocusedTargetSnapshot(notepad, true, true, false, "ControlType.Edit", "Editor", "txt", "", true, false, "", false, [])
+        };
+        var capability = new NativeTextInputCapability(new NativeWindowManager(winBackend), inputBackend);
+
+        const string exactText = "Hello, 世界! 🚀 Café";
+        var uiaReply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-uia", Command = "type_text", Text = exactText }, CancellationToken.None);
+        Assert.True(uiaReply.Ok, uiaReply.Message);
+        Assert.Equal(exactText, inputBackend.LastValueSet);
+        Assert.Equal("uia_value_pattern", uiaReply.Data!.Value.GetProperty("method").GetString());
+
+        var newlineReply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-nl", Command = "type_text", Text = "hello\nworld" }, CancellationToken.None);
+        Assert.False(newlineReply.Ok);
+        Assert.Equal("invalid_text", newlineReply.ErrorCode);
+
+        inputBackend.Target = new FocusedTargetSnapshot(notepad, true, true, true, "ControlType.Edit", "Secret", "", "", false, false, "", true, []);
+        var pwReply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-pw", Command = "type_text", Text = "abc" }, CancellationToken.None);
+        Assert.False(pwReply.Ok);
+        Assert.Equal("sensitive_field_blocked", pwReply.ErrorCode);
+
+        var terminal = MakeWindow(0x501, 5001, "WindowsTerminal", "PowerShell", "CASCADIA_HOSTING_WINDOW_CLASS");
+        inputBackend.Target = new FocusedTargetSnapshot(terminal, true, true, false, "ControlType.Edit", "", "", "", false, false, "", true, []);
+        var termReply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-term", Command = "type_text", Text = "dir" }, CancellationToken.None);
+        Assert.False(termReply.Ok);
+        Assert.Equal("sensitive_context_blocked", termReply.ErrorCode);
+
+        var selfWin = MakeWindow(0x601, (uint)Environment.ProcessId, "ExperienceAI", "ExperienceAI");
+        inputBackend.Target = new FocusedTargetSnapshot(selfWin, true, true, false, "ControlType.Edit", "", "", "", false, false, "", true, []);
+        var selfReply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-self", Command = "type_text", Text = "hi" }, CancellationToken.None);
+        Assert.False(selfReply.Ok);
+        Assert.Equal("self_target_blocked", selfReply.ErrorCode);
+
+        inputBackend.Target = new FocusedTargetSnapshot(notepad, true, true, false, "ControlType.Button", "Submit", "", "", false, false, "", false, []);
+        var btnReply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-btn", Command = "type_text", Text = "hi" }, CancellationToken.None);
+        Assert.False(btnReply.Ok);
+        Assert.Equal("non_editable_target", btnReply.ErrorCode);
+    }
+
+    [Fact]
+    public async Task TextInputStopsImmediatelyWhenFocusChangesMidTyping()
+    {
+        var notepad = MakeWindow(0x701, 7001, "Notepad", "draft.txt - Notepad");
+        var winBackend = new FakeWindowBackend([notepad], new WindowBounds(0, 0, 1920, 1080))
+        {
+            ForegroundHandle = notepad.Root.Handle
+        };
+        var inputBackend = new FakeFocusedInputBackend
+        {
+            Target = new FocusedTargetSnapshot(notepad, true, true, false, "ControlType.Document", "Body", "", "", false, false, "", true, []),
+            ChangeFocusAfterChunks = 1
+        };
+        var capability = new NativeTextInputCapability(new NativeWindowManager(winBackend), inputBackend);
+
+        var longText = new string('A', 40);
+        var reply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-shift", Command = "type_text", Text = longText }, CancellationToken.None);
+        Assert.False(reply.Ok);
+        Assert.Equal("focus_changed", reply.ErrorCode);
+        Assert.True(inputBackend.TypedText.Length < longText.Length);
+    }
+
+    [Fact]
+    public async Task KeyboardShortcutsAndBrowserActionsRespectAllowlistAndTargetWindow()
+    {
+        var chrome = MakeWindow(0x801, 8001, "chrome", "Home - Google Chrome");
+        var winBackend = new FakeWindowBackend([chrome], new WindowBounds(0, 0, 1920, 1080))
+        {
+            ForegroundHandle = chrome.Root.Handle
+        };
+        var inputBackend = new FakeFocusedInputBackend
+        {
+            Target = new FocusedTargetSnapshot(chrome, true, true, false, "ControlType.Document", "Page", "", "", false, false, "", false, [])
+        };
+        var capability = new NativeTextInputCapability(new NativeWindowManager(winBackend), inputBackend);
+
+        var badShortcut = await capability.ExecuteShortcutAsync(new RemoteCommand { Id = "k-bad", Command = "keyboard_shortcut", Shortcut = "alt_f4" }, CancellationToken.None);
+        Assert.False(badShortcut.Ok);
+        Assert.Equal("invalid_shortcut", badShortcut.ErrorCode);
+
+        var copyReply = await capability.ExecuteShortcutAsync(new RemoteCommand { Id = "k-copy", Command = "keyboard_shortcut", Shortcut = "copy" }, CancellationToken.None);
+        Assert.True(copyReply.Ok, copyReply.Message);
+        Assert.NotEmpty(inputBackend.SentShortcuts);
+
+        var tabReply = await capability.ExecuteBrowserActionAsync(new RemoteCommand { Id = "b-tab", Command = "browser_action", Operation = "new_tab" }, CancellationToken.None);
+        Assert.True(tabReply.Ok, tabReply.Message);
+
+        var terminal = MakeWindow(0x802, 8002, "powershell", "Windows PowerShell");
+        inputBackend.Target = new FocusedTargetSnapshot(terminal, true, true, false, "ControlType.Document", "", "", "", false, false, "", false, []);
+        var termShortcut = await capability.ExecuteShortcutAsync(new RemoteCommand { Id = "k-term", Command = "keyboard_shortcut", Shortcut = "paste" }, CancellationToken.None);
+        Assert.False(termShortcut.Ok);
+        Assert.Equal("sensitive_context_blocked", termShortcut.ErrorCode);
+    }
+
+    [Fact]
+    public async Task DocumentActionsSupportListReadAppendReplaceAndRejectTraversal()
+    {
+        var root = Directory.CreateTempSubdirectory("ExperienceAI-v3-docs-");
+        try
+        {
+            var docs = Path.Combine(root.FullName, "docs");
+            Directory.CreateDirectory(docs);
+            var settings = new NativeSettingsStore(root.FullName);
+            settings.Save(new NativeSettingsSnapshot { DocumentFolder = docs });
+            var capability = new NativeDocumentCapability(settings);
+            var manager = new NativeWindowManager(new FakeWindowBackend([], new WindowBounds(0, 0, 1920, 1080)));
+            var input = new NativeTextInputCapability(manager, new FakeFocusedInputBackend());
+
+            Assert.True(capability.Create(new RemoteCommand
+            {
+                Id = "d-create", Title = "Log", Content = "Line 1", Format = "txt", Folder = "configured"
+            }).Ok);
+            Assert.True(capability.Create(new RemoteCommand
+            {
+                Id = "d-create-docx", Title = "Report", Content = "Alpha", Format = "docx", Folder = "configured"
+            }).Ok);
+
+            var listed = await capability.ExecuteActionAsync(new RemoteCommand { Id = "d-list", Operation = "list", Folder = "configured" }, manager, input, CancellationToken.None);
+            Assert.True(listed.Ok);
+            Assert.Equal(2, listed.Data!.Value.GetArrayLength());
+
+            var appended = await capability.ExecuteActionAsync(new RemoteCommand { Id = "d-app", Operation = "append", Title = "Log", Content = "Line 2", Format = "txt", Folder = "configured" }, manager, input, CancellationToken.None);
+            Assert.True(appended.Ok, appended.Message);
+
+            var readTxt = await capability.ExecuteActionAsync(new RemoteCommand { Id = "d-read", Operation = "read", Title = "Log", Format = "txt", Folder = "configured" }, manager, input, CancellationToken.None);
+            Assert.True(readTxt.Ok);
+            Assert.Equal("Line 1\nLine 2", readTxt.Data!.Value.GetProperty("content").GetString());
+
+            var replacedDocx = await capability.ExecuteActionAsync(new RemoteCommand { Id = "d-rep", Operation = "replace", Title = "Report", Content = "Beta\nGamma", Format = "docx", Folder = "configured" }, manager, input, CancellationToken.None);
+            Assert.True(replacedDocx.Ok, replacedDocx.Message);
+
+            var readDocx = await capability.ExecuteActionAsync(new RemoteCommand { Id = "d-read-docx", Operation = "read", Title = "Report", Format = "docx", Folder = "configured" }, manager, input, CancellationToken.None);
+            Assert.True(readDocx.Ok);
+            Assert.Equal("Beta\nGamma", readDocx.Data!.Value.GetProperty("content").GetString());
+
+            var traversal = await capability.ExecuteActionAsync(new RemoteCommand { Id = "d-trav", Operation = "read", Title = "../secret", Format = "txt", Folder = "configured" }, manager, input, CancellationToken.None);
+            Assert.False(traversal.Ok);
+            Assert.Equal("invalid_document_title", traversal.ErrorCode);
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task SystemStatusIncludesStorageAndBatteryFields()
+    {
+        var reply = await new NativeSystemCapabilities((_, _) => Task.FromResult(false))
+            .GetStatusAsync(new RemoteCommand { Id = "sys-1", Command = "get_status" }, CancellationToken.None);
+
+        Assert.True(reply.Ok, reply.Message);
+        var data = reply.Data!.Value;
+        Assert.True(data.TryGetProperty("memory_used_percent", out _));
+        Assert.True(data.TryGetProperty("battery_status", out _));
+        Assert.True(data.TryGetProperty("drives", out var drives));
+        Assert.Equal(JsonValueKind.Array, drives.ValueKind);
+    }
+
+    [Fact]
+    public async Task RoutinesValidateAndStopOnFailureAndDispatcherReportsTelemetry()
+    {
+        var root = Directory.CreateTempSubdirectory("ExperienceAI-v3-routines-");
+        try
+        {
+            var settings = new NativeSettingsStore(root.FullName);
+            Assert.Throws<InvalidDataException>(() => settings.Save(new NativeSettingsSnapshot
+            {
+                Routines = new Dictionary<string, List<NativeRoutineStep>>
+                {
+                    ["bad"] = [new NativeRoutineStep { Command = "power_action", Operation = "shutdown" }]
+                }
+            }));
+
+            settings.Save(new NativeSettingsSnapshot
+            {
+                Routines = new Dictionary<string, List<NativeRoutineStep>>
+                {
+                    ["mixed"] =
+                    [
+                        new NativeRoutineStep { Command = "window_action", Operation = "list" },
+                        new NativeRoutineStep { Command = "window_action", Operation = "focus", App = "obs" }
+                    ]
+                }
+            });
+
+            var statuses = new List<NativeActionStatus>();
+            var winBackend = new FakeWindowBackend([MakeWindow(0x901, 9001, "Notepad", "One")], new WindowBounds(0, 0, 1920, 1080));
+            var dispatcher = new RestrictedCommandDispatcher(null, (_, _) => Task.FromResult(false), _ => { }, settings, null, winBackend, new FakeFocusedInputBackend());
+            dispatcher.NativeActionChanged += statuses.Add;
+
+            var listReply = await dispatcher.DispatchAsync(new RemoteCommand { Id = "r-list", Command = "list_routines" }, CancellationToken.None);
+            Assert.True(listReply.Ok, listReply.Message);
+            Assert.NotNull(listReply.ExecutionMs);
+            Assert.Equal(1, listReply.Data!.Value.GetArrayLength());
+
+            var runReply = await dispatcher.DispatchAsync(new RemoteCommand { Id = "r-run", Command = "run_routine", Target = "mixed" }, CancellationToken.None);
+            Assert.False(runReply.Ok);
+            Assert.Equal(2, runReply.Data!.Value.GetProperty("failed_step").GetInt32());
+            Assert.NotNull(runReply.ExecutionMs);
+            Assert.Contains(statuses, s => s.Active && s.Target == "mixed");
+            Assert.Contains(statuses, s => !s.Active);
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    private sealed class FakeWindowBackend(List<DesktopWindow> windows, WindowBounds workArea) : IWindowBackend
+    {
+        private readonly Dictionary<nint, WindowBounds> _bounds = windows.ToDictionary(w => w.Root.Handle, _ => new WindowBounds(100, 100, 800, 600));
+        private readonly HashSet<nint> _minimized = [];
+        private readonly HashSet<nint> _maximized = [];
+
+        public nint ForegroundHandle { get; set; }
+        public bool AllowForegroundChanges { get; set; } = true;
+        public List<nint> ClosedHandles { get; } = [];
+
+        public List<DesktopWindow> List() => windows.ToList();
+        public DesktopWindow? Read(nint hwnd) => windows.FirstOrDefault(w => w.Root.Handle == hwnd);
+        public nint RawForeground => ForegroundHandle;
+        public bool IsForeground(DesktopWindow window) => ForegroundHandle == window.Root.Handle && !_minimized.Contains(window.Root.Handle);
+        public bool IsMinimized(nint hwnd) => _minimized.Contains(hwnd);
+        public bool IsMaximized(nint hwnd) => _maximized.Contains(hwnd);
+        public WindowBounds GetBounds(nint hwnd) => _bounds.GetValueOrDefault(hwnd, new WindowBounds(0, 0, 800, 600));
+        public WindowBounds GetWorkArea(nint hwnd) => workArea;
+        public int GetMonitorIndex(nint hwnd) => 0;
+
+        public bool ShowWindow(nint hwnd, int command)
+        {
+            if (command == 6) { _minimized.Add(hwnd); _maximized.Remove(hwnd); }
+            else if (command == 3) { _maximized.Add(hwnd); _minimized.Remove(hwnd); }
+            else if (command == 9) { _minimized.Remove(hwnd); _maximized.Remove(hwnd); }
+            return true;
+        }
+
+        public bool AllowSetForegroundWindow(uint pid) => true;
+        public bool BringWindowToTop(nint hwnd) => true;
+        public bool SetForegroundWindow(nint hwnd)
+        {
+            if (AllowForegroundChanges)
+                ForegroundHandle = hwnd;
+            return AllowForegroundChanges;
+        }
+
+        public bool SetWindowPos(nint hwnd, int x, int y, int width, int height)
+        {
+            _bounds[hwnd] = new WindowBounds(x, y, width, height);
+            return true;
+        }
+
+        public bool PostClose(nint hwnd)
+        {
+            ClosedHandles.Add(hwnd);
+            return true;
+        }
+
+        public IDisposable? SubscribeWindowEvents(Action onChanged) => null;
+        public IDisposable? SubscribeFocusEvents(Action onChanged) => null;
+    }
+
+    private sealed class FakeFocusedInputBackend : IFocusedInputBackend
+    {
+        private int _chunksSent;
+        public FocusedTargetSnapshot? Target { get; set; }
+        public string? LastValueSet { get; private set; }
+        public string TypedText { get; private set; } = string.Empty;
+        public List<IReadOnlyList<ushort>> SentShortcuts { get; } = [];
+        public int ChangeFocusAfterChunks { get; set; }
+
+        public bool IsInputDesktopAccessible() => true;
+        public nint GetForegroundHandle() => ChangeFocusAfterChunks > 0 && _chunksSent >= ChangeFocusAfterChunks
+            ? 0xDEAD
+            : Target?.Window.Root.Handle ?? 0;
+
+        public FocusedTargetSnapshot? CaptureFocusedTarget() => Target;
+        public bool SetElementValue(FocusedTargetSnapshot target, string text)
+        {
+            LastValueSet = text;
+            return true;
+        }
+
+        public bool SendUnicodeChunk(string chunk, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _chunksSent++;
+            TypedText += chunk;
+            return true;
+        }
+
+        public bool SendShortcut(IReadOnlyList<ushort> virtualKeys, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SentShortcuts.Add(virtualKeys);
+            return true;
+        }
+    }
+}

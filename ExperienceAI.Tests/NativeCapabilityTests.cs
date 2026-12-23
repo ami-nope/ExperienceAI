@@ -250,7 +250,7 @@ public sealed class NativeCapabilityTests
             }, CancellationToken.None);
 
             Assert.True(changed.Ok, changed.Message);
-            Assert.Equal(1, approvalCount);
+            Assert.Equal(0, approvalCount);
             Assert.Equal(volume, changed.Data!.Value.GetProperty("volume_percent").GetInt32());
         }
         finally
@@ -333,7 +333,7 @@ public sealed class NativeCapabilityTests
         }, CancellationToken.None);
         Assert.False(unsupportedReply.Ok);
         Assert.Equal("unsupported_hardware", unsupportedReply.ErrorCode);
-        Assert.Equal(1, approvals);
+        Assert.Equal(0, approvals);
 
         var failed = new NativeSystemCapabilities(
             (_, _) => Task.FromResult(true),

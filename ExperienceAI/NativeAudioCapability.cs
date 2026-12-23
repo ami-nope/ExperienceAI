@@ -50,15 +50,20 @@ internal sealed class NativeAudioCapability(Func<string, CancellationToken, Task
             return Failure(command, "target must be speakers or microphone.", "invalid_audio_target");
 
         var operation = command.Operation?.ToLowerInvariant();
-        if (operation is not ("get" or "set_volume" or "mute" or "unmute" or "toggle_mute"))
-            return Failure(command, "operation must be get, set_volume, mute, unmute, or toggle_mute.", "invalid_audio_operation");
+        if (operation is not ("get" or "set_volume" or "volume_up" or "volume_down" or "mute" or "unmute" or "toggle_mute"))
+            return Failure(command, "operation must be get, set_volume, volume_up, volume_down, mute, unmute, or toggle_mute.", "invalid_audio_operation");
         if (operation == "set_volume" && command.Value is not (>= 0 and <= 100))
             return Failure(command, "value must be an integer from 0 to 100.", "invalid_audio_value");
+        if (operation is "volume_up" or "volume_down" && command.Value is not null && command.Value is not (>= 1 and <= 100))
+            return Failure(command, "value must be an integer from 1 to 100 for volume_up/volume_down.", "invalid_audio_value");
         if (command.EndpointId is { Length: > 512 })
             return Failure(command, "endpoint_id is too long.", "invalid_audio_endpoint");
 
+        _ = approve; // Audio controls run automatically in V3; only critical power actions require local approval.
+
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using var enumerator = new MMDeviceEnumerator();
             using var device = ResolveEndpoint(enumerator, flow.Value, command.EndpointId);
             if (device is null)
@@ -66,18 +71,18 @@ internal sealed class NativeAudioCapability(Func<string, CancellationToken, Task
 
             if (operation != "get")
             {
-                var change = operation == "set_volume"
-                    ? $"Set the {command.Target} volume on {device.FriendlyName} to {command.Value}%."
-                    : $"{operation} the {command.Target} endpoint {device.FriendlyName}.";
-                var approved = await approve(change, cancellationToken).ConfigureAwait(false);
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!approved)
-                    return Failure(command, "The local user did not approve this audio-setting change.", "local_approval_denied");
-
+                var currentPercent = device.AudioEndpointVolume.MasterVolumeLevelScalar * 100f;
+                var delta = command.Value ?? 10;
                 switch (operation)
                 {
                     case "set_volume":
                         device.AudioEndpointVolume.MasterVolumeLevelScalar = command.Value!.Value / 100f;
+                        break;
+                    case "volume_up":
+                        device.AudioEndpointVolume.MasterVolumeLevelScalar = Math.Clamp(currentPercent + delta, 0f, 100f) / 100f;
+                        break;
+                    case "volume_down":
+                        device.AudioEndpointVolume.MasterVolumeLevelScalar = Math.Clamp(currentPercent - delta, 0f, 100f) / 100f;
                         break;
                     case "mute":
                         device.AudioEndpointVolume.Mute = true;

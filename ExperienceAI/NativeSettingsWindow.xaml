@@ -11,6 +11,7 @@
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         <StackPanel>
             <TextBlock Text="Native capability settings" FontSize="22" FontWeight="SemiBold"/>
@@ -50,7 +51,15 @@
                 <TextBox x:Name="DocumentFolderBox" VerticalContentAlignment="Center"/>
             </DockPanel>
         </StackPanel>
-        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+        <StackPanel Grid.Row="4" Margin="0,14,0,0">
+            <TextBlock Text="Routines (JSON)" FontWeight="SemiBold"/>
+            <TextBlock Text="Map routine names to ordered safe native steps (max 20 routines, 10 steps each; power and visual actions are disallowed)."
+                       Foreground="#A8BDCF" TextWrapping="Wrap" Margin="0,4,0,6"/>
+            <TextBox x:Name="RoutinesBox" Height="96" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
+                     HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"
+                     Background="#112230" Foreground="#F2F1FA" BorderBrush="#283E50" CaretBrush="#F2F1FA"/>
+        </StackPanel>
+        <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
             <Button Content="Cancel" Background="#203647" Foreground="#C2DFF6" Margin="0,0,8,0"
                     IsCancel="True" Padding="15,6"/>
             <Button Content="Save settings" IsDefault="True" Click="Save_Click" Padding="15,6"/>

@@ -64,6 +64,8 @@ public sealed class WebSocketConnection
     {
         using var dispatchCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var sendLock = new SemaphoreSlim(1, 1);
+        using var readOnlySlots = new SemaphoreSlim(3, 3);
+        var readOnlyTasks = new List<Task>();
         var dispatchQueue = Channel.CreateBounded<RemoteCommand>(new BoundedChannelOptions(8)
         {
             SingleReader = true,
@@ -88,9 +90,19 @@ public sealed class WebSocketConnection
                 if (command is null)
                     continue;
 
-                if (string.Equals(command.Command, "visual_task_cancel", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(command.Command, "visual_task_cancel", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(command.Command, "native_action_cancel", StringComparison.OrdinalIgnoreCase))
                 {
                     await ProcessCommandAsync(socket, command, dispatchCancellation.Token, sendLock);
+                    continue;
+                }
+
+                if (RestrictedCommandDispatcher.IsConcurrentReadOnlyCommand(command))
+                {
+                    readOnlyTasks.RemoveAll(task => task.IsCompleted);
+                    var task = ProcessReadOnlyCommandAsync(
+                        socket, command, dispatchCancellation.Token, sendLock, readOnlySlots);
+                    readOnlyTasks.Add(task);
                     continue;
                 }
 
@@ -103,6 +115,32 @@ public sealed class WebSocketConnection
             dispatchCancellation.Cancel();
             dispatchQueue.Writer.TryComplete();
             await dispatchWorker;
+            if (readOnlyTasks.Count > 0)
+            {
+                try { await Task.WhenAll(readOnlyTasks); }
+                catch (OperationCanceledException) { }
+            }
+        }
+    }
+
+    private async Task ProcessReadOnlyCommandAsync(
+        WebSocket socket,
+        RemoteCommand command,
+        CancellationToken cancellationToken,
+        SemaphoreSlim sendLock,
+        SemaphoreSlim readOnlySlots)
+    {
+        await readOnlySlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await ProcessCommandAsync(socket, command, cancellationToken, sendLock).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            readOnlySlots.Release();
         }
     }
 

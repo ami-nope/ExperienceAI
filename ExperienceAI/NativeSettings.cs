@@ -1,17 +1,51 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace ExperienceAI;
+
+internal sealed record NativeRoutineStep
+{
+    public string Command { get; init; } = string.Empty;
+    public string? App { get; init; }
+    public string? Operation { get; init; }
+    public string? Browser { get; init; }
+    public string? Url { get; init; }
+    public string? Engine { get; init; }
+    public string? Query { get; init; }
+    public string? Target { get; init; }
+    public int? Value { get; init; }
+    public int? DisplayIndex { get; init; }
+    public string? Folder { get; init; }
+    public string? Title { get; init; }
+    public string? Format { get; init; }
+    public string? Position { get; init; }
+    public int? Width { get; init; }
+    public int? Height { get; init; }
+    public string? Direction { get; init; }
+    public string? Shortcut { get; init; }
+    public string? WindowTitle { get; init; }
+}
 
 internal sealed record NativeSettingsSnapshot
 {
     public Dictionary<string, string> ApplicationPaths { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public string DocumentFolder { get; init; } = NativeSettingsStore.DefaultDocumentFolder;
+    public Dictionary<string, List<NativeRoutineStep>> Routines { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 internal sealed class NativeSettingsStore
 {
     private const int MaxSettingsBytes = 64 * 1024;
+    private const int MaxRoutines = 20;
+    private const int MaxRoutineSteps = 10;
+    private static readonly Regex RoutineNamePattern = new("^[A-Za-z0-9 _-]{1,64}$", RegexOptions.Compiled);
+    private static readonly HashSet<string> AllowedRoutineCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "launch_application", "manage_application", "window_action", "open_url", "search_web",
+        "open_website", "spotify_search", "open_folder", "audio_control", "media_control",
+        "display_action", "browser_action", "keyboard_shortcut", "document_action"
+    };
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true
@@ -107,10 +141,35 @@ internal sealed class NativeSettingsStore
             paths[id] = executable;
         }
 
+        var routines = new Dictionary<string, List<NativeRoutineStep>>(StringComparer.OrdinalIgnoreCase);
+        if (settings.Routines is not null)
+        {
+            if (settings.Routines.Count > MaxRoutines)
+                throw new InvalidDataException($"At most {MaxRoutines} routines are supported.");
+            foreach (var (rawName, steps) in settings.Routines)
+            {
+                var name = rawName?.Trim() ?? string.Empty;
+                if (!RoutineNamePattern.IsMatch(name))
+                    throw new InvalidDataException($"Routine name '{rawName}' must be 1-64 letters, digits, spaces, underscores, or hyphens.");
+                if (steps is null || steps.Count is < 1 or > MaxRoutineSteps)
+                    throw new InvalidDataException($"Routine '{name}' must contain 1-{MaxRoutineSteps} steps.");
+                var validatedSteps = new List<NativeRoutineStep>(steps.Count);
+                foreach (var step in steps)
+                {
+                    if (step is null || string.IsNullOrWhiteSpace(step.Command) ||
+                        !AllowedRoutineCommands.Contains(step.Command.Trim()))
+                        throw new InvalidDataException($"Routine '{name}' contains an unsupported command '{step?.Command}'.");
+                    validatedSteps.Add(step with { Command = step.Command.Trim().ToLowerInvariant() });
+                }
+                routines[name] = validatedSteps;
+            }
+        }
+
         return new NativeSettingsSnapshot
         {
             ApplicationPaths = paths,
-            DocumentFolder = ValidateLocalPath(settings.DocumentFolder)
+            DocumentFolder = ValidateLocalPath(settings.DocumentFolder),
+            Routines = routines
         };
     }
 
@@ -126,6 +185,10 @@ internal sealed class NativeSettingsStore
         new()
         {
             ApplicationPaths = new Dictionary<string, string>(settings.ApplicationPaths, StringComparer.OrdinalIgnoreCase),
-            DocumentFolder = settings.DocumentFolder
+            DocumentFolder = settings.DocumentFolder,
+            Routines = settings.Routines.ToDictionary(
+                pair => pair.Key,
+                pair => new List<NativeRoutineStep>(pair.Value),
+                StringComparer.OrdinalIgnoreCase)
         };
 }

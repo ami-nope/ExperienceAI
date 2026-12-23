@@ -11,8 +11,11 @@ internal sealed class NativeApplicationCapability(
     NativeApplicationCatalog catalog,
     NativeSettingsStore settings,
     IProcessStarter processStarter,
-    Func<string, CancellationToken, Task<bool>> approve)
+    Func<string, CancellationToken, Task<bool>> approve,
+    NativeWindowManager? windowManager = null)
 {
+    private readonly NativeWindowManager _windowManager = windowManager ?? new NativeWindowManager();
+    private readonly bool _usesLiveProcessStarter = processStarter is SystemProcessStarter;
     private static readonly IReadOnlyDictionary<string, string> Websites =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -23,20 +26,56 @@ internal sealed class NativeApplicationCapability(
         };
 
     internal CommandReply ListApplications(RemoteCommand command) =>
-        new(command.Id, true, "Supported installed applications listed.", Json(catalog.DiscoverInstalled()));
+        new(command.Id, true, "Supported installed applications listed.",
+            Json(catalog.DiscoverInstalled(command.Refresh == true)));
 
     internal CommandReply Launch(RemoteCommand command)
     {
+        var result = StartApplicationForCommand(command, out var application, out var process);
+        if (result is not null)
+            return result;
+        process?.Dispose();
+        return new CommandReply(command.Id, true, $"Windows accepted the launch request for {application!.Definition.DisplayName}.");
+    }
+
+    internal async Task<CommandReply> LaunchAsync(RemoteCommand command, CancellationToken cancellationToken)
+    {
+        var error = StartApplicationForCommand(command, out var application, out var process);
+        if (error is not null)
+            return error;
+
+        var shouldTrackWindow = process is not null || (application!.IsPackaged && _usesLiveProcessStarter);
+        process?.Dispose();
+        if (!shouldTrackWindow)
+            return new CommandReply(command.Id, true, $"Windows accepted the launch request for {application!.Definition.DisplayName}.");
+
+        var activation = await _windowManager.WaitForAndFocusAppAsync(
+            application!.Definition.Id, TimeSpan.FromMilliseconds(2500), cancellationToken).ConfigureAwait(false);
+        var message = activation.Focused
+            ? $"{application.Definition.DisplayName} launched and focused."
+            : $"Windows accepted the launch request for {application.Definition.DisplayName}.";
+        return new CommandReply(command.Id, true, message,
+            Json(new { app = application.Definition.Id, window_focused = activation.Focused }),
+            WindowActivationMs: activation.ActivationMs);
+    }
+
+    private CommandReply? StartApplicationForCommand(
+        RemoteCommand command,
+        out ResolvedApplication? application,
+        out Process? started)
+    {
+        application = null;
+        started = null;
         if (string.IsNullOrWhiteSpace(command.App) || !NativeApplicationCatalog.AppIds.Contains(command.App))
             return Failure(command, "app must name a supported application.", "invalid_application");
-        var application = catalog.Resolve(command.App);
+        application = catalog.Resolve(command.App);
         if (application is null)
             return Failure(command, "The application is not installed or its configured executable is unavailable.",
                 "application_unavailable");
         try
         {
-            StartApplication(application);
-            return new CommandReply(command.Id, true, $"Windows accepted the launch request for {application.Definition.DisplayName}.");
+            started = processStarter.Start(CreateStartInfo(application));
+            return null;
         }
         catch (Win32Exception ex)
         {
@@ -58,43 +97,18 @@ internal sealed class NativeApplicationCapability(
         var operation = command.Operation?.ToLowerInvariant();
         if (app is null || !NativeApplicationCatalog.AppIds.Contains(app))
             return Failure(command, "app must name a supported application.", "invalid_application");
-        if (operation is not ("focus" or "minimise" or "maximize" or "close"))
-            return Failure(command, "operation must be focus, minimise, maximize, or close.", "invalid_application_operation");
-        if (operation == "close")
-        {
-            var approved = await approve($"Close the {GetDisplayName(app)} window. Unsaved work may be lost.",
-                cancellationToken).ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!approved)
-                return Failure(command, "The local user did not approve closing the application.", "local_approval_denied");
-        }
+        if (operation is not ("focus" or "restore" or "minimize" or "minimise" or "maximize" or "close"))
+            return Failure(command, "operation must be focus, restore, minimize, maximize, or close.", "invalid_application_operation");
 
-        var windows = DesktopWindows.List().Where(window => MatchesApplication(window, app)).ToArray();
-        if (windows.Length == 0)
-            return Failure(command, "No visible window for the requested application is available.", "application_window_unavailable");
-        var target = windows[0];
-        switch (operation)
+        _ = approve; // Graceful close runs automatically in V3; only critical power actions require local approval.
+        return await _windowManager.ExecuteActionAsync(new RemoteCommand
         {
-            case "focus":
-                ShowWindow(target.Root.Handle, 9);
-                _ = SetForegroundWindow(target.Root.Handle);
-                await Task.Delay(150, cancellationToken).ConfigureAwait(false);
-                if (!DesktopWindows.IsForeground(target))
-                    return Failure(command, "Windows refused foreground activation; no input was sent.", "foreground_unavailable");
-                return new CommandReply(command.Id, true, $"{GetDisplayName(app)} is foreground.");
-            case "minimise":
-                _ = ShowWindow(target.Root.Handle, 6);
-                return new CommandReply(command.Id, true, $"{GetDisplayName(app)} was minimized.");
-            case "maximize":
-                _ = ShowWindow(target.Root.Handle, 3);
-                return new CommandReply(command.Id, true, $"{GetDisplayName(app)} was maximized.");
-            case "close":
-                if (!PostMessage(target.Root.Handle, 0x0010, 0, 0))
-                    return Failure(command, "Windows refused the close request.", "application_close_failed");
-                return new CommandReply(command.Id, true, $"A graceful close was requested for {GetDisplayName(app)}.");
-            default:
-                return Failure(command, "Application operation is not supported.", "invalid_application_operation");
-        }
+            Id = command.Id,
+            Command = "window_action",
+            App = app,
+            Operation = operation == "minimise" ? "minimize" : operation,
+            WindowTitle = command.WindowTitle
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     internal CommandReply OpenUrl(RemoteCommand command)
@@ -153,6 +167,8 @@ internal sealed class NativeApplicationCapability(
             return Failure(command, "folder must be a supported Windows location or configured.", "invalid_folder");
         if (!Directory.Exists(folder))
             return Failure(command, "The selected folder does not exist.", "folder_unavailable");
+        if (string.Equals(command.Operation, "list", StringComparison.OrdinalIgnoreCase))
+            return ListFolderContents(command, folder);
         try
         {
             var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "explorer.exe"))
@@ -160,13 +176,126 @@ internal sealed class NativeApplicationCapability(
                 UseShellExecute = false
             };
             startInfo.ArgumentList.Add(folder);
-            _ = processStarter.Start(startInfo);
+            using var process = processStarter.Start(startInfo);
             return new CommandReply(command.Id, true, "Windows accepted the File Explorer request.");
         }
         catch (Win32Exception ex)
         {
             return Failure(command, "Windows could not open File Explorer: " + ex.Message, "folder_open_failed");
         }
+    }
+
+    internal async Task<CommandReply> OpenFolderAsync(RemoteCommand command, CancellationToken cancellationToken)
+    {
+        if (!TryFolder(command.Folder, out var folder))
+            return Failure(command, "folder must be a supported Windows location or configured.", "invalid_folder");
+        if (!Directory.Exists(folder))
+            return Failure(command, "The selected folder does not exist.", "folder_unavailable");
+        var operation = string.IsNullOrWhiteSpace(command.Operation) ? "open" : command.Operation.ToLowerInvariant();
+        if (operation == "list")
+            return ListFolderContents(command, folder);
+        if (operation != "open")
+            return Failure(command, "operation must be open or list.", "invalid_folder_operation");
+        try
+        {
+            var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "explorer.exe"))
+            {
+                UseShellExecute = false
+            };
+            startInfo.ArgumentList.Add(folder);
+            using var process = processStarter.Start(startInfo);
+            if (process is null)
+                return new CommandReply(command.Id, true, "Windows accepted the File Explorer request.");
+            var folderName = Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            long? activationMs = null;
+            if (!string.IsNullOrWhiteSpace(folderName))
+            {
+                var activation = await _windowManager.WaitForAndFocusTitleAsync(
+                    folderName, TimeSpan.FromMilliseconds(1500), cancellationToken).ConfigureAwait(false);
+                activationMs = activation.ActivationMs;
+            }
+            return new CommandReply(command.Id, true, "Windows accepted the File Explorer request.",
+                WindowActivationMs: activationMs);
+        }
+        catch (Win32Exception ex)
+        {
+            return Failure(command, "Windows could not open File Explorer: " + ex.Message, "folder_open_failed");
+        }
+    }
+
+    private static CommandReply ListFolderContents(RemoteCommand command, string folder)
+    {
+        try
+        {
+            var entries = Directory.EnumerateFileSystemEntries(folder)
+                .Take(100)
+                .Select(path =>
+                {
+                    var isDir = Directory.Exists(path);
+                    long? size = null;
+                    if (!isDir)
+                    {
+                        try { size = new FileInfo(path).Length; } catch (IOException) { }
+                    }
+                    return new { name = Path.GetFileName(path), is_directory = isDir, size_bytes = size };
+                })
+                .OrderByDescending(item => item.is_directory)
+                .ThenBy(item => item.name, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            return new CommandReply(command.Id, true, $"{entries.Length} items listed.", Json(entries));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Failure(command, "Windows could not list the folder: " + ex.Message, "folder_list_failed");
+        }
+    }
+
+    internal async Task<CommandReply> OpenUrlAsync(RemoteCommand command, CancellationToken cancellationToken)
+    {
+        if (!TryHttpUrl(command.Url, out var url))
+            return Failure(command, "url must be an absolute HTTP or HTTPS address without embedded credentials.", "invalid_url");
+        return await OpenBrowserAsync(command, command.Browser, url, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<CommandReply> SearchWebAsync(RemoteCommand command, CancellationToken cancellationToken)
+    {
+        var engine = command.Engine?.ToLowerInvariant();
+        if (engine is not ("google" or "youtube"))
+            return Failure(command, "engine must be google or youtube.", "invalid_search_engine");
+        if (string.IsNullOrWhiteSpace(command.Query) || command.Query.Length > 512)
+            return Failure(command, "query must contain 1-512 characters.", "invalid_search_query");
+        var encoded = Uri.EscapeDataString(command.Query.Trim());
+        var url = engine == "google"
+            ? new Uri("https://www.google.com/search?q=" + encoded)
+            : new Uri("https://www.youtube.com/results?search_query=" + encoded);
+        return await OpenBrowserAsync(command, command.Browser, url, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<CommandReply> OpenWebsiteAsync(RemoteCommand command, CancellationToken cancellationToken)
+    {
+        if (command.Target is null || !Websites.TryGetValue(command.Target, out var address))
+            return Failure(command, "target must be google, youtube, twitch, or chatgpt.", "invalid_website");
+        return await OpenBrowserAsync(command, command.Browser, new Uri(address), cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<CommandReply> OpenBrowserAsync(
+        RemoteCommand command,
+        string? browser,
+        Uri url,
+        CancellationToken cancellationToken)
+    {
+        var reply = OpenBrowser(command, browser, url);
+        if (!reply.Ok || !_usesLiveProcessStarter)
+            return reply;
+
+        var browserId = string.IsNullOrWhiteSpace(browser) ? "default" : browser.ToLowerInvariant();
+        if (browserId is "chrome" or "brave" or "edge" or "firefox")
+        {
+            var activation = await _windowManager.WaitForAndFocusAppAsync(
+                browserId, TimeSpan.FromMilliseconds(1500), cancellationToken).ConfigureAwait(false);
+            return reply with { WindowActivationMs = activation.ActivationMs };
+        }
+        return reply;
     }
 
     private CommandReply OpenBrowser(RemoteCommand command, string? browser, Uri url)

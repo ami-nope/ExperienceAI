@@ -1,7 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
-using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Windows;
 using Forms = System.Windows.Forms;
 
@@ -44,6 +44,10 @@ public partial class NativeSettingsWindow : Window
                     current.ApplicationPaths.GetValueOrDefault(definition.Id))));
         ApplicationList.ItemsSource = _applications;
         DocumentFolderBox.Text = current.DocumentFolder;
+        RoutinesBox.Text = JsonSerializer.Serialize(current.Routines, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            WriteIndented = true
+        });
     }
 
     private void BrowseApplication_Click(object sender, RoutedEventArgs e)
@@ -93,15 +97,20 @@ public partial class NativeSettingsWindow : Window
             var documentFolder = Path.GetFullPath(DocumentFolderBox.Text.Trim());
             if (!Directory.Exists(documentFolder))
                 throw new InvalidDataException("Choose an existing document folder.");
+            var routinesText = string.IsNullOrWhiteSpace(RoutinesBox.Text) ? "{}" : RoutinesBox.Text.Trim();
+            var routines = JsonSerializer.Deserialize<Dictionary<string, List<NativeRoutineStep>>>(
+                routinesText, new JsonSerializerOptions(JsonSerializerDefaults.Web))
+                ?? throw new InvalidDataException("Routines must be a valid JSON object.");
             _settings.Save(new NativeSettingsSnapshot
             {
                 ApplicationPaths = applicationPaths,
-                DocumentFolder = documentFolder
+                DocumentFolder = documentFolder,
+                Routines = routines
             });
             DialogResult = true;
             Close();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or JsonException)
         {
             System.Windows.MessageBox.Show(
                 this, ex.Message, "Native capability settings", MessageBoxButton.OK, MessageBoxImage.Warning);

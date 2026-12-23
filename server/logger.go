@@ -10,26 +10,50 @@ import (
 	"time"
 )
 
+type latencyBreakdown struct {
+	IntentParseMS      int64 `json:"intent_parse_ms,omitempty"`
+	WebSocketMS        int64 `json:"websocket_ms,omitempty"`
+	WindowsExecutionMS int64 `json:"windows_execution_ms,omitempty"`
+	WindowActivationMS int64 `json:"window_activation_ms,omitempty"`
+	AIInferenceMS      int64 `json:"ai_inference_ms,omitempty"`
+	PersonalityMS      int64 `json:"personality_ms,omitempty"`
+}
+
+func (l *latencyBreakdown) add(other latencyBreakdown) {
+	l.IntentParseMS += other.IntentParseMS
+	l.WebSocketMS += other.WebSocketMS
+	l.WindowsExecutionMS += other.WindowsExecutionMS
+	l.WindowActivationMS += other.WindowActivationMS
+	l.AIInferenceMS += other.AIInferenceMS
+	l.PersonalityMS += other.PersonalityMS
+}
+
 type logRecord struct {
-	Timestamp       time.Time `json:"timestamp"`
-	Level           string    `json:"level"`
-	Event           string    `json:"event"`
-	Command         string    `json:"command,omitempty"`
-	DeviceID        string    `json:"device_id,omitempty"`
-	RequestID       string    `json:"request_id,omitempty"`
-	TaskID          string    `json:"task_id,omitempty"`
-	OK              *bool     `json:"ok,omitempty"`
-	Message         string    `json:"message,omitempty"`
-	Model           string    `json:"model,omitempty"`
-	LatencyMS       int64     `json:"latency_ms,omitempty"`
-	PromptTokens    int       `json:"prompt_tokens,omitempty"`
-	CandidateTokens int       `json:"candidate_tokens,omitempty"`
-	TotalTokens     int       `json:"total_tokens,omitempty"`
-	ToolCalls       int       `json:"tool_calls,omitempty"`
-	ToolOutcomes    string    `json:"tool_outcomes,omitempty"`
-	Outcome         string    `json:"outcome,omitempty"`
-	TerminationReason string `json:"termination_reason,omitempty"`
-	VisualInference *visualInferenceDiagnostic `json:"visual_inference,omitempty"`
+	Timestamp          time.Time                  `json:"timestamp"`
+	Level              string                     `json:"level"`
+	Event              string                     `json:"event"`
+	Command            string                     `json:"command,omitempty"`
+	DeviceID           string                     `json:"device_id,omitempty"`
+	RequestID          string                     `json:"request_id,omitempty"`
+	TaskID             string                     `json:"task_id,omitempty"`
+	OK                 *bool                      `json:"ok,omitempty"`
+	Message            string                     `json:"message,omitempty"`
+	Model              string                     `json:"model,omitempty"`
+	LatencyMS          int64                      `json:"latency_ms,omitempty"`
+	IntentParseMS      int64                      `json:"intent_parse_ms,omitempty"`
+	WebSocketMS        int64                      `json:"websocket_ms,omitempty"`
+	WindowsExecutionMS int64                      `json:"windows_execution_ms,omitempty"`
+	WindowActivationMS int64                      `json:"window_activation_ms,omitempty"`
+	AIInferenceMS      int64                      `json:"ai_inference_ms,omitempty"`
+	PersonalityMS      int64                      `json:"personality_ms,omitempty"`
+	PromptTokens       int                        `json:"prompt_tokens,omitempty"`
+	CandidateTokens    int                        `json:"candidate_tokens,omitempty"`
+	TotalTokens        int                        `json:"total_tokens,omitempty"`
+	ToolCalls          int                        `json:"tool_calls,omitempty"`
+	ToolOutcomes       string                     `json:"tool_outcomes,omitempty"`
+	Outcome            string                     `json:"outcome,omitempty"`
+	TerminationReason  string                     `json:"termination_reason,omitempty"`
+	VisualInference    *visualInferenceDiagnostic `json:"visual_inference,omitempty"`
 }
 
 type jsonLineLogger struct {

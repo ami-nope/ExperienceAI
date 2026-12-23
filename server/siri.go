@@ -214,8 +214,27 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 	ctx, cancel := context.WithTimeout(parent, b.aiConfig.requestTimeout)
 	defer cancel()
 	detailed := siriDetailedRequestPattern.MatchString(message)
-	if call, matched := deterministicNativeIntent(message); matched {
-		outcome := executeFunctionCall(ctx, b.siriDeviceID, call, b.aiExecutor)
+	var lat latencyBreakdown
+
+	intentStarted := time.Now()
+	call, matched := deterministicNativeIntent(message)
+	lat.IntentParseMS = time.Since(intentStarted).Milliseconds()
+
+	if matched {
+		measuredExecute := func(execCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
+			cmdStart := time.Now()
+			reply, attempted, err := b.aiExecutor(execCtx, devID, cmd)
+			roundTripMS := time.Since(cmdStart).Milliseconds()
+			lat.WindowsExecutionMS += reply.ExecutionMS
+			lat.WindowActivationMS += reply.WindowActivationMS
+			wsMS := roundTripMS - reply.ExecutionMS
+			if wsMS < 0 {
+				wsMS = 0
+			}
+			lat.WebSocketMS += wsMS
+			return reply, attempted, err
+		}
+		outcome := executeFunctionCall(ctx, b.siriDeviceID, call, measuredExecute)
 		succeeded := outcome.action.Outcome == "executed" && outcome.action.OK != nil && *outcome.action.OK
 		reply := conciseSiriActionReply(outcome.action)
 		if !detailed {
@@ -224,7 +243,10 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		model := "native-router"
 		personalizedOK := false
 		if succeeded {
-			if personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, reply, "confirmed_result", detailed, false); ok {
+			persStart := time.Now()
+			personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, reply, "confirmed_result", detailed, false)
+			lat.PersonalityMS = time.Since(persStart).Milliseconds()
+			if ok {
 				reply = personalized
 				model = usedModel
 				personalizedOK = true
@@ -233,19 +255,27 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		if !personalizedOK && (!succeeded || !detailed) {
 			reply = limitSiriOneLiner(reply, siriPersonalityMaxWords)
 		}
-		return siriResponse{OK: outcome.action.OK != nil && *outcome.action.OK,
+		res := siriResponse{OK: outcome.action.OK != nil && *outcome.action.OK,
 			Reply: reply, Model: model, LatencyMS: time.Since(started).Milliseconds()}
+		b.logSiriRequest(res, lat, "native")
+		return res
 	}
 	if b.ai == nil || b.ai.apiKey == "" {
-		return siriResponse{OK: false, Reply: "AI service is unavailable right now.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+		res := siriResponse{OK: false, Reply: "AI service is unavailable right now.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+		b.logSiriRequest(res, lat, "unavailable")
+		return res
 	}
 	select {
 	case b.aiSemaphore <- struct{}{}:
 		defer func() { <-b.aiSemaphore }()
 	case <-ctx.Done():
-		return siriResponse{OK: false, Reply: "Request timed out, please try again.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+		res := siriResponse{OK: false, Reply: "Request timed out, please try again.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+		b.logSiriRequest(res, lat, "timeout")
+		return res
 	default:
-		return siriResponse{OK: false, Reply: "AI service is busy, try again.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+		res := siriResponse{OK: false, Reply: "AI service is busy, try again.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+		b.logSiriRequest(res, lat, "busy")
+		return res
 	}
 	execMaxTokens := siriMaxOutputTokens
 	maxReplyBytes := siriMaxReplyBytes
@@ -257,22 +287,29 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		ctx, nil, message, b.siriDeviceID, b.aiConfig.maxToolCalls, b.aiExecutor,
 		b.ai.model, execMaxTokens, siriExecutionInstruction(),
 	)
+	lat.add(run.latency)
 	if err != nil {
 		reply := "Could not complete request, try again."
+		outcome := "failed"
 		if isTimeoutError(err) || errors.Is(err, context.DeadlineExceeded) {
 			reply = "Request timed out, please try again."
+			outcome = "timeout"
 		}
-		return siriResponse{OK: false, Reply: reply, Model: run.model, LatencyMS: time.Since(started).Milliseconds()}
+		res := siriResponse{OK: false, Reply: reply, Model: run.model, LatencyMS: time.Since(started).Milliseconds()}
+		b.logSiriRequest(res, lat, outcome)
+		return res
 	}
 	unconfirmed := hasUnconfirmedAction(run.actions) ||
 		(len(run.actions) == 0 && run.usage.ToolCallCount == 0 && requestsSupportedAction(message))
 	if unconfirmed {
-		return siriResponse{
+		res := siriResponse{
 			OK:        false,
 			Reply:     conciseSiriUnconfirmedReply(run.actions),
 			Model:     run.model,
 			LatencyMS: time.Since(started).Milliseconds(),
 		}
+		b.logSiriRequest(res, lat, "unconfirmed")
+		return res
 	}
 	reply := strings.TrimSpace(run.reply)
 	if len(reply) > maxReplyBytes {
@@ -290,7 +327,10 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 			contextType = "confirmed_result"
 			groundedText = summarizeActions(run.actions)
 		}
-		if personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, groundedText, contextType, detailed, true); ok {
+		persStart := time.Now()
+		personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, groundedText, contextType, detailed, true)
+		lat.PersonalityMS = time.Since(persStart).Milliseconds()
+		if ok {
 			reply = personalized
 			model = usedModel
 			personalizedOK = true
@@ -299,7 +339,31 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 	if !personalizedOK && !detailed {
 		reply = limitSiriOneLiner(reply, siriPersonalityMaxWords)
 	}
-	return siriResponse{OK: true, Reply: reply, Model: model, LatencyMS: time.Since(started).Milliseconds()}
+	res := siriResponse{OK: true, Reply: reply, Model: model, LatencyMS: time.Since(started).Milliseconds()}
+	b.logSiriRequest(res, lat, "success")
+	return res
+}
+
+func (b *bridge) logSiriRequest(result siriResponse, lat latencyBreakdown, outcome string) {
+	if b.logger == nil {
+		return
+	}
+	ok := result.OK
+	_ = b.logger.write(logRecord{
+		Level:              "info",
+		Event:              "siri_request",
+		DeviceID:           b.siriDeviceID,
+		Model:              result.Model,
+		OK:                 &ok,
+		LatencyMS:          result.LatencyMS,
+		IntentParseMS:      lat.IntentParseMS,
+		WebSocketMS:        lat.WebSocketMS,
+		WindowsExecutionMS: lat.WindowsExecutionMS,
+		WindowActivationMS: lat.WindowActivationMS,
+		AIInferenceMS:      lat.AIInferenceMS,
+		PersonalityMS:      lat.PersonalityMS,
+		Outcome:            outcome,
+	})
 }
 
 func siriExecutionInstruction() string {

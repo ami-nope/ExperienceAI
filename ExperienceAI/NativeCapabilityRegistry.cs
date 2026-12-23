@@ -1,7 +1,12 @@
+using System.Text.Json;
+
 namespace ExperienceAI;
 
 internal sealed class NativeCapabilityRegistry
 {
+    private readonly NativeSettingsStore _settings;
+    private readonly NativeWindowManager _windows;
+    private readonly NativeTextInputCapability _textInput;
     private readonly NativeApplicationCapability _applications;
     private readonly NativeAudioCapability _audio;
     private readonly NativeDocumentCapability _documents;
@@ -11,13 +16,18 @@ internal sealed class NativeCapabilityRegistry
     internal NativeCapabilityRegistry(
         NativeSettingsStore settings,
         Func<string, CancellationToken, Task<bool>> approve,
-        IProcessStarter? processStarter = null)
+        IProcessStarter? processStarter = null,
+        IWindowBackend? windowBackend = null,
+        IFocusedInputBackend? inputBackend = null)
     {
+        _settings = settings;
+        _windows = new NativeWindowManager(windowBackend);
+        _textInput = new NativeTextInputCapability(_windows, inputBackend);
+        var starter = processStarter ?? new SystemProcessStarter();
         var catalog = new NativeApplicationCatalog(settings);
-        _applications = new NativeApplicationCapability(
-            catalog, settings, processStarter ?? new SystemProcessStarter(), approve);
+        _applications = new NativeApplicationCapability(catalog, settings, starter, approve, _windows);
         _audio = new NativeAudioCapability(approve);
-        _documents = new NativeDocumentCapability(settings);
+        _documents = new NativeDocumentCapability(settings, starter);
         _system = new NativeSystemCapabilities(approve);
     }
 
@@ -27,13 +37,17 @@ internal sealed class NativeCapabilityRegistry
         {
             "get_status" => Wrap(_system.GetStatusAsync(command, cancellationToken)),
             "list_applications" => Task.FromResult<CommandReply?>(_applications.ListApplications(command)),
-            "launch_application" => Task.FromResult<CommandReply?>(_applications.Launch(command)),
+            "launch_application" => Wrap(_applications.LaunchAsync(command, cancellationToken)),
             "manage_application" => Wrap(_applications.ManageAsync(command, cancellationToken)),
-            "open_url" => Task.FromResult<CommandReply?>(_applications.OpenUrl(command)),
-            "search_web" => Task.FromResult<CommandReply?>(_applications.SearchWeb(command)),
-            "open_website" => Task.FromResult<CommandReply?>(_applications.OpenWebsite(command)),
+            "window_action" => Wrap(_windows.ExecuteActionAsync(command, cancellationToken)),
+            "type_text" => Wrap(_textInput.TypeTextAsync(command, cancellationToken)),
+            "keyboard_shortcut" => Wrap(_textInput.ExecuteShortcutAsync(command, cancellationToken)),
+            "browser_action" => Wrap(_textInput.ExecuteBrowserActionAsync(command, cancellationToken)),
+            "open_url" => Wrap(_applications.OpenUrlAsync(command, cancellationToken)),
+            "search_web" => Wrap(_applications.SearchWebAsync(command, cancellationToken)),
+            "open_website" => Wrap(_applications.OpenWebsiteAsync(command, cancellationToken)),
             "spotify_search" => Task.FromResult<CommandReply?>(_applications.SpotifySearch(command)),
-            "open_folder" => Task.FromResult<CommandReply?>(_applications.OpenFolder(command)),
+            "open_folder" => Wrap(_applications.OpenFolderAsync(command, cancellationToken)),
             "list_audio_devices" => Task.FromResult<CommandReply?>(_audio.ListDevices(command)),
             "audio_control" => Wrap(_audio.ControlAsync(command, cancellationToken)),
             "media_control" => Wrap(_media.ExecuteAsync(command, cancellationToken)),
@@ -45,15 +59,102 @@ internal sealed class NativeCapabilityRegistry
                     "operation must be list or set_brightness.", ErrorCode: "invalid_display_operation"))
             },
             "create_document" => Task.FromResult<CommandReply?>(_documents.Create(command)),
+            "document_action" => Wrap(_documents.ExecuteActionAsync(command, _windows, _textInput, cancellationToken)),
+            "list_routines" => Task.FromResult<CommandReply?>(ListRoutines(command)),
+            "run_routine" => Wrap(RunRoutineAsync(command, cancellationToken)),
             "power_action" => Wrap(_system.PowerAsync(command, cancellationToken)),
             _ => null
         };
         return result ?? Task.FromResult<CommandReply?>(null);
     }
 
-    private static Task<CommandReply?> Wrap(Task<CommandReply> operation) =>
-        WrapAsync(operation);
+    internal CommandReply ListRoutines(RemoteCommand command)
+    {
+        var routines = _settings.Current.Routines
+            .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(pair => new
+            {
+                name = pair.Key,
+                step_count = pair.Value.Count,
+                commands = pair.Value.Select(step => step.Command).ToArray()
+            })
+            .ToArray();
+        return new CommandReply(command.Id, true, $"{routines.Length} routines configured.",
+            JsonSerializer.SerializeToElement(routines));
+    }
 
-    private static async Task<CommandReply?> WrapAsync(Task<CommandReply> operation) =>
+    internal async Task<CommandReply> RunRoutineAsync(RemoteCommand command, CancellationToken cancellationToken)
+    {
+        var name = command.Target?.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+            return new CommandReply(command.Id, false, "target must name a configured routine.",
+                ErrorCode: "invalid_routine");
+
+        var routines = _settings.Current.Routines;
+        if (!routines.TryGetValue(name, out var steps) || steps.Count == 0)
+            return new CommandReply(command.Id, false, $"Routine '{name}' is not configured.",
+                ErrorCode: "routine_not_found");
+
+        var results = new List<object>(steps.Count);
+        long totalActivationMs = 0;
+        var hasActivation = false;
+
+        for (var i = 0; i < steps.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var step = steps[i];
+            var stepCommand = new RemoteCommand
+            {
+                Id = $"{command.Id}-step-{i + 1}",
+                Command = step.Command,
+                App = step.App,
+                Operation = step.Operation,
+                Browser = step.Browser,
+                Url = step.Url,
+                Engine = step.Engine,
+                Query = step.Query,
+                Target = step.Target,
+                Value = step.Value,
+                DisplayIndex = step.DisplayIndex,
+                Folder = step.Folder,
+                Title = step.Title,
+                Format = step.Format,
+                Position = step.Position,
+                Width = step.Width,
+                Height = step.Height,
+                Direction = step.Direction,
+                Shortcut = step.Shortcut,
+                WindowTitle = step.WindowTitle
+            };
+
+            var reply = await DispatchAsync(stepCommand, cancellationToken).ConfigureAwait(false);
+            if (reply is null)
+                reply = new CommandReply(stepCommand.Id, false, $"Unsupported routine command '{step.Command}'.",
+                    ErrorCode: "command_not_allowlisted");
+
+            if (reply.WindowActivationMs is { } actMs)
+            {
+                totalActivationMs += actMs;
+                hasActivation = true;
+            }
+            results.Add(new { step = i + 1, command = step.Command, ok = reply.Ok, message = reply.Message, error_code = reply.ErrorCode });
+
+            if (!reply.Ok)
+            {
+                return new CommandReply(command.Id, false,
+                    $"Routine '{name}' stopped at step {i + 1} ({step.Command}): {reply.Message}",
+                    JsonSerializer.SerializeToElement(new { routine = name, completed = i, failed_step = i + 1, steps = results }),
+                    ErrorCode: reply.ErrorCode ?? "routine_step_failed",
+                    WindowActivationMs: hasActivation ? totalActivationMs : null);
+            }
+        }
+
+        return new CommandReply(command.Id, true,
+            $"Routine '{name}' completed ({steps.Count} steps).",
+            JsonSerializer.SerializeToElement(new { routine = name, completed = steps.Count, steps = results }),
+            WindowActivationMs: hasActivation ? totalActivationMs : null);
+    }
+
+    private static async Task<CommandReply?> Wrap(Task<CommandReply> operation) =>
         await operation.ConfigureAwait(false);
 }

@@ -43,7 +43,7 @@ var modelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 var approvedAppIntentPattern = regexp.MustCompile(`\b(open|launch|start)\b.*\b(notepad|calculator)\b|\b(notepad|calculator)\b.*\b(open|launch|start)\b`)
 var deviceProbeIntentPattern = regexp.MustCompile(`\b(ping|check (the )?(connection|status)|get status|status of (the )?(agent|device)|is (the )?(agent|device) (online|connected))\b`)
-var directActionVerbs = `(?:open|launch|start|run|click|type|press|take|get|capture|share|control|use|access|check|view|browse|read|write|delete|move|copy|create|execute|install|uninstall|shutdown|restart|send|connect|disconnect|enable|disable|turn|screenshot|screen share)`
+var directActionVerbs = `(?:open|launch|start|run|click|type|press|take|get|capture|share|control|use|access|check|view|browse|read|write|delete|move|copy|paste|cut|undo|redo|save|refresh|close|create|execute|install|uninstall|shutdown|restart|send|connect|disconnect|enable|disable|turn|snap|resize|minimize|minimise|maximize|restore|switch|mute|unmute|volume|battery|routine|screenshot|screen share)`
 var directDesktopActionPattern = regexp.MustCompile(
 	`(?i)^\s*(please\s+)?` + directActionVerbs + `\b|^\s*(can|could|would)\s+you\s+(please\s+)?` +
 		directActionVerbs + `\b|^\s*i\s+(want|need)\s+you\s+to\s+` + directActionVerbs + `\b`,
@@ -213,13 +213,14 @@ type chatAction struct {
 }
 
 type chatResponse struct {
-	Reply     string       `json:"reply"`
-	Actions   []chatAction `json:"actions"`
-	SessionID string       `json:"session_id"`
-	RequestID string       `json:"request_id,omitempty"`
-	Model     string       `json:"model"`
-	LatencyMS int64        `json:"latency_ms"`
-	Usage     tokenUsage   `json:"token_usage"`
+	Reply            string            `json:"reply"`
+	Actions          []chatAction      `json:"actions"`
+	SessionID        string            `json:"session_id"`
+	RequestID        string            `json:"request_id,omitempty"`
+	Model            string            `json:"model"`
+	LatencyMS        int64             `json:"latency_ms"`
+	LatencyBreakdown *latencyBreakdown `json:"latency_breakdown,omitempty"`
+	Usage            tokenUsage        `json:"token_usage"`
 }
 
 type chatTurn struct {
@@ -518,6 +519,7 @@ type chatRun struct {
 	reply              string
 	actions            []chatAction
 	usage              tokenUsage
+	latency            latencyBreakdown
 	model              string
 	finalTextFromModel bool
 }
@@ -545,7 +547,7 @@ func (c *geminiClient) generate(ctx context.Context, model string, contents []ge
 }
 
 func defaultGeminiSystemInstruction() string {
-	return "You are ExperienceAI, a Windows personal assistant. Use only the typed native capabilities provided when the user explicitly requests an action. Prefer native application, browser, audio, media, display, document, folder, and system APIs; do not use Visual Autopilot for tasks those capabilities can complete. Never invent or claim success; rely on the confirmed function response. Sensitive Windows settings, application closing, and power actions require local approval and may be denied. Never request shell, arbitrary code execution, credentials, or unrestricted file paths. Document creation is limited to the configured local folder and never overwrites."
+	return "You are ExperienceAI, a Windows personal assistant. Use only the typed native capabilities provided when the user explicitly requests an action. Prefer native application, window, text input, shortcut, browser, audio, media, display, document, folder, routine, and system APIs; do not use Visual Autopilot for tasks those capabilities can complete. For multi-step native workflows, prefer execute_action_plan with explicit step dependencies rather than making one inference round per simple operation. Never invent or claim success; rely on the confirmed function response. Power actions (lock, sleep, restart, shutdown) require local approval and may be denied; ordinary native actions run automatically. Never request shell, arbitrary code execution, credentials, or unrestricted file paths. Document creation and editing are limited to the configured or default ExperienceAI folder."
 }
 
 func (c *geminiClient) generateWithInstruction(
@@ -863,14 +865,44 @@ func nativeGeminiTools() []geminiToolSet {
 			}, "app"),
 		},
 		{Name: "list_applications", Description: "List locally discovered installed applications from ExperienceAI's fixed allowlist.",
-			Parameters: objectSchema(map[string]any{})},
-		{Name: "launch_application", Description: "Launch an installed application from the fixed ExperienceAI registry.",
+			Parameters: objectSchema(map[string]any{
+				"refresh": map[string]any{"type": "BOOLEAN", "description": "Optional flag to bypass the discovery cache."},
+			})},
+		{Name: "launch_application", Description: "Launch an installed application from the fixed ExperienceAI registry and wait to focus its window.",
 			Parameters: objectSchema(map[string]any{"app": stringSchema("Allowlisted application ID.", apps...)}, "app")},
-		{Name: "manage_application", Description: "Focus, minimize, maximize, or gracefully close a permitted application. Closing requires local approval.",
+		{Name: "manage_application", Description: "Focus, restore, minimize, maximize, or gracefully close a permitted application.",
 			Parameters: objectSchema(map[string]any{
 				"app":       stringSchema("Allowlisted application ID.", apps...),
-				"operation": stringSchema("Window operation.", "focus", "minimise", "maximize", "close"),
+				"operation": stringSchema("Window operation.", "focus", "restore", "minimize", "minimise", "maximize", "close"),
 			}, "app", "operation")},
+		{Name: "window_action", Description: "List, focus, restore, minimize, maximize, close, resize, snap, or switch application windows.",
+			Parameters: objectSchema(map[string]any{
+				"operation":    stringSchema("Window operation.", "list", "focus", "restore", "minimize", "maximize", "close", "resize", "snap", "switch"),
+				"app":          stringSchema("Optional allowlisted application ID.", apps...),
+				"window_title": stringSchema("Optional window title substring."),
+				"position":     stringSchema("Required for snap.", "left", "right", "top", "bottom", "top_left", "top_right", "bottom_left", "bottom_right", "center"),
+				"width":        integerSchema("Required for resize (200-7680).", 200, 7680),
+				"height":       integerSchema("Required for resize (150-4320).", 150, 4320),
+				"direction":    stringSchema("Optional for switch.", "next", "previous"),
+			}, "operation")},
+		{Name: "type_text", Description: "Insert exact literal text (no Enter, tabs, or control characters) into the currently focused editable control. Blocked in password fields and terminals.",
+			Parameters: objectSchema(map[string]any{
+				"text":         stringSchema("Exact text to insert (1-4000 chars)."),
+				"app":          stringSchema("Optional allowlisted app to focus first.", apps...),
+				"window_title": stringSchema("Optional window title substring to focus first."),
+			}, "text")},
+		{Name: "keyboard_shortcut", Description: "Send one allowlisted editing shortcut to a safe foreground window.",
+			Parameters: objectSchema(map[string]any{
+				"shortcut":     stringSchema("Shortcut name.", "copy", "cut", "paste", "undo", "redo", "select_all", "save", "find", "bold", "italic", "underline", "escape"),
+				"app":          stringSchema("Optional allowlisted app to focus first.", apps...),
+				"window_title": stringSchema("Optional window title substring to focus first."),
+			}, "shortcut")},
+		{Name: "browser_action", Description: "Manage browser tabs and navigation shortcuts in a supported browser window.",
+			Parameters: objectSchema(map[string]any{
+				"operation": stringSchema("Browser tab operation.", "new_tab", "close_tab", "reopen_tab", "next_tab", "previous_tab", "refresh", "back", "forward", "focus_address_bar", "switch_tab"),
+				"browser":   stringSchema("Optional target browser.", browsers...),
+				"value":     integerSchema("Tab index 1-9 for switch_tab.", 1, 9),
+			}, "operation")},
 		{Name: "open_url", Description: "Open an absolute HTTP or HTTPS address in an installed browser; embedded credentials and other schemes are rejected.",
 			Parameters: objectSchema(map[string]any{
 				"url":     stringSchema("Absolute HTTP or HTTPS URL."),
@@ -893,11 +925,11 @@ func nativeGeminiTools() []geminiToolSet {
 			}, "query")},
 		{Name: "list_audio_devices", Description: "List active speaker and microphone endpoints so a later audio command can target one.",
 			Parameters: objectSchema(map[string]any{})},
-		{Name: "audio_control", Description: "Read or change volume/mute on the default or explicitly selected audio endpoint. Changes require local approval.",
+		{Name: "audio_control", Description: "Read or change volume/mute on the default or explicitly selected audio endpoint.",
 			Parameters: objectSchema(map[string]any{
 				"target":      stringSchema("Audio flow.", "speakers", "microphone"),
-				"operation":   stringSchema("Audio operation.", "get", "set_volume", "mute", "unmute", "toggle_mute"),
-				"value":       integerSchema("Required for set_volume; percentage from 0 to 100.", 0, 100),
+				"operation":   stringSchema("Audio operation.", "get", "set_volume", "volume_up", "volume_down", "mute", "unmute", "toggle_mute"),
+				"value":       integerSchema("Percentage 0-100 for set_volume or step 1-100 for volume_up/volume_down.", 0, 100),
 				"endpoint_id": stringSchema("Optional exact ID from list_audio_devices."),
 			}, "target", "operation")},
 		{Name: "media_control", Description: "List or control a system media session through Windows media-session APIs.",
@@ -905,7 +937,7 @@ func nativeGeminiTools() []geminiToolSet {
 				"operation": stringSchema("Media operation.", "list", "play", "pause", "toggle", "next", "previous"),
 				"app":       stringSchema("Optional media source filter.", "spotify", "chrome", "brave", "edge", "firefox"),
 			}, "operation")},
-		{Name: "display_action", Description: "List displays or set a supported display's brightness. Brightness changes require local approval.",
+		{Name: "display_action", Description: "List displays (with work area) or set a supported display's brightness.",
 			Parameters: objectSchema(map[string]any{
 				"operation":     stringSchema("Display operation.", "list", "set_brightness"),
 				"display_index": integerSchema("Display index from list; required for set_brightness.", 0, 15),
@@ -918,10 +950,44 @@ func nativeGeminiTools() []geminiToolSet {
 				"format":  stringSchema("Document format.", "txt", "docx"),
 				"folder":  stringSchema("Only the configured folder or the default documents folder.", "configured", "documents"),
 			}, "title", "content", "format", "folder")},
-		{Name: "open_folder", Description: "Open a supported Windows folder or the locally configured document folder in File Explorer.",
+		{Name: "document_action", Description: "List, read, open, append, replace, or save documents inside the authorized ExperienceAI folder.",
 			Parameters: objectSchema(map[string]any{
-				"folder": stringSchema("Folder alias; no raw paths are accepted.", "desktop", "documents", "downloads", "pictures", "music", "videos", "configured"),
+				"operation":    stringSchema("Document operation.", "list", "read", "open", "append", "replace", "save"),
+				"title":        stringSchema("Document title without extension or path."),
+				"content":      stringSchema("Content for append or replace."),
+				"format":       stringSchema("Document format.", "txt", "docx"),
+				"folder":       stringSchema("Authorized folder alias.", "configured", "documents"),
+				"app":          stringSchema("Optional app to focus for save.", apps...),
+				"window_title": stringSchema("Optional window title for save."),
+			}, "operation")},
+		{Name: "open_folder", Description: "Open or list a supported Windows folder or the locally configured document folder.",
+			Parameters: objectSchema(map[string]any{
+				"folder":    stringSchema("Folder alias; no raw paths are accepted.", "desktop", "documents", "downloads", "pictures", "music", "videos", "configured"),
+				"operation": stringSchema("Optional operation.", "open", "list"),
 			}, "folder")},
+		{Name: "list_routines", Description: "List locally configured multi-action routines.",
+			Parameters: objectSchema(map[string]any{})},
+		{Name: "run_routine", Description: "Run a locally configured multi-action routine by name.",
+			Parameters: objectSchema(map[string]any{
+				"target": stringSchema("Configured routine name."),
+			}, "target")},
+		{Name: "execute_action_plan", Description: "Execute 1-6 allowlisted native actions as a bounded dependency-verified plan. Independent read-only steps run concurrently.",
+			Parameters: objectSchema(map[string]any{
+				"steps": map[string]any{
+					"type":        "ARRAY",
+					"description": "Ordered list of 1-6 native steps.",
+					"items": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"id":         stringSchema("Unique step id (1-32 chars)."),
+							"command":    stringSchema("Allowlisted native command name."),
+							"args":       map[string]any{"type": "OBJECT", "description": "Typed arguments for the command."},
+							"depends_on": map[string]any{"type": "ARRAY", "items": map[string]any{"type": "STRING"}, "description": "Earlier step IDs that must succeed first."},
+						},
+						"required": []string{"id", "command"},
+					},
+				},
+			}, "steps")},
 		{Name: "power_action", Description: "Lock, sleep, restart, or shut down Windows. Every action requires explicit local approval.",
 			Parameters: objectSchema(map[string]any{
 				"operation": stringSchema("Power action.", "lock", "sleep", "restart", "shutdown"),
@@ -964,9 +1030,11 @@ func (c *geminiClient) runChatWithInstruction(
 
 	for generation := 0; generation < maxFunctionRounds+2; generation++ {
 		useTools := generation < maxFunctionRounds && toolCallCount < maxCalls
+		inferStarted := time.Now()
 		providerResponse, usedModel, err := c.generateWithInstructionLimit(
 			ctx, activeModel, contents, useTools, instruction, maxOutputTokens,
 		)
+		run.latency.AIInferenceMS += time.Since(inferStarted).Milliseconds()
 		run.model = usedModel
 		activeModel = usedModel
 		if err != nil {
@@ -1028,8 +1096,33 @@ func (c *geminiClient) runChatWithInstruction(
 					outcome = rejectedToolOutcome(call, "per_request_tool_limit", "The per-request tool call limit was reached.")
 					run.actions = append(run.actions, outcome.action)
 					seenCalls[callKey] = outcome
+				} else if call.Name == "execute_action_plan" {
+					planOutcome, stepActions, planLatency := executeActionPlan(ctx, deviceID, call, execute)
+					outcome = planOutcome
+					run.latency.add(planLatency)
+					run.actions = append(run.actions, stepActions...)
+					if len(stepActions) > 1 {
+						toolCallCount += len(stepActions) - 1
+						run.usage.ToolCallCount = toolCallCount
+					}
+					seenCalls[callKey] = outcome
 				} else {
-					outcome = executeFunctionCall(ctx, deviceID, call, execute)
+					var execLat latencyBreakdown
+					measuredExecute := func(execCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
+						started := time.Now()
+						reply, attempted, execErr := execute(execCtx, devID, cmd)
+						roundTripMS := time.Since(started).Milliseconds()
+						execLat.WindowsExecutionMS += reply.ExecutionMS
+						execLat.WindowActivationMS += reply.WindowActivationMS
+						wsMS := roundTripMS - reply.ExecutionMS
+						if wsMS < 0 {
+							wsMS = 0
+						}
+						execLat.WebSocketMS += wsMS
+						return reply, attempted, execErr
+					}
+					outcome = executeFunctionCall(ctx, deviceID, call, measuredExecute)
+					run.latency.add(execLat)
 					run.actions = append(run.actions, outcome.action)
 					seenCalls[callKey] = outcome
 				}
@@ -1255,7 +1348,20 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			return command{}, args, errors.New("app must be notepad or calculator")
 		}
 		return command{Command: "launch_approved_app", App: app}, args, nil
-	case "list_applications", "list_audio_devices":
+	case "list_applications":
+		if err := validateKeys(nil, "refresh"); err != nil {
+			return command{}, args, errors.New("list_applications accepts only optional refresh")
+		}
+		requested := command{Command: call.Name}
+		if rawRefresh, exists := call.Args["refresh"]; exists {
+			var refresh bool
+			if err := json.Unmarshal(rawRefresh, &refresh); err != nil {
+				return command{}, args, errors.New("refresh must be a boolean")
+			}
+			requested.Refresh = refresh
+		}
+		return requested, args, nil
+	case "list_audio_devices", "list_routines":
 		if err := validateKeys(nil); err != nil {
 			return command{}, args, errors.New("this function accepts no arguments")
 		}
@@ -1274,11 +1380,190 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			return command{}, args, err
 		}
 		app, appErr := stringValue("app", mapKeys(nativeApps)...)
-		operation, operationErr := stringValue("operation", "focus", "minimise", "maximize", "close")
+		operation, operationErr := stringValue("operation", "focus", "restore", "minimize", "minimise", "maximize", "close")
 		if appErr != nil || operationErr != nil {
 			return command{}, args, errors.New("app or operation is not allowlisted")
 		}
 		return command{Command: call.Name, App: app, Operation: operation}, args, nil
+	case "window_action":
+		if err := validateKeys([]string{"operation"}, "app", "window_title", "position", "width", "height", "direction"); err != nil {
+			return command{}, args, err
+		}
+		operation, err := stringValue("operation", "list", "focus", "restore", "minimize", "minimise", "maximize", "close", "resize", "snap", "switch")
+		if err != nil {
+			return command{}, args, errors.New("window operation is not allowlisted")
+		}
+		requested := command{Command: call.Name, Operation: operation}
+		if _, exists := call.Args["app"]; exists {
+			requested.App, err = stringValue("app", mapKeys(nativeApps)...)
+			if err != nil {
+				return command{}, args, errors.New("app is not allowlisted")
+			}
+		}
+		if _, exists := call.Args["window_title"]; exists {
+			requested.WindowTitle, err = stringValue("window_title")
+			if err != nil || len(requested.WindowTitle) > 256 {
+				return command{}, args, errors.New("window_title is invalid")
+			}
+		}
+		if _, exists := call.Args["position"]; exists {
+			requested.Position, err = stringValue("position",
+				"left", "right", "top", "bottom", "top_left", "top_right", "bottom_left", "bottom_right", "center")
+			if err != nil {
+				return command{}, args, errors.New("position is invalid")
+			}
+		}
+		if _, exists := call.Args["width"]; exists {
+			requested.Width, err = readInteger("width")
+			if err != nil {
+				return command{}, args, errors.New("width must be an integer")
+			}
+		}
+		if _, exists := call.Args["height"]; exists {
+			requested.Height, err = readInteger("height")
+			if err != nil {
+				return command{}, args, errors.New("height must be an integer")
+			}
+		}
+		if _, exists := call.Args["direction"]; exists {
+			requested.Direction, err = stringValue("direction", "next", "previous")
+			if err != nil {
+				return command{}, args, errors.New("direction must be next or previous")
+			}
+		}
+		if !validCommand(requested) {
+			return command{}, args, errors.New("window_action arguments failed validation")
+		}
+		return requested, args, nil
+	case "type_text":
+		if err := validateKeys([]string{"text"}, "app", "window_title"); err != nil {
+			return command{}, args, err
+		}
+		text, err := readRawString("text")
+		if err != nil || text == "" || len(text) > 4000 || hasControlChar(text) {
+			return command{}, args, errors.New("text must be 1-4000 characters without control characters")
+		}
+		requested := command{Command: call.Name, Text: text}
+		if _, exists := call.Args["app"]; exists {
+			requested.App, err = stringValue("app", mapKeys(nativeApps)...)
+			if err != nil {
+				return command{}, args, errors.New("app is not allowlisted")
+			}
+		}
+		if _, exists := call.Args["window_title"]; exists {
+			requested.WindowTitle, err = stringValue("window_title")
+			if err != nil || len(requested.WindowTitle) > 256 {
+				return command{}, args, errors.New("window_title is invalid")
+			}
+		}
+		return requested, args, nil
+	case "keyboard_shortcut":
+		if err := validateKeys([]string{"shortcut"}, "app", "window_title"); err != nil {
+			return command{}, args, err
+		}
+		shortcut, err := stringValue("shortcut",
+			"copy", "cut", "paste", "undo", "redo", "select_all", "save", "find", "bold", "italic", "underline", "escape")
+		if err != nil {
+			return command{}, args, errors.New("shortcut is not allowlisted")
+		}
+		requested := command{Command: call.Name, Shortcut: shortcut}
+		if _, exists := call.Args["app"]; exists {
+			requested.App, err = stringValue("app", mapKeys(nativeApps)...)
+			if err != nil {
+				return command{}, args, errors.New("app is not allowlisted")
+			}
+		}
+		if _, exists := call.Args["window_title"]; exists {
+			requested.WindowTitle, err = stringValue("window_title")
+			if err != nil || len(requested.WindowTitle) > 256 {
+				return command{}, args, errors.New("window_title is invalid")
+			}
+		}
+		return requested, args, nil
+	case "browser_action":
+		if err := validateKeys([]string{"operation"}, "browser", "value"); err != nil {
+			return command{}, args, err
+		}
+		operation, err := stringValue("operation",
+			"new_tab", "close_tab", "reopen_tab", "next_tab", "previous_tab", "refresh", "back", "forward", "focus_address_bar", "switch_tab")
+		if err != nil {
+			return command{}, args, errors.New("browser operation is not allowlisted")
+		}
+		requested := command{Command: call.Name, Operation: operation}
+		if _, exists := call.Args["browser"]; exists {
+			requested.Browser, err = stringValue("browser", "default", "chrome", "brave", "edge", "firefox")
+			if err != nil {
+				return command{}, args, errors.New("browser is not allowlisted")
+			}
+		}
+		if _, exists := call.Args["value"]; exists {
+			requested.Value, err = readInteger("value")
+			if err != nil {
+				return command{}, args, errors.New("value must be an integer")
+			}
+		}
+		if !validCommand(requested) {
+			return command{}, args, errors.New("browser_action arguments failed validation")
+		}
+		return requested, args, nil
+	case "document_action":
+		if err := validateKeys([]string{"operation"}, "title", "content", "format", "folder", "app", "window_title"); err != nil {
+			return command{}, args, err
+		}
+		operation, err := stringValue("operation", "list", "read", "open", "append", "replace", "save")
+		if err != nil {
+			return command{}, args, errors.New("document operation is not allowlisted")
+		}
+		requested := command{Command: call.Name, Operation: operation}
+		if _, exists := call.Args["title"]; exists {
+			requested.Title, err = stringValue("title")
+			if err != nil {
+				return command{}, args, errors.New("title must be a string")
+			}
+		}
+		if _, exists := call.Args["content"]; exists {
+			requested.Content, err = readRawString("content")
+			if err != nil {
+				return command{}, args, errors.New("content must be a string")
+			}
+		}
+		if _, exists := call.Args["format"]; exists {
+			requested.Format, err = stringValue("format", "txt", "docx")
+			if err != nil {
+				return command{}, args, errors.New("format must be txt or docx")
+			}
+		}
+		if _, exists := call.Args["folder"]; exists {
+			requested.Folder, err = stringValue("folder", "configured", "documents")
+			if err != nil {
+				return command{}, args, errors.New("folder must be configured or documents")
+			}
+		}
+		if _, exists := call.Args["app"]; exists {
+			requested.App, err = stringValue("app", mapKeys(nativeApps)...)
+			if err != nil {
+				return command{}, args, errors.New("app is not allowlisted")
+			}
+		}
+		if _, exists := call.Args["window_title"]; exists {
+			requested.WindowTitle, err = stringValue("window_title")
+			if err != nil || len(requested.WindowTitle) > 256 {
+				return command{}, args, errors.New("window_title is invalid")
+			}
+		}
+		if !validCommand(requested) {
+			return command{}, args, errors.New("document_action arguments failed validation")
+		}
+		return requested, args, nil
+	case "run_routine":
+		if err := validateKeys([]string{"target"}); err != nil {
+			return command{}, args, err
+		}
+		target, err := stringValue("target")
+		if err != nil || target == "" || len(target) > 64 {
+			return command{}, args, errors.New("target must name a configured routine")
+		}
+		return command{Command: call.Name, Target: target}, args, nil
 	case "open_url":
 		if err := validateKeys([]string{"url"}, "browser"); err != nil {
 			return command{}, args, err
@@ -1342,7 +1627,7 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			return command{}, args, err
 		}
 		target, targetErr := stringValue("target", "speakers", "microphone")
-		operation, operationErr := stringValue("operation", "get", "set_volume", "mute", "unmute", "toggle_mute")
+		operation, operationErr := stringValue("operation", "get", "set_volume", "volume_up", "volume_down", "mute", "unmute", "toggle_mute")
 		if targetErr != nil || operationErr != nil {
 			return command{}, args, errors.New("target or audio operation is invalid")
 		}
@@ -1429,14 +1714,21 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 		}
 		return requested, args, nil
 	case "open_folder":
-		if err := validateKeys([]string{"folder"}); err != nil {
+		if err := validateKeys([]string{"folder"}, "operation"); err != nil {
 			return command{}, args, err
 		}
 		folder, err := stringValue("folder", "desktop", "documents", "downloads", "pictures", "music", "videos", "configured")
 		if err != nil {
 			return command{}, args, errors.New("folder is not allowlisted")
 		}
-		return command{Command: call.Name, Folder: folder}, args, nil
+		requested := command{Command: call.Name, Folder: folder}
+		if _, exists := call.Args["operation"]; exists {
+			requested.Operation, err = stringValue("operation", "open", "list")
+			if err != nil {
+				return command{}, args, errors.New("operation must be open or list")
+			}
+		}
+		return requested, args, nil
 	case "power_action":
 		if err := validateKeys([]string{"operation"}); err != nil {
 			return command{}, args, err
@@ -1501,6 +1793,8 @@ func summarizeActions(actions []chatAction) string {
 			lines = append(lines, fmt.Sprintf("%s was not executed because the device was unavailable.", action.Name))
 		case "failed", "rejected":
 			lines = append(lines, fmt.Sprintf("%s did not succeed: %s", action.Name, action.Result))
+		case "skipped":
+			lines = append(lines, fmt.Sprintf("%s skipped: %s", action.Name, action.Result))
 		case "deduplicated":
 			lines = append(lines, fmt.Sprintf("%s was not run again; the earlier result was reused.", action.Name))
 		}
@@ -1541,15 +1835,17 @@ func canonicalActionNames(actions []chatAction) string {
 		name := action.Name
 		switch name {
 		case "ping", "get_status", "launch_approved_app", "list_applications", "launch_application",
-			"manage_application", "open_url", "search_web", "open_website", "spotify_search",
+			"manage_application", "window_action", "type_text", "keyboard_shortcut", "browser_action",
+			"open_url", "search_web", "open_website", "spotify_search",
 			"list_audio_devices", "audio_control", "media_control", "display_action",
-			"create_document", "open_folder", "power_action":
+			"create_document", "document_action", "open_folder", "list_routines", "run_routine",
+			"execute_action_plan", "power_action":
 		default:
 			name = "unallowlisted"
 		}
 		outcome := action.Outcome
 		switch outcome {
-		case "executed", "failed", "rejected", "unknown", "not_executed", "deduplicated":
+		case "executed", "failed", "rejected", "skipped", "unknown", "not_executed", "deduplicated":
 		default:
 			outcome = "unknown"
 		}

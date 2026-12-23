@@ -182,14 +182,22 @@ type command struct {
 	WindowTitle string `json:"window_title,omitempty"`
 	ElementName string `json:"element_name,omitempty"`
 	ControlType string `json:"control_type,omitempty"`
+	Position    string `json:"position,omitempty"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+	Direction   string `json:"direction,omitempty"`
+	Shortcut    string `json:"shortcut,omitempty"`
+	Refresh     bool   `json:"refresh,omitempty"`
 }
 
 type commandReply struct {
-	ID        string          `json:"id"`
-	OK        bool            `json:"ok"`
-	Message   string          `json:"message"`
-	Data      json.RawMessage `json:"data,omitempty"`
-	ErrorCode string          `json:"error_code,omitempty"`
+	ID                 string          `json:"id"`
+	OK                 bool            `json:"ok"`
+	Message            string          `json:"message"`
+	Data               json.RawMessage `json:"data,omitempty"`
+	ErrorCode          string          `json:"error_code,omitempty"`
+	ExecutionMS        int64           `json:"execution_ms,omitempty"`
+	WindowActivationMS int64           `json:"window_activation_ms,omitempty"`
 }
 
 type bridge struct {
@@ -433,7 +441,30 @@ func (b *bridge) executeCommand(ctx context.Context, deviceID string, requested 
 	if !validCommand(requested) {
 		return commandReply{}, false, errors.New("command is not allowlisted")
 	}
-	return b.sendCommand(ctx, deviceID, requested, commandTimeout)
+	return b.sendCommandWithMode(ctx, deviceID, requested, commandTimeout, !isConcurrentReadOnlyCommand(requested))
+}
+
+func isConcurrentReadOnlyCommand(requested command) bool {
+	name := strings.ToLower(requested.Command)
+	op := strings.ToLower(requested.Operation)
+	switch name {
+	case "ping", "get_status", "list_applications", "list_audio_devices", "list_routines":
+		return true
+	case "display_action":
+		return op == "list"
+	case "audio_control":
+		return op == "get"
+	case "media_control":
+		return op == "list"
+	case "window_action":
+		return op == "list"
+	case "document_action":
+		return op == "list"
+	case "open_folder":
+		return op == "list"
+	default:
+		return false
+	}
 }
 
 func (b *bridge) executeVisualCommand(ctx context.Context, deviceID string, requested command) (commandReply, bool, error) {
@@ -659,7 +690,82 @@ func validCommand(requested command) bool {
 		return nativeApps[strings.ToLower(requested.App)]
 	case "manage_application":
 		return nativeApps[strings.ToLower(requested.App)] &&
-			oneOf(strings.ToLower(requested.Operation), "focus", "minimise", "maximize", "close")
+			oneOf(strings.ToLower(requested.Operation), "focus", "restore", "minimize", "minimise", "maximize", "close")
+	case "window_action":
+		op := strings.ToLower(requested.Operation)
+		if !oneOf(op, "list", "focus", "restore", "minimize", "minimise", "maximize", "close", "resize", "snap", "switch") {
+			return false
+		}
+		if requested.App != "" && !nativeApps[strings.ToLower(requested.App)] {
+			return false
+		}
+		if op == "resize" {
+			return requested.Width >= 200 && requested.Width <= 7680 && requested.Height >= 150 && requested.Height <= 4320
+		}
+		if op == "snap" {
+			return oneOf(strings.ToLower(requested.Position),
+				"left", "right", "top", "bottom", "top_left", "top_right", "bottom_left", "bottom_right", "center")
+		}
+		if op == "switch" && requested.Direction != "" {
+			return oneOf(strings.ToLower(requested.Direction), "next", "previous")
+		}
+		return true
+	case "type_text":
+		if requested.Text == "" || len(requested.Text) > 4000 {
+			return false
+		}
+		for _, ch := range requested.Text {
+			if ch < 0x20 {
+				return false
+			}
+		}
+		return requested.App == "" || nativeApps[strings.ToLower(requested.App)]
+	case "keyboard_shortcut":
+		return oneOf(strings.ToLower(requested.Shortcut),
+			"copy", "cut", "paste", "undo", "redo", "select_all", "save", "find", "bold", "italic", "underline", "escape") &&
+			(requested.App == "" || nativeApps[strings.ToLower(requested.App)])
+	case "browser_action":
+		op := strings.ToLower(requested.Operation)
+		if !oneOf(op, "new_tab", "close_tab", "reopen_tab", "next_tab", "previous_tab",
+			"refresh", "back", "forward", "focus_address_bar", "switch_tab") {
+			return false
+		}
+		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox") {
+			return false
+		}
+		if op == "switch_tab" {
+			return requested.Value >= 1 && requested.Value <= 9
+		}
+		return true
+	case "document_action":
+		op := strings.ToLower(requested.Operation)
+		if !oneOf(op, "list", "read", "open", "append", "replace", "save") {
+			return false
+		}
+		if op == "save" {
+			return requested.App == "" || nativeApps[strings.ToLower(requested.App)]
+		}
+		if !oneOf(strings.ToLower(requested.Folder), "", "configured", "documents") {
+			return false
+		}
+		if op == "list" {
+			return true
+		}
+		if strings.TrimSpace(requested.Title) == "" || len(requested.Title) > 120 ||
+			strings.ContainsAny(requested.Title, `/\:`) || strings.Contains(requested.Title, "..") ||
+			!oneOf(strings.ToLower(requested.Format), "", "txt", "docx") {
+			return false
+		}
+		if op == "append" || op == "replace" {
+			return len(requested.Content) > 0 && len(requested.Content) <= 30_000
+		}
+		return true
+	case "list_routines":
+		return requested.App == "" && requested.Operation == "" && requested.URL == ""
+	case "run_routine":
+		return strings.TrimSpace(requested.Target) != "" && len(requested.Target) <= 64
+	case "native_action_cancel":
+		return true
 	case "open_url":
 		return safeHTTPURL(requested.URL) &&
 			oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox")
@@ -673,12 +779,16 @@ func validCommand(requested command) bool {
 	case "spotify_search":
 		return strings.TrimSpace(requested.Query) != "" && len(requested.Query) <= 512
 	case "audio_control":
+		op := strings.ToLower(requested.Operation)
 		if !oneOf(strings.ToLower(requested.Target), "speakers", "microphone") ||
-			!oneOf(strings.ToLower(requested.Operation), "get", "set_volume", "mute", "unmute", "toggle_mute") ||
+			!oneOf(op, "get", "set_volume", "volume_up", "volume_down", "mute", "unmute", "toggle_mute") ||
 			len(requested.EndpointID) > 512 {
 			return false
 		}
-		return strings.ToLower(requested.Operation) != "set_volume" || requested.Value >= 0 && requested.Value <= 100
+		if op == "volume_up" || op == "volume_down" {
+			return requested.Value == 0 || (requested.Value >= 1 && requested.Value <= 100)
+		}
+		return op != "set_volume" || requested.Value >= 0 && requested.Value <= 100
 	case "media_control":
 		return oneOf(strings.ToLower(requested.Operation), "list", "play", "pause", "toggle", "next", "previous") &&
 			oneOf(strings.ToLower(requested.App), "", "spotify", "chrome", "brave", "edge", "firefox")
@@ -695,7 +805,8 @@ func validCommand(requested command) bool {
 			oneOf(strings.ToLower(requested.Folder), "configured", "documents")
 	case "open_folder":
 		return oneOf(strings.ToLower(requested.Folder), "desktop", "documents", "downloads",
-			"pictures", "music", "videos", "configured")
+			"pictures", "music", "videos", "configured") &&
+			oneOf(strings.ToLower(requested.Operation), "", "open", "list")
 	case "power_action":
 		return oneOf(strings.ToLower(requested.Operation), "lock", "sleep", "restart", "shutdown")
 	default:

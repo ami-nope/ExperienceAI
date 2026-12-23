@@ -95,21 +95,40 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	if call, matched := deterministicNativeIntent(body.Message); matched {
+	intentStarted := time.Now()
+	call, matched := deterministicNativeIntent(body.Message)
+	intentParseMS := time.Since(intentStarted).Milliseconds()
+	if matched {
 		started := time.Now()
-		outcome := executeFunctionCall(request.Context(), body.DeviceID, call, b.aiExecutor)
+		var execLat latencyBreakdown
+		execLat.IntentParseMS = intentParseMS
+		measuredExecute := func(execCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
+			cmdStart := time.Now()
+			reply, attempted, err := b.aiExecutor(execCtx, devID, cmd)
+			roundTripMS := time.Since(cmdStart).Milliseconds()
+			execLat.WindowsExecutionMS += reply.ExecutionMS
+			execLat.WindowActivationMS += reply.WindowActivationMS
+			wsMS := roundTripMS - reply.ExecutionMS
+			if wsMS < 0 {
+				wsMS = 0
+			}
+			execLat.WebSocketMS += wsMS
+			return reply, attempted, err
+		}
+		outcome := executeFunctionCall(request.Context(), body.DeviceID, call, measuredExecute)
 		replyText := summarizeActions([]chatAction{outcome.action})
 		if replyText == "" {
 			replyText = "The native action returned no confirmed result."
 		}
 		result := chatResponse{
-			Reply: replyText,
-			Actions: []chatAction{outcome.action},
-			SessionID: body.SessionID,
-			RequestID: requestID,
-			Model: "native-router",
-			LatencyMS: time.Since(started).Milliseconds(),
-			Usage: tokenUsage{ToolCallCount: 1},
+			Reply:            replyText,
+			Actions:          []chatAction{outcome.action},
+			SessionID:        body.SessionID,
+			RequestID:        requestID,
+			Model:            "native-router",
+			LatencyMS:        time.Since(started).Milliseconds(),
+			LatencyBreakdown: &execLat,
+			Usage:            tokenUsage{ToolCallCount: 1},
 		}
 		b.aiSessions.appendTurn(entry, chatTurn{Contents: []geminiContent{
 			textContent("user", body.Message), textContent("model", replyText),
@@ -136,13 +155,16 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 	ctx, cancel := context.WithTimeout(request.Context(), b.aiConfig.requestTimeout)
 	defer cancel()
 	run, runErr := b.ai.runChat(ctx, entry.turns, body.Message, body.DeviceID, b.aiConfig.maxToolCalls, b.aiExecutor)
+	run.latency.IntentParseMS = intentParseMS
+	lat := run.latency
 	responseBody := chatResponse{
-		Reply:     run.reply,
-		Actions:   run.actions,
-		SessionID: body.SessionID,
-		RequestID: requestID,
-		Model:     run.model,
-		Usage:     run.usage,
+		Reply:            run.reply,
+		Actions:          run.actions,
+		SessionID:        body.SessionID,
+		RequestID:        requestID,
+		Model:            run.model,
+		LatencyBreakdown: &lat,
+		Usage:            run.usage,
 	}
 	if responseBody.Actions == nil {
 		responseBody.Actions = []chatAction{}
@@ -193,19 +215,29 @@ func (b *bridge) logAIRequest(deviceID string, result chatResponse, outcome stri
 	if b.logger == nil {
 		return
 	}
+	var lat latencyBreakdown
+	if result.LatencyBreakdown != nil {
+		lat = *result.LatencyBreakdown
+	}
 	if err := b.logger.write(logRecord{
-		Level:           "info",
-		Event:           "ai_chat",
-		DeviceID:        deviceID,
-		RequestID:       result.RequestID,
-		Model:           result.Model,
-		LatencyMS:       result.LatencyMS,
-		PromptTokens:    result.Usage.PromptTokens,
-		CandidateTokens: result.Usage.CandidateTokens,
-		TotalTokens:     result.Usage.TotalTokens,
-		ToolCalls:       result.Usage.ToolCallCount,
-		ToolOutcomes:    canonicalActionNames(result.Actions),
-		Outcome:         outcome,
+		Level:              "info",
+		Event:              "ai_chat",
+		DeviceID:           deviceID,
+		RequestID:          result.RequestID,
+		Model:              result.Model,
+		LatencyMS:          result.LatencyMS,
+		IntentParseMS:      lat.IntentParseMS,
+		WebSocketMS:        lat.WebSocketMS,
+		WindowsExecutionMS: lat.WindowsExecutionMS,
+		WindowActivationMS: lat.WindowActivationMS,
+		AIInferenceMS:      lat.AIInferenceMS,
+		PersonalityMS:      lat.PersonalityMS,
+		PromptTokens:       result.Usage.PromptTokens,
+		CandidateTokens:    result.Usage.CandidateTokens,
+		TotalTokens:        result.Usage.TotalTokens,
+		ToolCalls:          result.Usage.ToolCallCount,
+		ToolOutcomes:       canonicalActionNames(result.Actions),
+		Outcome:            outcome,
 	}); err != nil {
 		log.Printf("write AI request log: %v", err)
 	}

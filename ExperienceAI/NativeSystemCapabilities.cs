@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.IO;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -27,7 +28,7 @@ internal sealed class NativeSystemCapabilities
         {
             if (!GetSystemTimes(out var idleBefore, out var kernelBefore, out var userBefore))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-            await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
             if (!GetSystemTimes(out var idleAfter, out var kernelAfter, out var userAfter))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             cancellationToken.ThrowIfCancellationRequested();
@@ -43,22 +44,32 @@ internal sealed class NativeSystemCapabilities
                 .Select(network => new { name = network.Name, type = network.NetworkInterfaceType.ToString(), speed_bps = network.Speed })
                 .ToArray();
             var adapters = GetDisplayAdapters();
+            var drives = GetDrives();
 
             var idle = FileTimeValue(idleAfter) - FileTimeValue(idleBefore);
             var total = (FileTimeValue(kernelAfter) - FileTimeValue(kernelBefore)) +
                 (FileTimeValue(userAfter) - FileTimeValue(userBefore));
             var cpuPercent = total == 0 ? (double?)null : Math.Round(100d * (1d - (double)idle / total), 1);
             var batteryPercent = power.BatteryLifePercent == 255 ? (byte?)null : power.BatteryLifePercent;
+            var batteryStatus = GetBatteryStatus(power);
+            var batterySeconds = power.BatteryLifeTime == uint.MaxValue ? (uint?)null : power.BatteryLifeTime;
+            var memoryUsedPercent = memory.TotalPhysical == 0
+                ? (double?)null
+                : Math.Round(100d * (memory.TotalPhysical - memory.AvailablePhysical) / memory.TotalPhysical, 1);
             var data = new
             {
                 os_version = Environment.OSVersion.Version.ToString(),
                 cpu_percent = cpuPercent,
                 memory_total_bytes = memory.TotalPhysical,
                 memory_available_bytes = memory.AvailablePhysical,
+                memory_used_percent = memoryUsedPercent,
                 gpu_adapters = adapters,
                 gpu_status = adapters.Length == 0 ? "unsupported" : "available",
                 battery_percent = batteryPercent,
+                battery_status = batteryStatus,
+                battery_seconds_remaining = batterySeconds,
                 on_ac_power = power.ACLineStatus switch { 0 => false, 1 => true, _ => (bool?)null },
+                drives,
                 network_interfaces = networks
             };
             return new CommandReply(command.Id, true, "System status collected.", Json(data));
@@ -83,32 +94,36 @@ internal sealed class NativeSystemCapabilities
             screen.Bounds.Y,
             screen.Bounds.Width,
             screen.Bounds.Height,
-            screen.Primary
+            screen.Primary,
+            bits_per_pixel = screen.BitsPerPixel,
+            work_area = new
+            {
+                x = screen.WorkingArea.X,
+                y = screen.WorkingArea.Y,
+                width = screen.WorkingArea.Width,
+                height = screen.WorkingArea.Height
+            }
         }).ToArray();
         return new CommandReply(command.Id, true, "Displays listed.", Json(displays));
     }
 
-    internal async Task<CommandReply> SetBrightnessAsync(RemoteCommand command, CancellationToken cancellationToken)
+    internal Task<CommandReply> SetBrightnessAsync(RemoteCommand command, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (command.DisplayIndex is not (>= 0 and < 16) || command.Value is not (>= 0 and <= 100))
-            return Failure(command, "display_index must be 0-15 and value must be 0-100.", "invalid_brightness_request");
+            return Task.FromResult(Failure(command, "display_index must be 0-15 and value must be 0-100.", "invalid_brightness_request"));
 
         var screens = Screen.AllScreens;
         if (command.DisplayIndex >= screens.Length)
-            return Failure(command, "The requested display is not connected.", "display_unavailable");
-        var screen = screens[command.DisplayIndex.Value];
-        var change = $"Set brightness to {command.Value}% on display {command.DisplayIndex.Value + 1} ({screen.DeviceName}).";
-        var approved = await _approve(change, cancellationToken).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!approved)
-            return Failure(command, "The local user did not approve this display-setting change.", "local_approval_denied");
+            return Task.FromResult(Failure(command, "The requested display is not connected.", "display_unavailable"));
 
+        // Brightness runs automatically in V3; only critical power actions require local approval.
         var result = _setBrightness(command.DisplayIndex.Value, command.Value.Value);
         if (!result.Success)
-            return Failure(command, result.Message ?? "Brightness control is unsupported for this display.",
-                result.ErrorCode ?? "unsupported_hardware");
-        return new CommandReply(command.Id, true, "Display brightness changed.",
-            Json(new { display_index = command.DisplayIndex, value = command.Value }));
+            return Task.FromResult(Failure(command, result.Message ?? "Brightness control is unsupported for this display.",
+                result.ErrorCode ?? "unsupported_hardware"));
+        return Task.FromResult(new CommandReply(command.Id, true, "Display brightness changed.",
+            Json(new { display_index = command.DisplayIndex, value = command.Value })));
     }
 
     internal async Task<CommandReply> PowerAsync(RemoteCommand command, CancellationToken cancellationToken)
@@ -135,6 +150,48 @@ internal sealed class NativeSystemCapabilities
             return Failure(command, "Windows declined the power action: " + new Win32Exception(Marshal.GetLastWin32Error()).Message,
                 "power_action_failed");
         return new CommandReply(command.Id, true, $"Windows accepted the {action} request.");
+    }
+
+    private static string GetBatteryStatus(PowerStatus power)
+    {
+        if ((power.BatteryFlag & 128) != 0 || power.BatteryLifePercent == 255)
+            return "no_battery";
+        if ((power.BatteryFlag & 8) != 0)
+            return "charging";
+        if (power.ACLineStatus == 1 && power.BatteryLifePercent >= 99)
+            return "full";
+        if (power.ACLineStatus == 1)
+            return "charging";
+        return "discharging";
+    }
+
+    private static object[] GetDrives()
+    {
+        var result = new List<object>();
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            try
+            {
+                if (drive.DriveType != DriveType.Fixed || !drive.IsReady)
+                    continue;
+                var total = drive.TotalSize;
+                var free = drive.AvailableFreeSpace;
+                var usedPercent = total <= 0 ? 0.0 : Math.Round(100d * (total - free) / total, 1);
+                result.Add(new
+                {
+                    name = drive.Name,
+                    label = drive.VolumeLabel,
+                    format = drive.DriveFormat,
+                    total_bytes = total,
+                    free_bytes = free,
+                    used_percent = usedPercent
+                });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+        return result.ToArray();
     }
 
     private static string[] GetDisplayAdapters()

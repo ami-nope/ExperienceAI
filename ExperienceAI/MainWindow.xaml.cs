@@ -20,6 +20,8 @@ public partial class MainWindow : Window
     private string? _savedEndpoint;
     private readonly ActivityLogger _activityLogger = new();
     private readonly TaskBorder _taskBorder = new();
+    private readonly NativeActionHud _actionHud = new();
+    private readonly RestrictedCommandDispatcher _dispatcher;
     private readonly VisualAutopilotGate _visualGate = new();
     private readonly ManualInputMonitor _manualInputMonitor;
     private readonly WebSocketConnection _connection;
@@ -55,11 +57,26 @@ public partial class MainWindow : Window
         _manualInputMonitor = new ManualInputMonitor(_visualGate, () => IsActive, LogActivity);
         DeviceNameText.Text = $"{Environment.MachineName} · {_deviceId[..8]}";
         DeviceNameText.ToolTip = _deviceId;
-        var dispatcher = new RestrictedCommandDispatcher(
+        _dispatcher = new RestrictedCommandDispatcher(
             _visualGate, RequestSensitiveApprovalAsync, LogActivity, _nativeSettings);
-        _desktop = dispatcher.Desktop;
+        _dispatcher.NativeActionChanged += status => Dispatcher.BeginInvoke(() =>
+        {
+            _actionHud.UpdateStatus(status);
+            if (_activeTask is null)
+            {
+                TaskStateText.Text = status.Active ? status.Action : "No active task";
+                TaskObjectiveText.Text = status.Active ? status.Target : "No objective is running.";
+                TaskProgressText.Text = status.Active ? "Running native desktop action…" : "";
+            }
+        });
+        _actionHud.CancelRequested += () =>
+        {
+            if (_dispatcher.CancelActiveNativeAction())
+                LogActivity("Active native action cancelled from feedback overlay.");
+        };
+        _desktop = _dispatcher.Desktop;
         _connection = new WebSocketConnection(
-            dispatcher,
+            _dispatcher,
             LogActivity);
         _taskBorder.Failed += () => LogActivity("Windows could not display the task border.");
         _visualGate.EnabledChanged += enabled => Dispatcher.BeginInvoke(() =>
@@ -93,6 +110,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             SystemParameters.StaticPropertyChanged -= MotionPreferenceChanged;
+            _actionHud.Close();
             _taskBorder.Dispose();
             _manualInputMonitor.Dispose();
         };
@@ -336,6 +354,8 @@ public partial class MainWindow : Window
         _diagnostics?.Reset();
         var wasEnabled = _visualGate.IsEnabled;
         _visualGate.EmergencyStop();
+        _dispatcher.CancelActiveNativeAction();
+        _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty));
         ResolveSensitiveApproval(false);
         if (_session is not null && !_session.IsCancellationRequested)
         {

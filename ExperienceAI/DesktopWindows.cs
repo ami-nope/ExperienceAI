@@ -1,8 +1,12 @@
 using System.Diagnostics;
+using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Windows.Forms;
 
 namespace ExperienceAI;
+
+internal sealed record WindowBounds(int X, int Y, int Width, int Height);
 
 internal sealed record WindowIdentity(nint Handle, uint Pid, string ProcessName, string ClassName, string Package)
 {
@@ -15,6 +19,8 @@ internal sealed record DesktopWindow(string Title, WindowIdentity Root, WindowId
     public override string ToString() => Label;
     public string Details => $"{Title}\n{Root.Description}" +
         (Content is null ? "" : $"\nHosted content: {Content.Description}");
+    public string State => DesktopWindows.GetWindowState(Root.Handle);
+    public WindowBounds Bounds => DesktopWindows.GetBounds(Root.Handle);
     public bool SameWindow(DesktopWindow? other) =>
         other is not null && Root == other.Root && Content == other.Content;
     public bool IsCalculator => string.Equals((Content ?? Root).Package,
@@ -24,6 +30,70 @@ internal sealed record DesktopWindow(string Title, WindowIdentity Root, WindowId
 internal static class DesktopWindows
 {
     internal static nint RawForeground => GetForegroundWindow();
+
+    internal static bool IsInputDesktopAccessible()
+    {
+        try
+        {
+            return GetForegroundWindow() != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool IsMaximized(nint hwnd) => hwnd != 0 && IsZoomed(hwnd);
+
+    internal static bool IsMinimized(nint hwnd) => hwnd != 0 && IsIconic(hwnd);
+
+    internal static string GetWindowState(nint hwnd)
+    {
+        if (hwnd == 0) return "normal";
+        if (IsIconic(hwnd)) return "minimized";
+        if (IsZoomed(hwnd)) return "maximized";
+        return "normal";
+    }
+
+    internal static WindowBounds GetBounds(nint hwnd)
+    {
+        if (hwnd == 0 || !GetWindowRect(hwnd, out var rect))
+            return new WindowBounds(0, 0, 0, 0);
+        return new WindowBounds(rect.Left, rect.Top, Math.Max(0, rect.Right - rect.Left), Math.Max(0, rect.Bottom - rect.Top));
+    }
+
+    internal static int GetMonitorIndex(nint hwnd)
+    {
+        try
+        {
+            var screens = Screen.AllScreens;
+            if (screens.Length == 0 || hwnd == 0) return 0;
+            var current = Screen.FromHandle(hwnd);
+            for (var i = 0; i < screens.Length; i++)
+            {
+                if (string.Equals(screens[i].DeviceName, current.DeviceName, StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+            return 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    internal static WindowBounds GetWorkArea(nint hwnd)
+    {
+        try
+        {
+            var area = hwnd != 0 ? Screen.FromHandle(hwnd).WorkingArea : Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
+            return new WindowBounds(area.X, area.Y, area.Width, area.Height);
+        }
+        catch
+        {
+            return new WindowBounds(0, 0, 1920, 1080);
+        }
+    }
 
     internal static WindowIdentity? Identify(nint hwnd)
     {
@@ -96,6 +166,15 @@ internal static class DesktopWindows
         return windows;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
     private delegate bool EnumProc(nint hwnd, nint context);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
@@ -104,6 +183,8 @@ internal static class DesktopWindows
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(nint hwnd, StringBuilder text, int count);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
     [DllImport("user32.dll")] private static extern bool IsIconic(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool IsZoomed(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(nint hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, nint context);
     [DllImport("user32.dll")] private static extern bool EnumChildWindows(nint parent, EnumProc callback, nint context);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, int attribute, out int value, int size);

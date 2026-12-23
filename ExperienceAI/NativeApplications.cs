@@ -102,11 +102,11 @@ internal sealed class NativeApplicationCatalog
         _settings.Changed += InvalidateDiscovery;
     }
 
-    internal IReadOnlyList<NativeApplicationInfo> DiscoverInstalled()
+    internal IReadOnlyList<NativeApplicationInfo> DiscoverInstalled(bool forceRefresh = false)
     {
         lock (_sync)
         {
-            if (DateTimeOffset.UtcNow - _discoveredAt < TimeSpan.FromMinutes(5))
+            if (!forceRefresh && DateTimeOffset.UtcNow - _discoveredAt < TimeSpan.FromMinutes(5))
                 return _discovery;
             _discovery = Definitions
                 .Select(definition =>
