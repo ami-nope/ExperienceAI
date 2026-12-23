@@ -352,14 +352,15 @@ func TestV3LatencyBreakdownLoggingPreservesSiriResponseSchema(t *testing.T) {
 	b.siriEnabled = true
 	b.siriToken = "siri-test-token-with-32-characters"
 	b.siriDeviceID = testDeviceID
+	b.siriPersonality.freshPercent = 100
 	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
-		return commandReply{OK: true, Message: "Chrome opened.", ExecutionMS: 12, WindowActivationMS: 8}, true, nil
+		return commandReply{OK: true, Message: "Search opened.", ExecutionMS: 12, WindowActivationMS: 8}, true, nil
 	}
 
 	server := httptest.NewServer(b.routes())
 	defer server.Close()
 
-	response := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-v3-lat"}`)
+	response := postSiri(server, b.siriToken, `{"message":"search google for latency","request_id":"req-v3-lat"}`)
 	if response.Code != http.StatusOK {
 		t.Fatalf("unexpected status=%d body=%s", response.Code, response.Body.String())
 	}
@@ -376,7 +377,7 @@ func TestV3LatencyBreakdownLoggingPreservesSiriResponseSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(content)
-	if strings.Contains(text, "open chrome") || strings.Contains(text, "lock in bro") {
+	if strings.Contains(text, "search google for latency") || strings.Contains(text, "lock in bro") {
 		t.Fatalf("private message/reply leaked to log: %s", text)
 	}
 	var record logRecord
@@ -620,6 +621,13 @@ func TestV3InstantConversationalRoutingAndAllCategories(t *testing.T) {
 		{"please take a fullscreen screenshot", "take_screenshot", "", ""},
 		{"take a screenshot of chrome", "take_screenshot", "app", "chrome"},
 		{"screenshot Obsidian", "take_screenshot", "app", "Obsidian"},
+		// Bluetooth
+		{"bluetooth status", "bluetooth_action", "operation", "status"},
+		{"what's connected to bluetooth", "bluetooth_action", "operation", "status"},
+		{"turn on bluetooth", "bluetooth_action", "operation", "enable"},
+		{"turn off bluetooth", "bluetooth_action", "operation", "disable"},
+		{"disconnect AirPods from bluetooth", "bluetooth_action", "target", "AirPods"},
+		{"is AirPods connected", "bluetooth_action", "operation", "device_status"},
 	}
 
 	for _, tc := range cases {
@@ -680,5 +688,24 @@ func TestV3ScreenshotValidation(t *testing.T) {
 		Args: map[string]json.RawMessage{"app": json.RawMessage(`"cmd.exe"`)},
 	}); err == nil {
 		t.Fatal("expected blocked app to fail take_screenshot validation")
+	}
+}
+
+func TestV3BluetoothValidation(t *testing.T) {
+	if !validCommand(command{Command: "bluetooth_action", Operation: "status"}) {
+		t.Fatal("bluetooth status should be valid")
+	}
+	if validCommand(command{Command: "bluetooth_action", Operation: "disconnect"}) {
+		t.Fatal("bluetooth disconnect without target should be rejected")
+	}
+	cmd, _, err := commandForFunction(geminiFunctionCall{
+		Name: "bluetooth_action",
+		Args: map[string]json.RawMessage{
+			"operation": json.RawMessage(`"disconnect"`),
+			"target":    json.RawMessage(`"WH-1000XM5"`),
+		},
+	})
+	if err != nil || cmd.Command != "bluetooth_action" || cmd.Operation != "disconnect" || cmd.Target != "WH-1000XM5" {
+		t.Fatalf("unexpected bluetooth_action command: %#v err=%v", cmd, err)
 	}
 }

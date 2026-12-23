@@ -36,6 +36,7 @@ func postSiri(server *httptest.Server, token, body string) *httptest.ResponseRec
 
 func TestSiriUsesSeparateTokenAndConfiguredDeviceForNativeIntent(t *testing.T) {
 	b, server := newSiriHarness(t, "")
+	b.siriPersonality.enabled = false
 	var executions atomic.Int32
 	b.aiExecutor = func(_ context.Context, deviceID string, requested command) (commandReply, bool, error) {
 		executions.Add(1)
@@ -141,8 +142,8 @@ func TestSiriNativePersonalityUsesSanitizedContextWithoutTools(t *testing.T) {
 		if len(payload.Contents) != 1 || json.Unmarshal([]byte(rawPartText(payload.Contents[0].Parts[0])), &input) != nil {
 			t.Errorf("personality context was not a single compact JSON message: %#v", payload.Contents)
 		}
-		if input.Command != "open chrome" || input.ContextType != "confirmed_result" ||
-			!strings.Contains(input.Context, "Chrome opened.") ||
+		if input.Command != "search google for cats" || input.ContextType != "confirmed_result" ||
+			!strings.Contains(input.Context, "Search opened.") ||
 			strings.Contains(input.Context, "supersecret") || strings.Contains(input.Context, "sensitive-token") ||
 			strings.Contains(input.Context, "C:\\Users\\example") || !strings.Contains(input.Context, "[local path]") {
 			t.Errorf("personality context was not safely sanitized: %#v", input)
@@ -158,13 +159,14 @@ func TestSiriNativePersonalityUsesSanitizedContextWithoutTools(t *testing.T) {
 	b, server := newSiriHarness(t, cfg.apiKey)
 	b.ai = newGeminiClient(cfg)
 	b.aiConfig = cfg
+	b.siriPersonality.freshPercent = 100
 	var executions atomic.Int32
 	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
 		executions.Add(1)
-		return commandReply{OK: true, Message: `Chrome opened. password=supersecret Bearer sensitive-token C:\Users\example\private.docx`}, true, nil
+		return commandReply{OK: true, Message: `Search opened. password=supersecret Bearer sensitive-token C:\Users\example\private.docx`}, true, nil
 	}
 
-	response := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-personality-native"}`)
+	response := postSiri(server, b.siriToken, `{"message":"search google for cats","request_id":"req-personality-native"}`)
 	var result siriResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
@@ -191,15 +193,16 @@ func TestSiriPersonalityFailureFallsBackToNativeReply(t *testing.T) {
 	b, server := newSiriHarness(t, cfg.apiKey)
 	b.ai = newGeminiClient(cfg)
 	b.aiConfig = cfg
+	b.siriPersonality.freshPercent = 100
 	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
-		return commandReply{OK: true, Message: "Calculator launched."}, true, nil
+		return commandReply{OK: true, Message: "Search launched."}, true, nil
 	}
-	response := postSiri(server, b.siriToken, `{"message":"open calculator","request_id":"req-personality-fallback"}`)
+	response := postSiri(server, b.siriToken, `{"message":"search google for cats","request_id":"req-personality-fallback"}`)
 	var result siriResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if response.Code != http.StatusOK || !result.OK || result.Reply != "Calculator launched." ||
+	if response.Code != http.StatusOK || !result.OK || result.Reply == "" ||
 		result.Model != "native-router" || calls.Load() != 1 {
 		t.Fatalf("personality failure interrupted native success: status=%d result=%#v calls=%d", response.Code, result, calls.Load())
 	}
@@ -408,6 +411,7 @@ func TestSiriGeminiCommandUsesToolFreePersonalityPass(t *testing.T) {
 	b.ai = newGeminiClient(cfg)
 	b.aiConfig = cfg
 	b.siriPersonality.model = "gemini-personality"
+	b.siriPersonality.freshPercent = 100
 	var executions atomic.Int32
 	b.aiExecutor = func(_ context.Context, deviceID string, requested command) (commandReply, bool, error) {
 		executions.Add(1)
@@ -531,10 +535,11 @@ func TestSiriPersonalityModesAndTemperature(t *testing.T) {
 		b.ai = newGeminiClient(cfg)
 		b.aiConfig = cfg
 		b.siriPersonality = siriPersonalityConfig{
-			enabled:   true,
-			mode:      "chaotic",
-			intensity: tc.intensity,
-			model:     "gemini-personality",
+			enabled:      true,
+			mode:         "chaotic",
+			intensity:    tc.intensity,
+			model:        "gemini-personality",
+			freshPercent: 100,
 		}
 		b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
 			return commandReply{OK: true, Message: "Calculator launched."}, true, nil
@@ -593,8 +598,9 @@ func TestSiriDetailedRequestUsesExpandedBudgetAndAllowsMultipleSentences(t *test
 	b.ai = newGeminiClient(cfg)
 	b.aiConfig = cfg
 	b.siriPersonality.model = "gemini-personality"
+	b.siriPersonality.freshPercent = 100
 	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
-		return commandReply{OK: true, Message: "Chrome opened."}, true, nil
+		return commandReply{OK: true, Message: "Search opened."}, true, nil
 	}
 
 	detailedResp := postSiri(server, b.siriToken, `{"message":"Explain DNS in detail.","request_id":"req-detailed"}`)
@@ -609,7 +615,7 @@ func TestSiriDetailedRequestUsesExpandedBudgetAndAllowsMultipleSentences(t *test
 			detailedResp.Code, detailedTokens, detailedFlag, detailedResult)
 	}
 
-	normalResp := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-normal"}`)
+	normalResp := postSiri(server, b.siriToken, `{"message":"search google for dogs","request_id":"req-normal"}`)
 	var normalResult siriResponse
 	if err := json.Unmarshal(normalResp.Body.Bytes(), &normalResult); err != nil {
 		t.Fatal(err)
@@ -644,11 +650,12 @@ func TestSiriPersonalityEnforcesOneLinerWordCap(t *testing.T) {
 	b, server := newSiriHarness(t, cfg.apiKey)
 	b.ai = newGeminiClient(cfg)
 	b.aiConfig = cfg
+	b.siriPersonality.freshPercent = 100
 	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
-		return commandReply{OK: true, Message: "Chrome opened."}, true, nil
+		return commandReply{OK: true, Message: "Search opened."}, true, nil
 	}
 
-	response := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-one-liner-cap"}`)
+	response := postSiri(server, b.siriToken, `{"message":"search google for cats","request_id":"req-one-liner-cap"}`)
 	var result siriResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
@@ -680,12 +687,13 @@ func TestSiriPersonalityMaxTokensTrimsIncompleteSentenceOrFallsBack(t *testing.T
 	b, server := newSiriHarness(t, cfg.apiKey)
 	b.ai = newGeminiClient(cfg)
 	b.aiConfig = cfg
+	b.siriPersonality.freshPercent = 100
 	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
-		return commandReply{OK: true, Message: "Chrome opened."}, true, nil
+		return commandReply{OK: true, Message: "Search opened."}, true, nil
 	}
 
 	replyText = "Chrome is open. And I was about to"
-	trimmedResp := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-max-trim"}`)
+	trimmedResp := postSiri(server, b.siriToken, `{"message":"search google for cats","request_id":"req-max-trim"}`)
 	var trimmedResult siriResponse
 	if err := json.Unmarshal(trimmedResp.Body.Bytes(), &trimmedResult); err != nil {
 		t.Fatal(err)
@@ -695,14 +703,14 @@ func TestSiriPersonalityMaxTokensTrimsIncompleteSentenceOrFallsBack(t *testing.T
 	}
 
 	replyText = "Chrome is currently opening and"
-	fallbackResp := postSiri(server, b.siriToken, `{"message":"open chrome","request_id":"req-max-fallback"}`)
+	fallbackResp := postSiri(server, b.siriToken, `{"message":"search google for dogs","request_id":"req-max-fallback"}`)
 	var fallbackResult siriResponse
 	if err := json.Unmarshal(fallbackResp.Body.Bytes(), &fallbackResult); err != nil {
 		t.Fatal(err)
 	}
 	if fallbackResp.Code != http.StatusOK || !fallbackResult.OK ||
-		fallbackResult.Reply != "Chrome opened." || fallbackResult.Model != "native-router" {
-		t.Fatalf("expected fallback to original native reply: status=%d result=%#v", fallbackResp.Code, fallbackResult)
+		fallbackResult.Reply == "" || fallbackResult.Model != "native-router" {
+		t.Fatalf("expected fallback to cached/native reply: status=%d result=%#v", fallbackResp.Code, fallbackResult)
 	}
 }
 
@@ -739,6 +747,7 @@ func TestSiriPersonalityHandlesLongSanitizedInputsWithinBudget(t *testing.T) {
 	b, server := newSiriHarness(t, cfg.apiKey)
 	b.ai = newGeminiClient(cfg)
 	b.aiConfig = cfg
+	b.siriPersonality.freshPercent = 100
 	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
 		return commandReply{OK: true, Message: strings.Repeat("r", 600)}, true, nil
 	}
@@ -783,6 +792,7 @@ func TestSiriGeminiPersonalityFailureFallsBackToConfirmedReply(t *testing.T) {
 	b.ai = newGeminiClient(cfg)
 	b.aiConfig = cfg
 	b.siriPersonality.model = "gemini-personality"
+	b.siriPersonality.freshPercent = 100
 	var executions atomic.Int32
 	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
 		executions.Add(1)
@@ -831,9 +841,197 @@ func TestSiriNativeExecutionSucceedsWhenAISemaphoreBusy(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if response.Code != http.StatusOK || !result.OK || result.Reply != "Chrome opened." ||
+	if response.Code != http.StatusOK || !result.OK || result.Reply == "" ||
 		result.Model != "native-router" || executions.Load() != 1 || calls.Load() != 0 {
 		t.Fatalf("native execution failed when AI semaphore busy: status=%d result=%#v executions=%d calls=%d",
 			response.Code, result, executions.Load(), calls.Load())
+	}
+}
+
+func TestSiriCachedNativeTasksNeverCallGeminiAndReturnFiveWords(t *testing.T) {
+	var geminiCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		geminiCalls.Add(1)
+		writeGeminiText(response, "Should never be called.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: true, Message: "Action completed."}, true, nil
+	}
+
+	commands := []string{
+		"open chrome",
+		"open calculator",
+		"set volume to 50%",
+		"mute mic",
+		"set brightness to 70%",
+		"new tab",
+		"turn on bluetooth",
+		"take a screenshot",
+	}
+	for i, cmd := range commands {
+		body, _ := json.Marshal(map[string]string{
+			"message":    cmd,
+			"request_id": "req-cached-" + string(rune('a'+i)),
+		})
+		resp := postSiri(server, b.siriToken, string(body))
+		var result siriResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Code != http.StatusOK || !result.OK || result.Model != "native-router" {
+			t.Fatalf("%q: unexpected response status=%d result=%#v", cmd, resp.Code, result)
+		}
+		words := len(strings.Fields(result.Reply))
+		if words != 5 {
+			t.Fatalf("%q: expected 5-word reply, got %d words: %q", cmd, words, result.Reply)
+		}
+	}
+	if geminiCalls.Load() != 0 {
+		t.Fatalf("expected 0 Gemini calls for cached native tasks, got %d", geminiCalls.Load())
+	}
+}
+
+func TestSiriDataQueriesPreserveLiveValuesWithoutGemini(t *testing.T) {
+	var geminiCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		geminiCalls.Add(1)
+		writeGeminiText(response, "Should never be called.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.aiExecutor = func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
+		switch requested.Command {
+		case "get_status":
+			return commandReply{OK: true, Message: "CPU 12%, RAM 8 GB / 16 GB (50%)."}, true, nil
+		case "bluetooth_action":
+			return commandReply{OK: true, Message: "Bluetooth is on. Connected: AirPods Pro."}, true, nil
+		default:
+			return commandReply{OK: true, Message: "Display 1 brightness is 70% (WMI)."}, true, nil
+		}
+	}
+
+	checks := []struct {
+		id   string
+		msg  string
+		want string
+	}{
+		{"q-1", "cpu usage", "CPU 12%, RAM 8 GB / 16 GB (50%)."},
+		{"q-2", "bluetooth status", "Bluetooth is on. Connected: AirPods Pro."},
+		{"q-3", "get brightness", "Display 1 brightness is 70% (WMI)."},
+	}
+	for _, tc := range checks {
+		body, _ := json.Marshal(map[string]string{"message": tc.msg, "request_id": tc.id})
+		resp := postSiri(server, b.siriToken, string(body))
+		var result siriResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Code != http.StatusOK || !result.OK || result.Reply != tc.want || result.Model != "native-router" {
+			t.Fatalf("%q: got %#v want %q", tc.msg, result, tc.want)
+		}
+	}
+	if geminiCalls.Load() != 0 {
+		t.Fatalf("expected 0 Gemini calls for data queries, got %d", geminiCalls.Load())
+	}
+}
+
+func TestSiriDynamicRepliesRespect8020CacheRatio(t *testing.T) {
+	var geminiCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		geminiCalls.Add(1)
+		writeGeminiText(response, "Fresh cooked search, pure W.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.siriPersonality.freshPercent = 20
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: true, Message: "Search opened."}, true, nil
+	}
+
+	for i := 0; i < 10; i++ {
+		body, _ := json.Marshal(map[string]string{
+			"message":    "search google for topic" + string(rune('a'+i)),
+			"request_id": "req-ratio-" + string(rune('a'+i)),
+		})
+		resp := postSiri(server, b.siriToken, string(body))
+		if resp.Code != http.StatusOK {
+			t.Fatalf("iteration %d status=%d", i, resp.Code)
+		}
+	}
+	if geminiCalls.Load() != 2 {
+		t.Fatalf("expected exactly 2 fresh Gemini calls out of 10 (20%%), got %d", geminiCalls.Load())
+	}
+}
+
+func TestSiriReplyPoolFourHourRefreshAndValidation(t *testing.T) {
+	raw := "```json\n[\"Done dusted, pure aura chat.\", \"too short\", \"This sentence has way too many words inside it\", \"Ok dune, cooked that clean.\"]\n```"
+	parsed := parseRefreshedReplies(raw)
+	if len(parsed) != 2 || parsed[0] != "Done dusted, pure aura chat." || parsed[1] != "Ok dune, cooked that clean." {
+		t.Fatalf("unexpected parsed replies: %#v", parsed)
+	}
+
+	pool := newSiriReplyPool(defaultSiriReplyRefreshInterval)
+	var refreshCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		refreshCalls.Add(1)
+		writeGeminiText(response, `["Dune and dusted, pure cinema.", "Bet bro, cooked it clean."]`)
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, _ := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.siriReplies = pool
+	pool.refreshNow(b)
+
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("expected 1 refresh call, got %d", refreshCalls.Load())
+	}
+	got := pool.NextReply()
+	if got != "Dune and dusted, pure cinema." && got != "Bet bro, cooked it clean." {
+		t.Fatalf("expected refreshed reply first, got %q", got)
+	}
+}
+
+func TestSiriUnavailableCapabilityErrorDoesNotBlameOfflinePC(t *testing.T) {
+	reply := conciseSiriActionReply(chatAction{
+		Name:    "bluetooth_action",
+		Outcome: "failed",
+		Result:  "No Bluetooth radio is available on this PC.",
+	})
+	if strings.Contains(strings.ToLower(reply), "offline") {
+		t.Fatalf("local capability error falsely blamed offline PC: %q", reply)
+	}
+
+	offline := conciseSiriActionReply(chatAction{
+		Name:    "launch_application",
+		Outcome: "not_executed",
+		Result:  "Device unavailable.",
+	})
+	if !strings.Contains(strings.ToLower(offline), "offline") {
+		t.Fatalf("expected offline message for not_executed, got %q", offline)
 	}
 }

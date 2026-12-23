@@ -140,6 +140,14 @@ internal static class ActivityEntryFormatter
             "list_routines" => "List routines",
             "run_routine" => string.IsNullOrWhiteSpace(command.Target) ? "Run routine" : $"Routine ({command.Target})",
             "take_screenshot" => app is null ? "Fullscreen screenshot" : $"Screenshot ({app})",
+            "bluetooth_action" => op switch
+            {
+                "enable" or "on" => "Turn on Bluetooth",
+                "disable" or "off" => "Turn off Bluetooth",
+                "disconnect" => string.IsNullOrWhiteSpace(command.Target) ? "Disconnect Bluetooth" : $"Disconnect {command.Target}",
+                "device_status" => string.IsNullOrWhiteSpace(command.Target) ? "Bluetooth status" : $"Bluetooth ({command.Target})",
+                _ => "Bluetooth status"
+            },
             "power_action" => string.IsNullOrEmpty(op) ? "Power action" : $"Power ({op})",
             "native_action_cancel" => "Cancel native action",
             "visual_task_start" => "Visual task start",

@@ -884,6 +884,81 @@ public sealed class NativeAutomationV3Tests
         Assert.True(Win32SpotifyPlaybackBackend.DidTrackSwitchToQuery(previous, playingDifferent, "starboy"));
     }
 
+    [Fact]
+    public async Task BluetoothStatusToggleDeviceCheckAndDisconnectWorkNatively()
+    {
+        var btBackend = new FakeBluetoothBackend();
+        var root = Directory.CreateTempSubdirectory("experienceai-bt-");
+        try
+        {
+            var settings = new NativeSettingsStore(root.FullName);
+            var dispatcher = new RestrictedCommandDispatcher(
+                null, (_, _) => Task.FromResult(false), _ => { }, settings,
+                null, null, null, null, null, null, btBackend);
+
+            var status = await dispatcher.DispatchAsync(new RemoteCommand { Id = "bt-1", Command = "bluetooth_action", Operation = "status" }, CancellationToken.None);
+            Assert.True(status.Ok, status.Message);
+            Assert.Equal("on", status.Data!.Value.GetProperty("radio_state").GetString());
+            Assert.Equal(1, status.Data!.Value.GetProperty("connected_count").GetInt32());
+            Assert.Equal(1, status.Data!.Value.GetProperty("disconnected_count").GetInt32());
+            Assert.Contains("AirPods Pro", status.Message);
+
+            var checkConn = await dispatcher.DispatchAsync(new RemoteCommand { Id = "bt-2", Command = "bluetooth_action", Operation = "device_status", Target = "airpods" }, CancellationToken.None);
+            Assert.True(checkConn.Ok, checkConn.Message);
+            Assert.Contains("connected", checkConn.Message, StringComparison.OrdinalIgnoreCase);
+
+            var missing = await dispatcher.DispatchAsync(new RemoteCommand { Id = "bt-3", Command = "bluetooth_action", Operation = "device_status", Target = "Unknown" }, CancellationToken.None);
+            Assert.False(missing.Ok);
+            Assert.Equal("bluetooth_device_not_found", missing.ErrorCode);
+
+            var disc = await dispatcher.DispatchAsync(new RemoteCommand { Id = "bt-4", Command = "bluetooth_action", Operation = "disconnect", Target = "AirPods Pro" }, CancellationToken.None);
+            Assert.True(disc.Ok, disc.Message);
+
+            var off = await dispatcher.DispatchAsync(new RemoteCommand { Id = "bt-5", Command = "bluetooth_action", Operation = "disable" }, CancellationToken.None);
+            Assert.True(off.Ok, off.Message);
+            Assert.Equal("off", off.Data!.Value.GetProperty("radio_state").GetString());
+
+            var statusOff = await dispatcher.DispatchAsync(new RemoteCommand { Id = "bt-6", Command = "bluetooth_action", Operation = "status" }, CancellationToken.None);
+            Assert.True(statusOff.Ok);
+            Assert.Contains("Bluetooth is off", statusOff.Message);
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    private sealed class FakeBluetoothBackend : IBluetoothBackend
+    {
+        private string _radio = "on";
+        private readonly List<BluetoothDeviceInfo> _devices =
+        [
+            new("AirPods Pro", "AA:BB:CC:DD:EE:01", true, true, true, "Headphones", "classic", DateTimeOffset.UtcNow),
+            new("Keychron K2", "AA:BB:CC:DD:EE:02", false, true, true, "Keyboard", "ble", null)
+        ];
+
+        public Task<BluetoothStatusSnapshot> GetStatusAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(new BluetoothStatusSnapshot(_radio, _devices.ToArray()));
+
+        public Task<BluetoothActionResult> SetRadioStateAsync(bool enable, CancellationToken cancellationToken)
+        {
+            _radio = enable ? "on" : "off";
+            return Task.FromResult(new BluetoothActionResult(true, enable ? "Bluetooth turned on." : "Bluetooth turned off.", RadioState: _radio));
+        }
+
+        public Task<BluetoothActionResult> DisconnectDeviceAsync(string targetName, CancellationToken cancellationToken)
+        {
+            var idx = _devices.FindIndex(d => d.Name.Contains(targetName, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+                return Task.FromResult(new BluetoothActionResult(false, $"No paired Bluetooth device matched '{targetName}'.", "bluetooth_device_not_found"));
+            var dev = _devices[idx];
+            if (!dev.Connected)
+                return Task.FromResult(new BluetoothActionResult(true, $"{dev.Name} is already disconnected."));
+            _devices[idx] = dev with { Connected = false };
+            return Task.FromResult(new BluetoothActionResult(true, $"Disconnected {dev.Name}."));
+        }
+    }
+
     private sealed class FakeScreenshotBackend : IScreenshotBackend
     {
         private static readonly byte[] FakePng = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0];

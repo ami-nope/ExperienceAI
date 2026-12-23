@@ -42,6 +42,8 @@ var nativeSnapActiveIntent = regexp.MustCompile(`(?i)^snap\s+(?:(?:the\s+)?windo
 var nativeSwitchTabIntent = regexp.MustCompile(`(?i)^switch\s+to\s+tab\s+([1-9])$`)
 var nativeRoutineIntent = regexp.MustCompile(`(?i)^(?:run|start)\s+routine\s+([A-Za-z0-9 _-]{1,64})$`)
 var nativeDriveSpaceIntent = regexp.MustCompile(`(?i)^(?:(?:check\s+|show\s+|get\s+)?free\s+space\s+on\s+(?:the\s+)?[a-z](?:\s*:)?(?:\s+drive)?|[a-z](?:\s*:)?\s+drive\s+(?:free\s+)?space)$`)
+var nativeBluetoothDisconnectIntent = regexp.MustCompile(`(?i)^disconnect\s+(?:bluetooth\s+)?(?:my\s+|the\s+)?(.+?)(?:\s+from\s+bluetooth)?$`)
+var nativeBluetoothDeviceStatusIntent = regexp.MustCompile(`(?i)^(?:is\s+(?:my\s+|the\s+)?(.+?)\s+connected(?:\s+(?:to|on)\s+bluetooth)?|check\s+bluetooth\s+(?:for\s+|status\s+of\s+)?(.+))$`)
 
 var nativeApplicationPhrases = map[string]string{
 	"chrome": "chrome", "google chrome": "chrome",
@@ -104,6 +106,32 @@ func shouldCacheIntent(call geminiFunctionCall) bool {
 	}
 }
 
+func isDataQueryIntent(call geminiFunctionCall) bool {
+	var op string
+	if raw, ok := call.Args["operation"]; ok {
+		_ = json.Unmarshal(raw, &op)
+		op = strings.ToLower(strings.TrimSpace(op))
+	}
+	switch call.Name {
+	case "ping", "get_status", "list_applications", "list_audio_devices", "list_routines":
+		return true
+	case "display_action":
+		return op == "list" || op == "get_brightness"
+	case "audio_control":
+		return op == "get"
+	case "media_control", "window_action":
+		return op == "list"
+	case "document_action":
+		return op == "list" || op == "read"
+	case "open_folder":
+		return op == "list"
+	case "bluetooth_action":
+		return op == "status" || op == "list" || op == "device_status"
+	default:
+		return false
+	}
+}
+
 func normalizeIntentText(raw string) string {
 	s := strings.TrimSpace(raw)
 	for i := 0; i < 6; i++ {
@@ -126,22 +154,27 @@ func normalizeIntentText(raw string) string {
 }
 
 func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
+	call, matched, _ := deterministicNativeIntentWithCache(message)
+	return call, matched
+}
+
+func deterministicNativeIntentWithCache(message string) (geminiFunctionCall, bool, bool) {
 	rawTrimmed := strings.TrimSpace(message)
 	if rawTrimmed == "" {
-		return geminiFunctionCall{}, false
+		return geminiFunctionCall{}, false, false
 	}
 
 	// Direct text input: preserve exact payload after "type " (with optional polite prefix).
 	if matches := nativeTypeIntent.FindStringSubmatch(rawTrimmed); len(matches) == 2 {
 		payload := matches[1]
 		if len(payload) > 0 && len(payload) <= 4000 && !hasControlChar(payload) {
-			return nativeCall("type_text", map[string]any{"text": payload}), true
+			return nativeCall("type_text", map[string]any{"text": payload}), true, false
 		}
 	}
 
 	text := normalizeIntentText(rawTrimmed)
 	if text == "" {
-		return geminiFunctionCall{}, false
+		return geminiFunctionCall{}, false, false
 	}
 	lower := strings.ToLower(text)
 
@@ -149,11 +182,12 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 	cached, found := nativeIntentCache[lower]
 	nativeIntentCacheMu.RUnlock()
 	if found {
-		return cloneFunctionCall(cached), true
+		return cloneFunctionCall(cached), true, true
 	}
 
 	call, matched := resolveNormalizedIntent(text, lower)
-	if matched && shouldCacheIntent(call) {
+	cacheable := matched && shouldCacheIntent(call)
+	if cacheable {
 		nativeIntentCacheMu.Lock()
 		if len(nativeIntentCache) >= maxNativeIntentCacheEntries {
 			nativeIntentCache = make(map[string]geminiFunctionCall, 64)
@@ -161,7 +195,7 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 		nativeIntentCache[lower] = cloneFunctionCall(call)
 		nativeIntentCacheMu.Unlock()
 	}
-	return call, matched
+	return call, matched, cacheable
 }
 
 func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
@@ -243,6 +277,31 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 		"fullscreen screenshot", "full screenshot", "screenshot screen", "screenshot my screen",
 		"take a screenshot of my screen", "take a screenshot of the screen":
 		return nativeCall("take_screenshot", map[string]any{}), true
+	case "bluetooth", "bluetooth status", "check bluetooth", "check bluetooth status",
+		"bluetooth devices", "connected bluetooth devices", "list bluetooth", "list bluetooth devices",
+		"is bluetooth on", "what is connected to bluetooth", "what's connected to bluetooth",
+		"what's connected on bluetooth", "bluetooth connections", "bluetooth info":
+		return nativeCall("bluetooth_action", map[string]any{"operation": "status"}), true
+	case "turn on bluetooth", "enable bluetooth", "bluetooth on", "switch on bluetooth":
+		return nativeCall("bluetooth_action", map[string]any{"operation": "enable"}), true
+	case "turn off bluetooth", "disable bluetooth", "bluetooth off", "switch off bluetooth":
+		return nativeCall("bluetooth_action", map[string]any{"operation": "disable"}), true
+	}
+
+	if matches := nativeBluetoothDisconnectIntent.FindStringSubmatch(text); len(matches) == 2 {
+		target := strings.TrimSpace(matches[1])
+		if target != "" && len(target) <= 128 && strings.ToLower(target) != "wifi" && strings.ToLower(target) != "wi-fi" {
+			return nativeCall("bluetooth_action", map[string]any{"operation": "disconnect", "target": target}), true
+		}
+	}
+	if matches := nativeBluetoothDeviceStatusIntent.FindStringSubmatch(text); len(matches) == 3 {
+		target := strings.TrimSpace(matches[1])
+		if target == "" {
+			target = strings.TrimSpace(matches[2])
+		}
+		if target != "" && len(target) <= 128 && strings.ToLower(target) != "status" && strings.ToLower(target) != "devices" {
+			return nativeCall("bluetooth_action", map[string]any{"operation": "device_status", "target": target}), true
+		}
 	}
 
 	if nativeDriveSpaceIntent.MatchString(text) {

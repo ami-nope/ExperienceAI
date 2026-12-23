@@ -39,14 +39,23 @@ var siriCredentialQueryPattern = regexp.MustCompile(`(?i)([?&](?:token|key|passw
 var siriDetailedRequestPattern = regexp.MustCompile(`(?i)\b(in detail|detailed (answer|explanation|response)|thoroughly|step[- ]by[- ]step|comprehensive)\b`)
 
 type siriPersonalityConfig struct {
-	enabled   bool
-	mode      string
-	intensity int
-	model     string
+	enabled         bool
+	mode            string
+	intensity       int
+	model           string
+	refreshInterval time.Duration
+	freshPercent    int
 }
 
 func defaultSiriPersonalityConfig() siriPersonalityConfig {
-	return siriPersonalityConfig{enabled: true, mode: "chaotic", intensity: 10, model: defaultAIModel}
+	return siriPersonalityConfig{
+		enabled:         true,
+		mode:            "chaotic",
+		intensity:       10,
+		model:           defaultAIModel,
+		refreshInterval: defaultSiriReplyRefreshInterval,
+		freshPercent:    defaultSiriFreshReplyPercent,
+	}
 }
 
 func loadSiriPersonalityConfig() (siriPersonalityConfig, error) {
@@ -68,6 +77,15 @@ func loadSiriPersonalityConfig() (siriPersonalityConfig, error) {
 	cfg.model = strings.TrimSpace(envOrDefault("SIRI_PERSONALITY_MODEL", cfg.model))
 	if !modelNamePattern.MatchString(cfg.model) {
 		return siriPersonalityConfig{}, errors.New("SIRI_PERSONALITY_MODEL must contain 1-128 letters, digits, dots, underscores, or hyphens")
+	}
+	refreshHours, err := envBoundedInt("SIRI_REPLY_CACHE_TTL_HOURS", 4, 1, 24)
+	if err != nil {
+		return siriPersonalityConfig{}, err
+	}
+	cfg.refreshInterval = time.Duration(refreshHours) * time.Hour
+	cfg.freshPercent, err = envBoundedInt("SIRI_FRESH_REPLY_PERCENT", defaultSiriFreshReplyPercent, 0, 100)
+	if err != nil {
+		return siriPersonalityConfig{}, err
 	}
 	return cfg, nil
 }
@@ -217,7 +235,7 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 	var lat latencyBreakdown
 
 	intentStarted := time.Now()
-	call, matched := deterministicNativeIntent(message)
+	call, matched, cacheable := deterministicNativeIntentWithCache(message)
 	lat.IntentParseMS = time.Since(intentStarted).Milliseconds()
 
 	if matched {
@@ -237,22 +255,43 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		outcome := executeFunctionCall(ctx, b.siriDeviceID, call, measuredExecute)
 		succeeded := outcome.action.Outcome == "executed" && outcome.action.OK != nil && *outcome.action.OK
 		reply := conciseSiriActionReply(outcome.action)
-		if !detailed {
-			reply = limitSiriSentences(reply, 2)
-		}
 		model := "native-router"
-		personalizedOK := false
+
 		if succeeded {
-			persStart := time.Now()
-			personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, reply, "confirmed_result", detailed, false)
-			lat.PersonalityMS = time.Since(persStart).Milliseconds()
-			if ok {
-				reply = personalized
-				model = usedModel
-				personalizedOK = true
+			if isDataQueryIntent(call) {
+				// Preserve live hardware/status/Bluetooth info verbatim with zero Gemini calls.
+				if len(reply) > siriMaxReplyBytes {
+					reply = truncateUTF8(reply, siriMaxReplyBytes-3) + "..."
+				}
+			} else if !b.siriPersonality.enabled {
+				if !detailed {
+					reply = limitSiriOneLiner(reply, siriPersonalityMaxWords)
+				}
+			} else if cacheable {
+				// Cached native tasks NEVER call Gemini; serve an instant 5-word reply from the pool.
+				b.siriReplies.MaybeRefreshAsync(b)
+				reply = b.siriReplies.NextReply()
+			} else {
+				// Non-cached dynamic native commands use ~80% cached pool / ~20% fresh Gemini.
+				b.siriReplies.MaybeRefreshAsync(b)
+				if !detailed && !b.siriReplies.ShouldGenerateFresh(b.siriPersonality.freshPercent) {
+					reply = b.siriReplies.NextReply()
+				} else {
+					persStart := time.Now()
+					personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, reply, "confirmed_result", detailed, false)
+					lat.PersonalityMS = time.Since(persStart).Milliseconds()
+					if ok {
+						reply = personalized
+						model = usedModel
+						if !detailed {
+							b.siriReplies.AddFresh(personalized)
+						}
+					} else if !detailed {
+						reply = b.siriReplies.NextReply()
+					}
+				}
 			}
-		}
-		if !personalizedOK && (!succeeded || !detailed) {
+		} else {
 			reply = limitSiriOneLiner(reply, siriPersonalityMaxWords)
 		}
 		res := siriResponse{OK: outcome.action.OK != nil && *outcome.action.OK,
@@ -403,13 +442,24 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 			contextType = "confirmed_result"
 			groundedText = summarizeActions(run.actions)
 		}
-		persStart := time.Now()
-		personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, groundedText, contextType, detailed, true)
-		lat.PersonalityMS = time.Since(persStart).Milliseconds()
-		if ok {
-			reply = personalized
-			model = usedModel
-			personalizedOK = true
+		b.siriReplies.MaybeRefreshAsync(b)
+		if !detailed && !b.siriReplies.ShouldGenerateFresh(b.siriPersonality.freshPercent) {
+			if len(run.actions) > 0 && hasExecutedMutatingAction(run.actions) {
+				reply = b.siriReplies.NextReply()
+				personalizedOK = true
+			}
+		} else {
+			persStart := time.Now()
+			personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, groundedText, contextType, detailed, true)
+			lat.PersonalityMS = time.Since(persStart).Milliseconds()
+			if ok {
+				reply = personalized
+				model = usedModel
+				personalizedOK = true
+				if !detailed && len(run.actions) > 0 && hasExecutedMutatingAction(run.actions) {
+					b.siriReplies.AddFresh(personalized)
+				}
+			}
 		}
 	}
 	if !personalizedOK && !detailed {
@@ -673,7 +723,7 @@ func conciseSiriActionReply(action chatAction) string {
 		return "Done."
 	}
 	lower := strings.ToLower(action.Result)
-	if action.Outcome == "not_executed" || strings.Contains(lower, "unavailable") {
+	if action.Outcome == "not_executed" || strings.Contains(lower, "offline") || strings.Contains(lower, "not connected") {
 		return "Your PC is offline, command not run."
 	}
 	if action.Outcome == "unknown" {

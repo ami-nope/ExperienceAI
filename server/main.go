@@ -256,6 +256,7 @@ type bridge struct {
 	siriToken       string
 	siriDeviceID    string
 	siriPersonality siriPersonalityConfig
+	siriReplies     *siriReplyPool
 	siriLimiter     *aiRateLimiter
 	siriRequests    *siriRequestStore
 }
@@ -305,6 +306,7 @@ func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg a
 		siriLimiter:     newAIRateLimiter(aiCfg.requestsPerMinute),
 		siriRequests:    newSiriRequestStore(256, idempotencyTTL),
 		siriPersonality: defaultSiriPersonalityConfig(),
+		siriReplies:     newSiriReplyPool(defaultSiriReplyRefreshInterval),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(request *http.Request) bool {
 				return request.Header.Get("Origin") == ""
@@ -856,6 +858,18 @@ func validCommand(requested command) bool {
 			oneOf(strings.ToLower(requested.Operation), "", "open", "list")
 	case "take_screenshot":
 		return (requested.App == "" || safeLaunchAppName(requested.App)) && len(requested.WindowTitle) <= 256
+	case "bluetooth_action":
+		op := strings.ToLower(requested.Operation)
+		if !oneOf(op, "status", "list", "enable", "disable", "device_status", "disconnect") {
+			return false
+		}
+		if len(requested.Target) > 128 {
+			return false
+		}
+		if op == "device_status" || op == "disconnect" {
+			return strings.TrimSpace(requested.Target) != ""
+		}
+		return true
 	case "power_action":
 		return oneOf(strings.ToLower(requested.Operation), "lock", "sleep", "restart", "shutdown")
 	default:

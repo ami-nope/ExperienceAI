@@ -12,6 +12,7 @@ internal sealed class NativeCapabilityRegistry
     private readonly NativeDocumentCapability _documents;
     private readonly NativeMediaCapability _media = new();
     private readonly NativeScreenshotCapability _screenshot;
+    private readonly NativeBluetoothCapability _bluetooth;
     private readonly NativeSystemCapabilities _system;
 
     internal NativeCapabilityRegistry(
@@ -22,7 +23,8 @@ internal sealed class NativeCapabilityRegistry
         IFocusedInputBackend? inputBackend = null,
         ISpotifyPlaybackBackend? spotifyPlayback = null,
         IScreenshotBackend? screenshotBackend = null,
-        Func<string, bool>? executePowerAction = null)
+        Func<string, bool>? executePowerAction = null,
+        IBluetoothBackend? bluetoothBackend = null)
     {
         _settings = settings;
         _windows = new NativeWindowManager(windowBackend);
@@ -33,6 +35,7 @@ internal sealed class NativeCapabilityRegistry
         _audio = new NativeAudioCapability(approve);
         _documents = new NativeDocumentCapability(settings, starter);
         _screenshot = new NativeScreenshotCapability(settings, _windows, screenshotBackend);
+        _bluetooth = new NativeBluetoothCapability(bluetoothBackend);
         _system = new NativeSystemCapabilities(approve, executePowerAction: executePowerAction);
     }
 
@@ -73,6 +76,7 @@ internal sealed class NativeCapabilityRegistry
             "list_routines" => Task.FromResult<CommandReply?>(ListRoutines(command)),
             "run_routine" => Wrap(RunRoutineAsync(command, cancellationToken)),
             "take_screenshot" => Wrap(_screenshot.CaptureAsync(command, cancellationToken)),
+            "bluetooth_action" => Wrap(_bluetooth.ExecuteAsync(command, cancellationToken)),
             "power_action" => Wrap(_system.PowerAsync(command, cancellationToken)),
             _ => null
         };

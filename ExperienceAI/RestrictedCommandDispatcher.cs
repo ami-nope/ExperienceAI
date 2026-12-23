@@ -169,7 +169,8 @@ public sealed class RestrictedCommandDispatcher
         IFocusedInputBackend? inputBackend = null,
         ISpotifyPlaybackBackend? spotifyPlayback = null,
         IScreenshotBackend? screenshotBackend = null,
-        Func<string, bool>? executePowerAction = null)
+        Func<string, bool>? executePowerAction = null,
+        IBluetoothBackend? bluetoothBackend = null)
     {
         _visualGate = visualGate ?? new VisualAutopilotGate();
         _log = log ?? (_ => { });
@@ -186,7 +187,8 @@ public sealed class RestrictedCommandDispatcher
             inputBackend,
             spotifyPlayback,
             screenshotBackend,
-            executePowerAction);
+            executePowerAction,
+            bluetoothBackend);
     }
 
     public bool CancelActiveNativeAction(string? commandId = null)
@@ -224,6 +226,7 @@ public sealed class RestrictedCommandDispatcher
             "window_action" => op == "list",
             "document_action" => op == "list",
             "open_folder" => op == "list",
+            "bluetooth_action" => op is "status" or "list" or "device_status" or null or "",
             _ => false
         };
     }
@@ -379,6 +382,13 @@ public sealed class RestrictedCommandDispatcher
                 : $"Capturing {app}", string.IsNullOrWhiteSpace(command.App) && string.IsNullOrWhiteSpace(command.WindowTitle)
                 ? "Fullscreen"
                 : app),
+            "bluetooth_action" => (command.Operation?.ToLowerInvariant() switch
+            {
+                "enable" or "on" => "Turning on Bluetooth",
+                "disable" or "off" => "Turning off Bluetooth",
+                "disconnect" => "Disconnecting Bluetooth",
+                _ => "Checking Bluetooth"
+            }, string.IsNullOrWhiteSpace(command.Target) ? "Windows" : command.Target),
             "window_action" => (command.Operation?.ToLowerInvariant() == "snap"
                 ? $"Snapping window ({command.Position ?? "position"})"
                 : $"Window: {command.Operation ?? "action"}", app),

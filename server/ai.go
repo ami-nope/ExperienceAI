@@ -43,7 +43,7 @@ var modelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 var approvedAppIntentPattern = regexp.MustCompile(`\b(open|launch|start)\b.*\b(notepad|calculator)\b|\b(notepad|calculator)\b.*\b(open|launch|start)\b`)
 var deviceProbeIntentPattern = regexp.MustCompile(`\b(ping|check (the )?(connection|status)|get status|status of (the )?(agent|device)|is (the )?(agent|device) (online|connected))\b`)
-var directActionVerbs = `(?:open|launch|start|run|click|type|press|take|get|capture|share|control|use|access|check|view|browse|read|write|delete|move|copy|paste|cut|undo|redo|save|refresh|reload|close|create|execute|install|uninstall|shutdown|restart|reboot|lock|sleep|send|connect|disconnect|enable|disable|turn|snap|resize|minimize|minimise|maximize|restore|switch|mute|unmute|volume|dim|brighten|skip|resume|louder|quieter|battery|routine|screenshot|screen share)`
+var directActionVerbs = `(?:open|launch|start|run|click|type|press|take|get|capture|share|control|use|access|check|view|browse|read|write|delete|move|copy|paste|cut|undo|redo|save|refresh|reload|close|create|execute|install|uninstall|shutdown|restart|reboot|lock|sleep|send|connect|disconnect|enable|disable|turn|snap|resize|minimize|minimise|maximize|restore|switch|mute|unmute|volume|dim|brighten|skip|resume|louder|quieter|battery|bluetooth|routine|screenshot|screen share)`
 var directDesktopActionPattern = regexp.MustCompile(
 	`(?i)^\s*(please\s+)?` + directActionVerbs + `\b|^\s*(can|could|would)\s+you\s+(please\s+)?` +
 		directActionVerbs + `\b|^\s*i\s+(want|need)\s+you\s+to\s+` + directActionVerbs + `\b|\band\s+type\b`,
@@ -1021,6 +1021,11 @@ func nativeGeminiTools() []geminiToolSet {
 				"app":          stringSchema("Optional application ID or safe installed app name to capture its window area."),
 				"window_title": stringSchema("Optional window title substring to capture."),
 			})},
+		{Name: "bluetooth_action", Description: "Inspect Windows Bluetooth radio state and connected/disconnected paired devices, toggle Bluetooth on/off, or disconnect a paired Bluetooth device.",
+			Parameters: objectSchema(map[string]any{
+				"operation": stringSchema("Bluetooth operation.", "status", "list", "enable", "disable", "device_status", "disconnect"),
+				"target":    stringSchema("Optional paired Bluetooth device name (required for device_status and disconnect)."),
+			}, "operation")},
 		{Name: "power_action", Description: "Lock, sleep, restart, or shut down Windows. Lock and sleep run automatically; restart and shutdown require explicit local approval.",
 			Parameters: objectSchema(map[string]any{
 				"operation": stringSchema("Power action.", "lock", "sleep", "restart", "shutdown"),
@@ -1829,6 +1834,25 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			}
 		}
 		return requested, args, nil
+	case "bluetooth_action":
+		if err := validateKeys([]string{"operation"}, "target"); err != nil {
+			return command{}, args, err
+		}
+		operation, err := stringValue("operation", "status", "list", "enable", "disable", "device_status", "disconnect")
+		if err != nil {
+			return command{}, args, errors.New("bluetooth operation is not allowlisted")
+		}
+		requested := command{Command: call.Name, Operation: operation}
+		if _, exists := call.Args["target"]; exists {
+			requested.Target, err = stringValue("target")
+			if err != nil || len(requested.Target) > 128 {
+				return command{}, args, errors.New("target must be a device name of at most 128 characters")
+			}
+		}
+		if !validCommand(requested) {
+			return command{}, args, errors.New("bluetooth_action arguments failed validation")
+		}
+		return requested, args, nil
 	case "power_action":
 		if err := validateKeys([]string{"operation"}); err != nil {
 			return command{}, args, err
@@ -1970,7 +1994,7 @@ func canonicalActionNames(actions []chatAction) string {
 			"open_url", "search_web", "open_website", "spotify_search", "spotify_play",
 			"list_audio_devices", "audio_control", "media_control", "display_action",
 			"create_document", "document_action", "open_folder", "list_routines", "run_routine",
-			"execute_action_plan", "take_screenshot", "power_action":
+			"execute_action_plan", "take_screenshot", "bluetooth_action", "power_action":
 		default:
 			name = "unallowlisted"
 		}
