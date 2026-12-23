@@ -272,11 +272,7 @@ public sealed class RestrictedCommandDispatcher
                     return new CommandReply(command.Id, false, "Visual action cancelled.");
                 }
             default:
-                var nativeReply = await DispatchNativeAsync(command, cancellationToken);
-                if (nativeReply.ErrorCode != "command_not_allowlisted")
-                    return nativeReply;
-                _log($"Rejected command '{command.Command ?? "(missing)"}'.");
-                return nativeReply;
+                return await DispatchNativeAsync(command, cancellationToken);
         }
     }
 
@@ -356,7 +352,14 @@ public sealed class RestrictedCommandDispatcher
             "open_folder" => ("Opening folder", command.Folder ?? "Explorer"),
             "audio_control" => ($"Audio: {command.Operation ?? "change"}", command.Target ?? "Audio"),
             "media_control" => ($"Media: {command.Operation ?? "control"}", command.App ?? "Media"),
-            "display_action" => ("Setting brightness", $"Display {(command.DisplayIndex ?? 0) + 1}"),
+            "display_action" => (command.Operation?.ToLowerInvariant() switch
+            {
+                "get_brightness" => "Reading brightness",
+                "brightness_up" => "Increasing brightness",
+                "brightness_down" => "Decreasing brightness",
+                "list" => "Listing displays",
+                _ => "Setting brightness"
+            }, $"Display {(command.DisplayIndex ?? 0) + 1}"),
             "create_document" => ("Creating document", command.Title ?? "Document"),
             "document_action" => ($"Document: {command.Operation ?? "action"}", command.Title ?? "Document"),
             "run_routine" => ($"Running routine", command.Target ?? "Routine"),

@@ -129,6 +129,9 @@ internal static class ActivityEntryFormatter
             "display_action" => op switch
             {
                 "set_brightness" => command.Value.HasValue ? $"Display brightness ({command.Value}%)" : "Display brightness",
+                "get_brightness" => "Display brightness (read)",
+                "brightness_up" => command.Value.HasValue ? $"Brightness up (+{command.Value}%)" : "Brightness up",
+                "brightness_down" => command.Value.HasValue ? $"Brightness down (-{command.Value}%)" : "Brightness down",
                 "list" => "List displays",
                 _ => "Display action"
             },

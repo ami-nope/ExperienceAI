@@ -965,11 +965,11 @@ func nativeGeminiTools() []geminiToolSet {
 				"operation": stringSchema("Media operation.", "list", "play", "pause", "toggle", "next", "previous"),
 				"app":       stringSchema("Optional media source filter.", "spotify", "chrome", "brave", "edge", "firefox"),
 			}, "operation")},
-		{Name: "display_action", Description: "List displays (with work area) or set a supported display's brightness.",
+		{Name: "display_action", Description: "List displays, read brightness, set brightness, or step brightness up/down using WMI for internal displays and DDC/CI for external monitors.",
 			Parameters: objectSchema(map[string]any{
-				"operation":     stringSchema("Display operation.", "list", "set_brightness"),
-				"display_index": integerSchema("Display index from list; required for set_brightness.", 0, 15),
-				"value":         integerSchema("Brightness percentage; required for set_brightness.", 0, 100),
+				"operation":     stringSchema("Display operation.", "list", "get_brightness", "set_brightness", "brightness_up", "brightness_down"),
+				"display_index": integerSchema("Display index from list (defaults to 0 for get/up/down; required for set_brightness).", 0, 15),
+				"value":         integerSchema("Brightness percentage (0-100 for set_brightness; optional step 1-100 for up/down).", 0, 100),
 			}, "operation")},
 		{Name: "create_document", Description: "Create a text or Word-compatible document in the locally configured document folder; existing files are never overwritten.",
 			Parameters: objectSchema(map[string]any{
@@ -1720,7 +1720,7 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 		if err := validateKeys([]string{"operation"}, "display_index", "value"); err != nil {
 			return command{}, args, err
 		}
-		operation, err := stringValue("operation", "list", "set_brightness")
+		operation, err := stringValue("operation", "list", "get_brightness", "set_brightness", "brightness_up", "brightness_down")
 		if err != nil {
 			return command{}, args, errors.New("display operation is invalid")
 		}
@@ -1740,8 +1740,26 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			if err != nil {
 				return command{}, args, errors.New("value must be an integer")
 			}
-		} else if len(call.Args) != 1 {
-			return command{}, args, errors.New("list does not accept display_index or value")
+		} else if operation == "list" {
+			if len(call.Args) != 1 {
+				return command{}, args, errors.New("list does not accept display_index or value")
+			}
+		} else {
+			if _, exists := call.Args["display_index"]; exists {
+				requested.DisplayIdx, err = readInteger("display_index")
+				if err != nil {
+					return command{}, args, errors.New("display_index must be an integer")
+				}
+			}
+			if _, exists := call.Args["value"]; exists {
+				if operation == "get_brightness" {
+					return command{}, args, errors.New("get_brightness does not accept value")
+				}
+				requested.Value, err = readInteger("value")
+				if err != nil {
+					return command{}, args, errors.New("value must be an integer")
+				}
+			}
 		}
 		if !validCommand(requested) {
 			return command{}, args, errors.New("display arguments failed local allowlist validation")

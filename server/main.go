@@ -488,7 +488,7 @@ func isConcurrentReadOnlyCommand(requested command) bool {
 	case "ping", "get_status", "list_applications", "list_audio_devices", "list_routines":
 		return true
 	case "display_action":
-		return op == "list"
+		return op == "list" || op == "get_brightness"
 	case "audio_control":
 		return op == "get"
 	case "media_control":
@@ -832,10 +832,18 @@ func validCommand(requested command) bool {
 		return oneOf(strings.ToLower(requested.Operation), "list", "play", "pause", "toggle", "next", "previous") &&
 			oneOf(strings.ToLower(requested.App), "", "spotify", "chrome", "brave", "edge", "firefox")
 	case "display_action":
-		if strings.ToLower(requested.Operation) == "list" {
+		op := strings.ToLower(requested.Operation)
+		if op == "list" {
 			return true
 		}
-		return strings.ToLower(requested.Operation) == "set_brightness" &&
+		if op == "get_brightness" {
+			return requested.DisplayIdx >= 0 && requested.DisplayIdx < 16
+		}
+		if op == "brightness_up" || op == "brightness_down" {
+			return requested.DisplayIdx >= 0 && requested.DisplayIdx < 16 &&
+				(requested.Value == 0 || (requested.Value >= 1 && requested.Value <= 100))
+		}
+		return op == "set_brightness" &&
 			requested.DisplayIdx >= 0 && requested.DisplayIdx < 16 && requested.Value >= 0 && requested.Value <= 100
 	case "create_document":
 		return strings.TrimSpace(requested.Title) != "" && len(requested.Title) <= 120 &&

@@ -481,3 +481,58 @@ func TestV3SiriDoesNotClaimSuccessWhenOnlyReadOnlyToolRan(t *testing.T) {
 			resp.Code, result, persCalls.Load())
 	}
 }
+
+func TestV3DisplayBrightnessValidationAndRouting(t *testing.T) {
+	valid := []struct {
+		args string
+		op   string
+	}{
+		{`{"operation":"get_brightness"}`, "get_brightness"},
+		{`{"operation":"get_brightness","display_index":0}`, "get_brightness"},
+		{`{"operation":"brightness_up","value":15}`, "brightness_up"},
+		{`{"operation":"brightness_down"}`, "brightness_down"},
+		{`{"operation":"set_brightness","display_index":0,"value":70}`, "set_brightness"},
+	}
+	for _, tc := range valid {
+		args := map[string]json.RawMessage{}
+		if err := json.Unmarshal([]byte(tc.args), &args); err != nil {
+			t.Fatal(err)
+		}
+		cmd, _, err := commandForFunction(geminiFunctionCall{Name: "display_action", Args: args})
+		if err != nil || cmd.Operation != tc.op {
+			t.Fatalf("display_action(%s): got op=%q err=%v", tc.args, cmd.Operation, err)
+		}
+	}
+
+	if _, _, err := commandForFunction(geminiFunctionCall{
+		Name: "display_action",
+		Args: map[string]json.RawMessage{
+			"operation": json.RawMessage(`"get_brightness"`),
+			"value":     json.RawMessage(`50`),
+		},
+	}); err == nil {
+		t.Fatal("get_brightness should reject value argument")
+	}
+
+	routes := []struct {
+		msg string
+		op  string
+	}{
+		{"set brightness to 70%", "set_brightness"},
+		{"increase brightness by 15", "brightness_up"},
+		{"brightness down", "brightness_down"},
+		{"check brightness", "get_brightness"},
+		{"brighter", "brightness_up"},
+		{"dimmer", "brightness_down"},
+	}
+	for _, tc := range routes {
+		call, ok := deterministicNativeIntent(tc.msg)
+		if !ok || call.Name != "display_action" {
+			t.Fatalf("%q: got call=%#v ok=%t", tc.msg, call, ok)
+		}
+		var op string
+		if err := json.Unmarshal(call.Args["operation"], &op); err != nil || op != tc.op {
+			t.Fatalf("%q: op=%q err=%v want=%q", tc.msg, op, err, tc.op)
+		}
+	}
+}

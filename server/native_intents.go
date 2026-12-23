@@ -18,6 +18,8 @@ var nativeSearchIntent = regexp.MustCompile(`(?i)^search\s+(google|youtube)\s+fo
 var nativeSpotifySearchIntent = regexp.MustCompile(`(?i)^search\s+spotify\s+for\s+(.+)$`)
 var nativeVolumeIntent = regexp.MustCompile(`(?i)^set\s+(?:the\s+)?volume\s+to\s+(\d{1,3})%?$`)
 var nativeVolumeStepIntent = regexp.MustCompile(`(?i)^volume\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})%?)?$`)
+var nativeBrightnessSetIntent = regexp.MustCompile(`(?i)^(?:set\s+(?:the\s+)?(?:screen|display)?\s*brightness\s+to|brightness)\s+(\d{1,3})%?$`)
+var nativeBrightnessStepIntent = regexp.MustCompile(`(?i)^(?:brightness\s+(up|down)|(increase|decrease)\s+(?:the\s+)?(?:screen|display)?\s*brightness)(?:\s+(?:by\s+)?(\d{1,3})%?)?$`)
 var nativeAudioIntent = regexp.MustCompile(`(?i)^(mute|unmute)\s+(microphone|speakers?)$`)
 var nativeMediaIntent = regexp.MustCompile(`(?i)^(play|pause|next|previous)(?:\s+(?:track|song|music))?$`)
 var nativeWindowOpIntent = regexp.MustCompile(`(?i)^(focus|switch\s+to|minimize|minimise|maximize|restore|close)\s+(?:the\s+)?(.+)$`)
@@ -99,6 +101,12 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 		return nativeCall("document_action", map[string]any{"operation": "list", "folder": "configured"}), true
 	case "list routines", "show routines":
 		return nativeCall("list_routines", map[string]any{}), true
+	case "get brightness", "check brightness", "what is my brightness", "current brightness":
+		return nativeCall("display_action", map[string]any{"operation": "get_brightness", "display_index": 0}), true
+	case "brighter":
+		return nativeCall("display_action", map[string]any{"operation": "brightness_up", "display_index": 0}), true
+	case "dimmer":
+		return nativeCall("display_action", map[string]any{"operation": "brightness_down", "display_index": 0}), true
 	}
 
 	if matches := nativeSwitchTabIntent.FindStringSubmatch(text); len(matches) == 2 {
@@ -186,6 +194,33 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 				"engine": strings.ToLower(matches[1]), "query": query, "browser": "default",
 			}), true
 		}
+	}
+	if matches := nativeBrightnessSetIntent.FindStringSubmatch(text); len(matches) == 2 {
+		value, err := strconv.Atoi(matches[1])
+		if err == nil && value <= 100 {
+			return nativeCall("display_action", map[string]any{
+				"operation": "set_brightness", "display_index": 0, "value": value,
+			}), true
+		}
+	}
+	if matches := nativeBrightnessStepIntent.FindStringSubmatch(text); len(matches) == 4 {
+		dir := strings.ToLower(matches[1])
+		if dir == "" {
+			if strings.EqualFold(matches[2], "increase") {
+				dir = "up"
+			} else {
+				dir = "down"
+			}
+		}
+		args := map[string]any{"operation": "brightness_" + dir, "display_index": 0}
+		if matches[3] != "" {
+			delta, err := strconv.Atoi(matches[3])
+			if err != nil || delta < 1 || delta > 100 {
+				return geminiFunctionCall{}, false
+			}
+			args["value"] = delta
+		}
+		return nativeCall("display_action", args), true
 	}
 	if matches := nativeVolumeIntent.FindStringSubmatch(text); len(matches) == 2 {
 		value, err := strconv.Atoi(matches[1])

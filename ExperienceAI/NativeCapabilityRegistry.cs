@@ -56,9 +56,13 @@ internal sealed class NativeCapabilityRegistry
             "display_action" => command.Operation?.ToLowerInvariant() switch
             {
                 "list" => Task.FromResult<CommandReply?>(_system.ListDisplays(command)),
+                "get_brightness" => Wrap(_system.GetBrightnessAsync(command, cancellationToken)),
                 "set_brightness" => Wrap(_system.SetBrightnessAsync(command, cancellationToken)),
+                "brightness_up" => Wrap(_system.AdjustBrightnessAsync(command, increase: true, cancellationToken)),
+                "brightness_down" => Wrap(_system.AdjustBrightnessAsync(command, increase: false, cancellationToken)),
                 _ => Task.FromResult<CommandReply?>(new CommandReply(command.Id, false,
-                    "operation must be list or set_brightness.", ErrorCode: "invalid_display_operation"))
+                    "operation must be list, get_brightness, set_brightness, brightness_up, or brightness_down.",
+                    ErrorCode: "invalid_display_operation"))
             },
             "create_document" => Task.FromResult<CommandReply?>(_documents.Create(command)),
             "document_action" => Wrap(_documents.ExecuteActionAsync(command, _windows, _textInput, cancellationToken)),

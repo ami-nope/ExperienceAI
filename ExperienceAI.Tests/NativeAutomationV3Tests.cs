@@ -429,6 +429,148 @@ public sealed class NativeAutomationV3Tests
         Assert.Contains(nameof(ActivityEntry.ChevronText), changedProps);
     }
 
+    [Fact]
+    public async Task HybridBrightnessAssociatesWmiAndDdcCiAndVerifiesReadback()
+    {
+        var internalDisp = new DisplayHardwareInfo(0, @"\\.\DISPLAY1",
+            NativeDisplayBrightnessController.NormalizeDisplayId(@"\\?\DISPLAY#IVOB429#5&2615a3d6&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"),
+            "Internal Panel", true, 32, new DisplayBoundsInfo(0, 0, 1920, 1080), new DisplayBoundsInfo(0, 0, 1920, 1040));
+        var externalDdc = new DisplayHardwareInfo(1, @"\\.\DISPLAY2",
+            @"DISPLAY\DELA0FF\5&2615a3d6&0&UID257", "Dell External", false, 32,
+            new DisplayBoundsInfo(1920, 0, 2560, 1440), new DisplayBoundsInfo(1920, 0, 2560, 1400));
+        var externalUnsupported = new DisplayHardwareInfo(2, @"\\.\DISPLAY3",
+            @"DISPLAY\UNK0001\5&2615a3d6&0&UID258", "Old TV", false, 32,
+            new DisplayBoundsInfo(4480, 0, 1920, 1080), new DisplayBoundsInfo(4480, 0, 1920, 1040));
+
+        Assert.Equal(@"DISPLAY\IVOB429\5&2615a3d6&0&UID256", internalDisp.DisplayId);
+        Assert.Equal(@"DISPLAY\IVOB429\5&2615a3d6&0&UID256",
+            NativeDisplayBrightnessController.NormalizeDisplayId(@"DISPLAY\IVOB429\5&2615a3d6&0&UID256_0"));
+
+        var wmi = new FakeWmiBackend(@"DISPLAY\IVOB429\5&2615a3d6&0&UID256_0", 80, [0, 20, 40, 60, 80, 100]);
+        var ddc = new FakeDdcCiBackend(new Dictionary<string, int> { [externalDdc.DisplayId] = 50 });
+        var controller = new NativeDisplayBrightnessController(
+            new FakeDisplayEnumerator([internalDisp, externalDdc, externalUnsupported]), wmi, ddc, verifyDelayMs: 0);
+        var system = new NativeSystemCapabilities((_, _) => Task.FromResult(false), brightnessController: controller);
+
+        var listed = system.ListDisplays(new RemoteCommand { Id = "d-list", Command = "display_action", Operation = "list" });
+        Assert.True(listed.Ok, listed.Message);
+        var arr = listed.Data!.Value;
+        Assert.Equal("wmi", arr[0].GetProperty("backend").GetString());
+        Assert.Equal(80, arr[0].GetProperty("current_brightness").GetInt32());
+        Assert.Equal("ddc_ci", arr[1].GetProperty("backend").GetString());
+        Assert.Equal(50, arr[1].GetProperty("current_brightness").GetInt32());
+        Assert.Equal("unsupported", arr[2].GetProperty("backend").GetString());
+        Assert.False(arr[2].GetProperty("supports_brightness").GetBoolean());
+
+        // Internal laptop display routes strictly to WMI (never DDC/CI) and snaps to closest WMI level.
+        var setWmi = await system.SetBrightnessAsync(new RemoteCommand
+        {
+            Id = "b-wmi", Command = "display_action", Operation = "set_brightness", DisplayIndex = 0, Value = 62
+        }, CancellationToken.None);
+        Assert.True(setWmi.Ok, setWmi.Message);
+        Assert.Equal("wmi", setWmi.Data!.Value.GetProperty("backend").GetString());
+        Assert.Equal(60, setWmi.Data!.Value.GetProperty("brightness").GetInt32());
+        Assert.Equal(0, ddc.CallsFor(internalDisp.DisplayId));
+
+        // Increase & decrease brightness (including clamping).
+        var up = await system.AdjustBrightnessAsync(new RemoteCommand
+        {
+            Id = "b-up", Command = "display_action", Operation = "brightness_up", DisplayIndex = 0, Value = 20
+        }, increase: true, CancellationToken.None);
+        Assert.True(up.Ok, up.Message);
+        Assert.Equal(80, up.Data!.Value.GetProperty("brightness").GetInt32());
+
+        var down = await system.AdjustBrightnessAsync(new RemoteCommand
+        {
+            Id = "b-down", Command = "display_action", Operation = "brightness_down", DisplayIndex = 1, Value = 80
+        }, increase: false, CancellationToken.None);
+        Assert.True(down.Ok, down.Message);
+        Assert.Equal("ddc_ci", down.Data!.Value.GetProperty("backend").GetString());
+        Assert.Equal(0, down.Data!.Value.GetProperty("brightness").GetInt32());
+
+        // Unsupported monitor returns actionable error.
+        var bad = await system.SetBrightnessAsync(new RemoteCommand
+        {
+            Id = "b-bad", Command = "display_action", Operation = "set_brightness", DisplayIndex = 2, Value = 50
+        }, CancellationToken.None);
+        Assert.False(bad.Ok);
+        Assert.Equal("unsupported_hardware", bad.ErrorCode);
+        Assert.Contains("DDC/CI", bad.Message);
+
+        // Verification failure when hardware ignores write.
+        wmi.IgnoreWrites = true;
+        var unverified = await system.SetBrightnessAsync(new RemoteCommand
+        {
+            Id = "b-verify", Command = "display_action", Operation = "set_brightness", DisplayIndex = 0, Value = 20
+        }, CancellationToken.None);
+        Assert.False(unverified.Ok);
+        Assert.Equal("brightness_verification_failed", unverified.ErrorCode);
+    }
+
+    [Fact]
+    public void LiveWmiBrightnessReadWorksOnInternalDisplay()
+    {
+        var controller = new NativeDisplayBrightnessController();
+        var displays = controller.ListDisplays();
+        Assert.NotEmpty(displays);
+        var wmiDisplay = displays.FirstOrDefault(d => d.Backend == "wmi");
+        if (wmiDisplay is not null)
+        {
+            var reading = controller.GetBrightness(wmiDisplay.Hardware.Index);
+            Assert.True(reading.Success, reading.Message);
+            Assert.Equal("wmi", reading.Backend);
+            Assert.InRange(reading.Brightness!.Value, 0, 100);
+        }
+    }
+
+    private sealed class FakeDisplayEnumerator(IReadOnlyList<DisplayHardwareInfo> displays) : IDisplayEnumerator
+    {
+        public IReadOnlyList<DisplayHardwareInfo> EnumerateDisplays() => displays;
+    }
+
+    private sealed class FakeWmiBackend(string instanceName, int current, byte[] levels) : IWmiBrightnessBackend
+    {
+        public bool IgnoreWrites { get; set; }
+        public IReadOnlyList<WmiMonitorInfo> ListActiveMonitors() => [new WmiMonitorInfo(instanceName, current, levels)];
+        public NativeBrightnessResult GetBrightness(string name) =>
+            string.Equals(name, instanceName, StringComparison.OrdinalIgnoreCase)
+                ? new NativeBrightnessResult(true, Brightness: current, Backend: "wmi", DisplayId: instanceName)
+                : new NativeBrightnessResult(false, "unsupported_hardware", "Missing", Backend: "wmi");
+        public NativeBrightnessResult SetBrightness(string name, int percent, byte[]? lvls)
+        {
+            var snapped = NativeDisplayBrightnessController.SnapToWmiLevel(percent, lvls);
+            if (!IgnoreWrites) current = snapped;
+            return new NativeBrightnessResult(true, Brightness: snapped, Backend: "wmi", DisplayId: instanceName);
+        }
+    }
+
+    private sealed class FakeDdcCiBackend(Dictionary<string, int> supported) : IDdcCiBrightnessBackend
+    {
+        private readonly Dictionary<string, int> _calls = new(StringComparer.OrdinalIgnoreCase);
+        public int CallsFor(string displayId) => _calls.GetValueOrDefault(displayId);
+
+        public NativeBrightnessResult GetBrightness(DisplayHardwareInfo display)
+        {
+            _calls[display.DisplayId] = _calls.GetValueOrDefault(display.DisplayId) + 1;
+            return supported.TryGetValue(display.DisplayId, out var val)
+                ? new NativeBrightnessResult(true, Brightness: val, Backend: "ddc_ci", DisplayId: display.DisplayId)
+                : new NativeBrightnessResult(false, "unsupported_hardware",
+                    "Monitor does not support DDC/CI brightness control (or DDC/CI is disabled in monitor settings).",
+                    Backend: "ddc_ci", DisplayId: display.DisplayId);
+        }
+
+        public NativeBrightnessResult SetBrightness(DisplayHardwareInfo display, int percent)
+        {
+            _calls[display.DisplayId] = _calls.GetValueOrDefault(display.DisplayId) + 1;
+            if (!supported.ContainsKey(display.DisplayId))
+                return new NativeBrightnessResult(false, "unsupported_hardware",
+                    "Monitor does not support DDC/CI brightness control (or DDC/CI is disabled in monitor settings).",
+                    Backend: "ddc_ci", DisplayId: display.DisplayId);
+            supported[display.DisplayId] = Math.Clamp(percent, 0, 100);
+            return new NativeBrightnessResult(true, Brightness: supported[display.DisplayId], Backend: "ddc_ci", DisplayId: display.DisplayId);
+        }
+    }
+
     private sealed class RecordingProcessStarter : IProcessStarter
     {
         public string? LastFileName { get; private set; }
