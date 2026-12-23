@@ -476,6 +476,8 @@ public sealed class VisualDesktopController
     private readonly Dictionary<string, Size> _imageSizes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> _observationWindows = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _observationTimes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DesktopWindow> _accessibleObservationWindows = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _accessibleObservationTimes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<nint>> _preLaunchCalculators = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _requestedTitles = new(StringComparer.Ordinal);
     private readonly HashSet<string> _needsObservation = new(StringComparer.Ordinal);
@@ -798,11 +800,19 @@ public sealed class VisualDesktopController
     private CommandReply ListAccessibleElements(RemoteCommand command, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var target = Selected(command.TaskId!) ?? DesktopWindows.Read(DesktopWindows.RawForeground);
+        var id = command.TaskId!;
+        var target = Selected(id) ?? DesktopWindows.Read(DesktopWindows.RawForeground);
         if (target is null || !DesktopWindows.IsForeground(target)) return WaitForTarget(command, "Waiting for the task window before inspecting controls.");
-        var elements = EnumerateAccessibleElements(target.Root.Handle, token).Take(MaxAccessibleElements).ToArray();
-        token.ThrowIfCancellationRequested();
-        if (!DesktopWindows.IsForeground(target)) return WaitForTarget(command, "The foreground changed while inspecting controls.", target.Title);
+        lock (_captureRegions)
+        {
+            if (!_selectedWindows.TryGetValue(id, out var selected))
+                _selectedWindows[id] = target;
+            else if (!selected.SameWindow(target))
+                return WaitForTarget(command, "The selected task window changed before inspecting controls.", target.Title);
+        }
+        var elements = RefreshAccessibleObservation(id, target, token);
+        if (elements is null)
+            return WaitForTarget(command, "The foreground changed while inspecting controls.", target.Title);
         return new CommandReply(command.Id, true, $"Found {elements.Length} accessible controls.",
             JsonSerializer.SerializeToElement(elements, JsonOptions));
     }
@@ -860,7 +870,7 @@ public sealed class VisualDesktopController
         var requiresObservation = RequiresCurrentObservation(command.Action);
         if (requiresObservation && Selected(command.TaskId!) is { } selected && !DesktopWindows.IsForeground(selected))
             return WaitForTarget(command, "Waiting for the observed window to return to the foreground.");
-        if (requiresObservation && !IsObservationCurrent(command.TaskId!))
+        if (requiresObservation && !IsActionObservationCurrent(command.TaskId!, command.Action))
             return new CommandReply(command.Id, false,
                 "Capture the selected foreground window before this action; use focus_window first if the target changed.",
                 ErrorCode: "stale_observation");
@@ -911,7 +921,7 @@ public sealed class VisualDesktopController
                 return new CommandReply(command.Id, false, "Typing credentials or secure-entry values is disabled.");
         }
 
-        if (requiresObservation && !IsObservationCurrent(command.TaskId!))
+        if (requiresObservation && !IsActionObservationCurrent(command.TaskId!, command.Action))
             return new CommandReply(command.Id, false, "The target window changed before input; select it and capture again.",
                 ErrorCode: "target_window_changed");
         token.ThrowIfCancellationRequested();
@@ -958,6 +968,10 @@ public sealed class VisualDesktopController
 
     private async Task<CommandReply> ActivateAccessibleControlAsync(RemoteCommand command, CancellationToken token)
     {
+        var id = command.TaskId!;
+        var selectedWindow = Selected(id);
+        if (selectedWindow is null || !DesktopWindows.IsForeground(selectedWindow))
+            return WaitForTarget(command, "Waiting for the selected window before activating an accessible control.");
         if (string.IsNullOrWhiteSpace(command.ElementName) || command.ElementName.Length > 160 ||
             !IsAllowedAccessibleControlType(command.ControlType))
             return new CommandReply(command.Id, false, "Provide an exact allowlisted accessible control label and type.");
@@ -977,20 +991,23 @@ public sealed class VisualDesktopController
             if (!await _approve($"Approve activating '{SanitizeLabel(command.ElementName)}'?", token).ConfigureAwait(false))
                 return new CommandReply(command.Id, false, "The local user denied the sensitive action.");
             token.ThrowIfCancellationRequested();
-            if (!RestoreSelected(command.TaskId!, token))
+            if (!RestoreSelected(id, token))
                 return WaitForTarget(command, "Windows did not restore the approved target.");
-            if (!IsObservationCurrent(command.TaskId!))
+            if (!IsActionObservationCurrent(id, "activate_accessible_control"))
                 return new CommandReply(command.Id, false, "The target window changed while approval was pending; observe again.");
             target = FindUniqueAccessibleControl(command.ElementName, command.ControlType!, token, out ambiguous);
             if (ambiguous || target is null)
                 return new CommandReply(command.Id, false, "The accessible control changed while approval was pending; observe again.");
         }
 
-        if (!IsObservationCurrent(command.TaskId!))
+        if (!IsActionObservationCurrent(id, "activate_accessible_control") ||
+            !selectedWindow.SameWindow(DesktopWindows.Read(selectedWindow.Root.Handle)) ||
+            !DesktopWindows.IsForeground(selectedWindow))
             return new CommandReply(command.Id, false, "The target window changed before input; observe again.");
         token.ThrowIfCancellationRequested();
         var activationStarted = false;
         var isEdit = target.Current.ControlType == ControlType.Edit;
+        var accessibilityRefreshed = false;
         try
         {
             if (!target.Current.IsEnabled || target.Current.IsPassword)
@@ -1009,10 +1026,18 @@ public sealed class VisualDesktopController
                 return new CommandReply(command.Id, false, "The accessible control activation result is unknown; stop without retry.");
             token.ThrowIfCancellationRequested();
             ClearTypedText(command.TaskId!);
+            var refreshedElements = RefreshAccessibleObservation(id, selectedWindow, token);
+            if (refreshedElements is null)
+                return new CommandReply(command.Id, true,
+                    isEdit
+                        ? "Focused the requested accessible text field; refreshed controls are unavailable, so capture before further actions."
+                        : "Activated the requested accessible control; refreshed controls are unavailable, so capture before further actions.");
+            accessibilityRefreshed = true;
             return new CommandReply(command.Id, true,
                 isEdit
-                    ? "Focused the requested accessible text field."
-                    : "Activated the requested accessible control.");
+                    ? "Focused the requested accessible text field and refreshed its accessible controls."
+                    : "Activated the requested accessible control and refreshed its accessible controls.",
+                JsonSerializer.SerializeToElement(refreshedElements, JsonOptions));
         }
         catch (ElementNotAvailableException)
         {
@@ -1029,8 +1054,54 @@ public sealed class VisualDesktopController
         finally
         {
             if (isEdit || activationStarted)
-                InvalidateObservation(command.TaskId!);
+            {
+                InvalidateScreenshotObservation(id);
+                if (!accessibilityRefreshed)
+                    InvalidateAccessibleObservation(id);
+            }
         }
+    }
+
+    private AccessibleElement[]? RefreshAccessibleObservation(
+        string taskId,
+        DesktopWindow target,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!IsSelectedTargetForeground(taskId, target)) return null;
+
+        AccessibleElement[] elements;
+        try
+        {
+            elements = EnumerateAccessibleElements(target.Root.Handle, token)
+                .Take(MaxAccessibleElements)
+                .ToArray();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ExternalException)
+        {
+            return null;
+        }
+
+        token.ThrowIfCancellationRequested();
+        if (!IsSelectedTargetForeground(taskId, target)) return null;
+        lock (_captureRegions)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!_selectedWindows.TryGetValue(taskId, out var selected) || !target.SameWindow(selected))
+                return null;
+            _accessibleObservationWindows[taskId] = target;
+            _accessibleObservationTimes[taskId] = DateTimeOffset.UtcNow;
+        }
+        return elements;
+    }
+
+    private bool IsSelectedTargetForeground(string taskId, DesktopWindow target)
+    {
+        var selected = Selected(taskId);
+        return !_gate.IsTaskPaused(taskId) &&
+            target.SameWindow(selected) &&
+            target.SameWindow(DesktopWindows.Read(target.Root.Handle)) &&
+            DesktopWindows.IsForeground(target);
     }
 
     private static AutomationElement? FindUniqueAccessibleControl(
@@ -1150,12 +1221,27 @@ public sealed class VisualDesktopController
 
     private void InvalidateObservation(string taskId)
     {
+        InvalidateScreenshotObservation(taskId);
+        InvalidateAccessibleObservation(taskId);
+    }
+
+    private void InvalidateScreenshotObservation(string taskId)
+    {
         lock (_captureRegions)
         {
             _captureRegions.Remove(taskId);
             _imageSizes.Remove(taskId);
             _observationWindows.Remove(taskId);
             _observationTimes.Remove(taskId);
+        }
+    }
+
+    private void InvalidateAccessibleObservation(string taskId)
+    {
+        lock (_captureRegions)
+        {
+            _accessibleObservationWindows.Remove(taskId);
+            _accessibleObservationTimes.Remove(taskId);
         }
     }
 
@@ -1259,6 +1345,43 @@ public sealed class VisualDesktopController
         return true;
     }
 
+    private bool IsActionObservationCurrent(string taskId, string action)
+    {
+        var screenshotCurrent = IsObservationCurrent(taskId);
+        var accessibleCurrent = action == "activate_accessible_control" &&
+            IsAccessibleObservationCurrent(taskId);
+        return IsActionObservationCurrent(action, screenshotCurrent, accessibleCurrent);
+    }
+
+    internal static bool IsActionObservationCurrent(
+        string action,
+        bool screenshotCurrent,
+        bool accessibleObservationCurrent) =>
+        screenshotCurrent || (action == "activate_accessible_control" && accessibleObservationCurrent);
+
+    private bool IsAccessibleObservationCurrent(string taskId)
+    {
+        DesktopWindow? observedWindow;
+        DesktopWindow? selectedWindow;
+        DateTimeOffset capturedAt;
+        lock (_captureRegions)
+        {
+            if (!_accessibleObservationWindows.TryGetValue(taskId, out observedWindow) ||
+                !_accessibleObservationTimes.TryGetValue(taskId, out capturedAt) ||
+                !_selectedWindows.TryGetValue(taskId, out selectedWindow))
+                return false;
+        }
+
+        var current = DesktopWindows.Read(observedWindow.Root.Handle);
+        var targetMatches = observedWindow.SameWindow(selectedWindow) && observedWindow.SameWindow(current);
+        var windowValid = observedWindow.Root.Handle != IntPtr.Zero && IsWindow(observedWindow.Root.Handle);
+        var foregroundMatches = DesktopWindows.IsForeground(selectedWindow);
+        var fresh = IsAccessibleObservationFresh(
+            capturedAt, DateTimeOffset.UtcNow, ObservationMaxAge, windowValid, targetMatches, foregroundMatches);
+        if (!fresh) InvalidateAccessibleObservation(taskId);
+        return fresh;
+    }
+
     private bool IsObservationCurrent(string taskId)
     {
         Rectangle region;
@@ -1275,7 +1398,7 @@ public sealed class VisualDesktopController
         }
         if (selectedWindow.Root.Handle != observedWindow)
         {
-            InvalidateObservation(taskId);
+            InvalidateScreenshotObservation(taskId);
             return false;
         }
 
@@ -1287,9 +1410,18 @@ public sealed class VisualDesktopController
         var isFresh = IsObservationFresh(capturedAt, DateTimeOffset.UtcNow, ObservationMaxAge,
             windowValid, foregroundMatches, currentBounds == region);
         if (!isFresh)
-            InvalidateObservation(taskId);
+            InvalidateScreenshotObservation(taskId);
         return isFresh;
     }
+
+    internal static bool IsAccessibleObservationFresh(
+        DateTimeOffset capturedAt,
+        DateTimeOffset now,
+        TimeSpan maxAge,
+        bool windowValid,
+        bool targetMatches,
+        bool foregroundMatches) =>
+        targetMatches && IsObservationFresh(capturedAt, now, maxAge, windowValid, foregroundMatches, true);
 
     internal static bool IsObservationFresh(
         DateTimeOffset capturedAt,

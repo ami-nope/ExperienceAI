@@ -197,6 +197,37 @@ public sealed class VisualAutopilotGateTests
             capturedAt, capturedAt.AddSeconds(1), maxAge, true, true, false));
     }
 
+    [Fact]
+    public void AccessibleObservationRequiresFreshMatchingForegroundTarget()
+    {
+        var capturedAt = DateTimeOffset.UtcNow;
+        var maxAge = TimeSpan.FromSeconds(30);
+
+        Assert.True(VisualDesktopController.IsAccessibleObservationFresh(
+            capturedAt, capturedAt.AddSeconds(29), maxAge, true, true, true));
+        Assert.False(VisualDesktopController.IsAccessibleObservationFresh(
+            capturedAt, capturedAt.AddSeconds(1), maxAge, true, false, true));
+        Assert.False(VisualDesktopController.IsAccessibleObservationFresh(
+            capturedAt, capturedAt.AddSeconds(1), maxAge, true, true, false));
+        Assert.False(VisualDesktopController.IsAccessibleObservationFresh(
+            capturedAt, capturedAt.AddSeconds(31), maxAge, true, true, true));
+    }
+
+    [Theory]
+    [InlineData("activate_accessible_control", false, true, true)]
+    [InlineData("activate_accessible_control", false, false, false)]
+    [InlineData("click", false, true, false)]
+    [InlineData("click", true, false, true)]
+    public void OnlyAccessibleActionsCanUseFreshAccessibilityState(
+        string action,
+        bool screenshotCurrent,
+        bool accessibleObservationCurrent,
+        bool expected)
+    {
+        Assert.Equal(expected, VisualDesktopController.IsActionObservationCurrent(
+            action, screenshotCurrent, accessibleObservationCurrent));
+    }
+
     [Theory]
     [InlineData("focus_window", false)]
     [InlineData("capture_screen", true)]

@@ -189,6 +189,108 @@ func TestVisualTaskPassesScreenshotToGeminiAndExecutesValidatedAction(t *testing
 	}
 }
 
+func TestAccessibleControlRefreshAvoidsScreenshotUntilNeeded(t *testing.T) {
+	const jpegBase64 = "/9j/2Q=="
+	var providerCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		var payload geminiRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Errorf("decode provider request: %v", err)
+			return
+		}
+		call := providerCalls.Add(1)
+		switch call {
+		case 1:
+			writeGeminiParts(response, json.RawMessage(
+				`{"functionCall":{"id":"initial","name":"capture_screen","args":{"target":"window","window_title":"Calculator"}}}`,
+			))
+		case 2:
+			writeGeminiParts(response, json.RawMessage(
+				`{"functionCall":{"id":"activate-one","name":"activate_accessible_control","args":{"element_name":"2","control_type":"ControlType.Button"}}}`,
+			))
+		case 3:
+			var encoded []byte
+			for _, content := range payload.Contents {
+				for _, part := range content.Parts {
+					encoded = append(encoded, part...)
+				}
+			}
+			if strings.Contains(string(encoded), `"inlineData"`) ||
+				!strings.Contains(string(encoded), "Equals") {
+				t.Errorf("UIA refresh should replace the stale screenshot with fresh accessible controls: %s", encoded)
+			}
+			writeGeminiParts(response, json.RawMessage(
+				`{"functionCall":{"id":"final-observation","name":"capture_screen","args":{"target":"window","window_title":"Calculator"}}}`,
+			))
+		case 4:
+			var foundImage bool
+			for _, content := range payload.Contents {
+				for _, part := range content.Parts {
+					foundImage = foundImage || strings.Contains(string(part), `"inlineData"`)
+				}
+			}
+			if !foundImage {
+				t.Error("the explicitly requested final visual verification needs a fresh screenshot")
+			}
+			writeGeminiText(response, "The displayed result is 1200.")
+		default:
+			t.Errorf("unexpected extra Gemini request %d", call)
+			http.Error(response, "unexpected call", http.StatusInternalServerError)
+		}
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	client := newGeminiClient(cfg)
+	image, err := json.Marshal(visualScreenData{
+		MimeType: "image/jpeg", ImageBase64: jpegBase64, ImageWidth: 502, ImageHeight: 810,
+		ScreenWidth: 502, ScreenHeight: 810,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accessible, err := json.Marshal([]visualAccessibleElement{
+		{Name: "Equals", ControlType: "ControlType.Button", Enabled: true, X: 400, Y: 700, Width: 50, Height: 50},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var executed []command
+	var diagnostics []visualInferenceDiagnostic
+	run, err := client.runVisualTask(
+		context.Background(), "Calculate 25 times 48 and verify the result.", testDeviceID, testDeviceID,
+		8, 15000, 20000, 8,
+		func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
+			executed = append(executed, requested)
+			switch requested.Command {
+			case "capture_screen":
+				return commandReply{OK: true, Message: "Screenshot captured.", Data: image}, true, nil
+			case "visual_action":
+				if requested.Action != "activate_accessible_control" {
+					t.Errorf("expected a UIA action, got %#v", requested)
+				}
+				return commandReply{OK: true, Message: "Activated and refreshed controls.", Data: accessible}, true, nil
+			default:
+				t.Errorf("unexpected command: %#v", requested)
+				return commandReply{}, false, errors.New("unexpected command")
+			}
+		},
+		nil, nil,
+		func(diagnostic visualInferenceDiagnostic) { diagnostics = append(diagnostics, diagnostic) },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if providerCalls.Load() != 4 || len(executed) != 3 || len(run.actions) != 3 ||
+		run.reply != "The displayed result is 1200." || len(diagnostics) != 4 ||
+		diagnostics[2].AttachedScreenshots != 0 || diagnostics[3].AttachedScreenshots != 1 {
+		t.Fatalf("unexpected refreshed UIA flow: calls=%d commands=%#v run=%#v diagnostics=%#v",
+			providerCalls.Load(), executed, run, diagnostics)
+	}
+}
+
 func TestVisualLoopStopsRepeatedCircularCaptureFocusFailures(t *testing.T) {
 	var providerCalls atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
@@ -262,7 +364,7 @@ func TestVisualLoopStopsRepeatedCircularCaptureFocusFailures(t *testing.T) {
 		t.Fatalf("repeated capture/focus failures were not stopped: calls=%d executed=%#v run=%#v err=%v",
 			providerCalls.Load(), executed, run, err)
 	}
-	if run.actions[0].Outcome != "failed" || run.actions[1].Outcome != "failed" ||
+	if run.actions[0].Outcome != "failed" || run.actions[1].Outcome != "not_executed" ||
 		run.actions[2].Outcome != "failed" {
 		t.Fatalf("failed lifecycle outcomes were not recorded: %#v", run.actions)
 	}
@@ -894,10 +996,34 @@ func TestVisualTaskRedactsSensitiveSummaryAndAuditNames(t *testing.T) {
 	}
 	got := canonicalVisualActionNames([]visualTaskAction{
 		{Name: "visual_action", Outcome: "executed"},
+		{Name: "click_at", Outcome: "executed"},
+		{Name: "activate_accessible_control", Outcome: "executed"},
 		{Name: "run_shell", Outcome: "executed"},
 	})
-	if got != "unallowlisted:executed,visual_action:executed" {
+	if got != "activate_accessible_control:executed,click_at:executed,unallowlisted:executed,visual_action:executed" {
 		t.Fatalf("unexpected canonical action audit values: %q", got)
+	}
+}
+
+func TestVisualFailureCounterResetsAfterRecoveryAndSeparatesStaleObservation(t *testing.T) {
+	var tracker visualFailureTracker
+	if tracker.Observe("capture:foreground", false) {
+		t.Fatal("first execution failure was reported as repeated")
+	}
+	if tracker.Observe("focus:stale", true) {
+		t.Fatal("recoverable stale observation counted as an execution failure")
+	}
+	if !tracker.Observe("capture:foreground", false) {
+		t.Fatal("the same unresolved execution failure was not detected")
+	}
+	if tracker.Observe("", false) {
+		t.Fatal("successful recovery should reset the consecutive-failure counter")
+	}
+	if tracker.Observe("capture:foreground", false) {
+		t.Fatal("failure counter was not reset after recovery")
+	}
+	if !tracker.Observe("capture:foreground", false) {
+		t.Fatal("repeated failure after recovery should be detected on its own")
 	}
 }
 
@@ -931,5 +1057,28 @@ func TestRecoveryCarriesFreshImageWithoutReplayingInput(t *testing.T) {
 		})
 	if err != nil || content == nil || len(content.Parts) != 1 || outcome.action.Outcome != "not_executed" || visualToolFailureKey(call, outcome) != "" {
 		t.Fatalf("incorrect recovery: %#v %v", outcome, err)
+	}
+}
+
+func TestStaleObservationIsNotReportedAsExecutedFailure(t *testing.T) {
+	call := geminiFunctionCall{
+		Name: "activate_accessible_control",
+		Args: map[string]json.RawMessage{
+			"element_name": json.RawMessage(`"2"`),
+			"control_type": json.RawMessage(`"ControlType.Button"`),
+		},
+	}
+	requested := command{Command: "visual_action", Action: "activate_accessible_control"}
+	outcome, _, err := executeVisualFunctionCall(context.Background(), testDeviceID, call, requested,
+		func(context.Context, string, command) (commandReply, bool, error) {
+			return commandReply{
+				OK: false, ErrorCode: "stale_observation", Message: "Capture the selected window before acting.",
+			}, true, nil
+		})
+	if err != nil || outcome.action.Outcome != "not_executed" ||
+		outcome.result["error_code"] != "stale_observation" ||
+		!isRecoverableStaleObservation(outcome) ||
+		visualToolFailureKey(call, outcome) == "" {
+		t.Fatalf("stale observation was not distinguished from an executed failure: %#v %v", outcome, err)
 	}
 }
