@@ -135,7 +135,10 @@ public sealed class RestrictedCommandDispatcher
             case "visual_action":
                 try
                 {
-                    return await _visualDesktop.DispatchAsync(command, cancellationToken);
+                    var result = await _visualDesktop.DispatchAsync(command, cancellationToken);
+                    if (!result.Ok && command.Action is "click" or "double_click" or "right_click")
+                        _log("Click blocked: " + result.Message);
+                    return result;
                 }
                 catch (OperationCanceledException)
                 {

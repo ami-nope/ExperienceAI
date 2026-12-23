@@ -14,7 +14,11 @@ public sealed record ActivityEntry(string Time, string Message);
 
 public partial class MainWindow : Window
 {
+    private readonly ConnectionStore _store = new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExperienceAI"));
+    private string? _savedEndpoint;
     private readonly ActivityLogger _activityLogger = new();
+    private readonly TaskBorder _taskBorder = new();
     private readonly VisualAutopilotGate _visualGate = new();
     private readonly ManualInputMonitor _manualInputMonitor;
     private readonly WebSocketConnection _connection;
@@ -32,6 +36,9 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _deviceId = DeviceIdentity.GetOrCreate();
+        EndpointTextBox.TextChanged += (_, _) => UpdateSavedHint();
+        TokenBox.PasswordChanged += (_, _) => UpdateSavedHint();
+        RestoreConnection();
         _manualInputMonitor = new ManualInputMonitor(_visualGate, () => IsActive, LogActivity);
         DeviceNameText.Text = $"{Environment.MachineName} · {_deviceId[..8]}";
         DeviceNameText.ToolTip = _deviceId;
@@ -40,9 +47,11 @@ public partial class MainWindow : Window
         _connection = new WebSocketConnection(
             dispatcher,
             LogActivity);
+        _taskBorder.Failed += () => LogActivity("Windows could not display the task border.");
         _visualGate.EnabledChanged += enabled => Dispatcher.BeginInvoke(() =>
         {
             if (!enabled) _manualInputMonitor.Stop();
+            ModeHeading.Text = enabled ? "Available in this session" : "Available while restricted";
             VisualModeText.Text = enabled ? "Visual Autopilot" : "Restricted";
             VisualModeWarning.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
             EnableVisualButton.IsEnabled = !enabled;
@@ -51,8 +60,10 @@ public partial class MainWindow : Window
         _visualGate.TaskChanged += update => Dispatcher.BeginInvoke(() =>
         {
             _activeTask = update.Active ? update.TaskId : null;
+            UpdateTaskBorder();
             _diagnostics?.SetTask(_activeTask);
-            TaskStateText.Text = update.Active ? "Active task" : "No active task";
+            TaskStateText.Text = !update.Active ? "No active task" :
+                _visualGate.IsTaskPaused(update.TaskId) ? "Task paused" : "Active task";
             TaskObjectiveText.Text = update.Active ? update.Objective : "No objective is running.";
             TaskProgressText.Text = update.Progress;
             TaskObjectiveText.ToolTip = update.Active ? update.Objective : null;
@@ -68,6 +79,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             SystemParameters.StaticPropertyChanged -= MotionPreferenceChanged;
+            _taskBorder.Dispose();
             _manualInputMonitor.Dispose();
         };
         LogActivity("Agent ready in Restricted mode.");
@@ -81,6 +93,47 @@ public partial class MainWindow : Window
     }
 
     public void EmergencyStopFromTray() => EmergencyStop();
+
+    private static bool StorageError(Exception ex) => ex is IOException or UnauthorizedAccessException or
+        System.Security.Cryptography.CryptographicException or System.Text.Json.JsonException or InvalidDataException;
+
+    private void RestoreConnection()
+    {
+        try
+        {
+            _savedEndpoint = _store.Load()?.Endpoint;
+            if (_savedEndpoint is not null) EndpointTextBox.Text = _savedEndpoint;
+            ForgetButton.Visibility = _savedEndpoint is null ? Visibility.Collapsed : Visibility.Visible;
+            UpdateSavedHint();
+        }
+        catch (Exception ex) when (StorageError(ex))
+        {
+            ForgetButton.Visibility = Visibility.Visible;
+            ShowFeedback("Saved sign-in is unreadable. Enter it again or forget it.");
+        }
+    }
+
+    private void UpdateSavedHint()
+    {
+        using var secret = TokenBox.SecurePassword;
+        SavedHint.Visibility = _savedEndpoint == EndpointTextBox.Text.Trim() && secret.Length == 0
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void Forget_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            _store.Forget();
+            _savedEndpoint = null;
+            ForgetButton.Visibility = SavedHint.Visibility = InputFeedback.Visibility = Visibility.Collapsed;
+            TokenBox.Clear();
+            if (_session is null) EndpointTextBox.Text = "wss://";
+            RememberConnection.IsChecked = false;
+            LogActivity("Saved sign-in removed.");
+        }
+        catch (Exception ex) when (StorageError(ex)) { ShowFeedback("Could not remove the saved sign-in."); }
+    }
 
     private async void Connect_Click(object sender, RoutedEventArgs e)
     {
@@ -96,7 +149,21 @@ public partial class MainWindow : Window
             return;
         }
 
+        var address = EndpointTextBox.Text.Trim();
         var token = TokenBox.Password;
+        if (token.Length == 0 && _savedEndpoint == address)
+        {
+            try
+            {
+                var profile = _store.Load();
+                if (profile?.Matches(address) == true) token = profile.Token;
+            }
+            catch (Exception ex) when (StorageError(ex))
+            {
+                ShowFeedback("Could not unlock the saved token. Enter a new token.");
+                return;
+            }
+        }
         if (string.IsNullOrWhiteSpace(token) || token.Any(c => c < '!' || c > '~'))
         {
             ShowFeedback("Enter a bearer token without spaces or control characters.");
@@ -107,6 +174,7 @@ public partial class MainWindow : Window
         using var session = new CancellationTokenSource();
         _session = session;
         EndpointTextBox.IsEnabled = TokenBox.IsEnabled = ConnectButton.IsEnabled = false;
+        RememberConnection.IsEnabled = ForgetButton.IsEnabled = false;
         StopButton.IsEnabled = true;
         ConnectButton.Content = "Connecting…";
         SetState(ConnectionState.Connecting, "Opening a secure connection…");
@@ -115,7 +183,28 @@ public partial class MainWindow : Window
         {
             await _connection.RunAsync(endpoint, token, _deviceId, () =>
             {
+                try
+                {
+                    if (RememberConnection.IsChecked == true)
+                    {
+                        _store.Save(new ConnectionProfile { Endpoint = address, Token = token });
+                        _savedEndpoint = address;
+                    }
+                    else
+                    {
+                        _store.Forget();
+                        _savedEndpoint = null;
+                    }
+                    ForgetButton.Visibility = _savedEndpoint is null ? Visibility.Collapsed : Visibility.Visible;
+                }
+                catch (Exception ex) when (StorageError(ex))
+                {
+                    ShowFeedback("Connected, but Windows could not update the saved sign-in.");
+                }
+                token = string.Empty;
                 TokenBox.Clear();
+                UpdateSavedHint();
+                ForgetButton.IsEnabled = true;
                 ConnectButton.Content = "Connected";
                 SetState(ConnectionState.Connected, $"Connected to {endpoint.Host}.");
                 LogActivity("Secure connection established.");
@@ -138,6 +227,7 @@ public partial class MainWindow : Window
             _visualGate.EmergencyStop();
             _session = null;
             EndpointTextBox.IsEnabled = TokenBox.IsEnabled = ConnectButton.IsEnabled = true;
+            RememberConnection.IsEnabled = ForgetButton.IsEnabled = true;
             StopButton.IsEnabled = false;
             ConnectButton.Content = "_Connect";
             SetState(ConnectionState.Disconnected, "Connect this PC to your agent.");
@@ -213,6 +303,16 @@ public partial class MainWindow : Window
             SignalPosition.BeginAnimation(MatrixTransform.MatrixProperty, travel);
             Signal.Visibility = Visibility.Visible;
         }
+    }
+
+    private void UpdateTaskBorder()
+    {
+        if (_activeTask is null || !_visualGate.TryGetTaskToken(_activeTask, out _))
+            _taskBorder.Show(TaskBorder.Mode.Off);
+        else if (_visualGate.IsTaskPaused(_activeTask))
+            _taskBorder.Show(TaskBorder.Mode.Waiting);
+        else
+            _taskBorder.Show(_pendingApproval is null ? TaskBorder.Mode.Active : TaskBorder.Mode.Approval);
     }
 
     private void EmergencyStop_Click(object sender, RoutedEventArgs e) => EmergencyStop();
@@ -302,6 +402,7 @@ public partial class MainWindow : Window
             }
 
             _pendingApproval = completion;
+            UpdateTaskBorder();
             ApprovalDescription.Text = description;
             SensitiveApprovalPanel.Visibility = Visibility.Visible;
             LogActivity("A sensitive desktop action is awaiting local approval.");
@@ -336,6 +437,7 @@ public partial class MainWindow : Window
         ApprovalDescription.Text = string.Empty;
         var completion = _pendingApproval;
         _pendingApproval = null;
+        UpdateTaskBorder();
         completion?.TrySetResult(approved);
     }
 

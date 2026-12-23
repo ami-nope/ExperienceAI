@@ -262,7 +262,6 @@ public sealed class ManualInputMonitor : IDisposable
     private const int MouseHook = 14;
     private const int KeyboardDown = 0x0100;
     private const int SystemKeyboardDown = 0x0104;
-    private const int MouseMove = 0x0200;
     private const int LeftButtonDown = 0x0201;
     private const int RightButtonDown = 0x0204;
     private const int MiddleButtonDown = 0x0207;
@@ -278,10 +277,6 @@ public sealed class ManualInputMonitor : IDisposable
     private IntPtr _keyboardHandle;
     private IntPtr _mouseHandle;
     private bool _disposed;
-    private static readonly object CursorSync = new();
-    private static int _lastAutomatedX;
-    private static int _lastAutomatedY;
-    private static long _lastAutomatedMove;
 
     public ManualInputMonitor(
         VisualAutopilotGate gate,
@@ -339,16 +334,6 @@ public sealed class ManualInputMonitor : IDisposable
         _disposed = true;
     }
 
-    internal static void RecordAutomatedCursorMove(int x, int y)
-    {
-        lock (CursorSync)
-        {
-            _lastAutomatedX = x;
-            _lastAutomatedY = y;
-            _lastAutomatedMove = Environment.TickCount64;
-        }
-    }
-
     private IntPtr KeyboardCallback(int code, IntPtr message, IntPtr data)
     {
         if (code >= 0 && (message.ToInt32() is KeyboardDown or SystemKeyboardDown))
@@ -360,31 +345,17 @@ public sealed class ManualInputMonitor : IDisposable
         return CallNextHookEx(_keyboardHandle, code, message, data);
     }
 
+    internal static bool IsManualMouseAction(int message, uint flags) =>
+        (flags & InjectedMouseInput) == 0 &&
+        message is LeftButtonDown or RightButtonDown or MiddleButtonDown or MouseWheel or MouseHorizontalWheel or 0x020B;
+
     private IntPtr MouseCallback(int code, IntPtr message, IntPtr data)
     {
-        if (code >= 0)
-        {
-            var messageId = message.ToInt32();
-            var mouse = Marshal.PtrToStructure<MouseHookData>(data);
-            if (messageId == MouseMove)
-            {
-                if (!IsRecentAutomatedMove(mouse.Point))
-                    PauseForManualInput();
-            }
-            else if (messageId is LeftButtonDown or RightButtonDown or MiddleButtonDown or MouseWheel or MouseHorizontalWheel &&
-                     (mouse.Flags & InjectedMouseInput) == 0)
-            {
-                PauseForManualInput();
-            }
-        }
+        // Pointer motion alone is not a takeover. Avoid marshalling every movement on the UI thread.
+        if (code >= 0 && message.ToInt32() != 0x0200 &&
+            IsManualMouseAction(message.ToInt32(), Marshal.PtrToStructure<MouseHookData>(data).Flags))
+            PauseForManualInput();
         return CallNextHookEx(_mouseHandle, code, message, data);
-    }
-
-    private bool IsRecentAutomatedMove(NativePoint point)
-    {
-        lock (CursorSync)
-            return Environment.TickCount64 - _lastAutomatedMove < 250 &&
-                   point.X == _lastAutomatedX && point.Y == _lastAutomatedY;
     }
 
     private void PauseForManualInput()
@@ -931,9 +902,7 @@ public sealed class VisualDesktopController
                 MarkTypedText(command.TaskId!);
             bool succeeded = command.Action switch
             {
-                "click" => SendMouseClick(x, y, false, token),
-                "double_click" => SendMouseClick(x, y, true, token),
-                "right_click" => SendMouseClick(x, y, false, token, true),
+                "click" or "double_click" or "right_click" => SendMouseClick(command, x, y, target, token),
                 "drag" => SendDrag(x, y, toX, toY, token),
                 "scroll" => SendScroll(x, y, command.ScrollX, command.ScrollY, token),
                 "type_text" => SendText(command.Text, token),
@@ -1682,21 +1651,34 @@ public sealed class VisualDesktopController
     private static string SanitizeLabel(string? value) =>
         (value ?? string.Empty).ReplaceLineEndings(" ").Trim();
 
-    private static bool SendMouseClick(int x, int y, bool doubleClick, CancellationToken token, bool rightButton = false)
+    private bool SendMouseClick(RemoteCommand command, int x, int y, UiTarget approvedControl, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!SetAutomatedCursorPos(x, y)) return false;
-        uint down = rightButton ? 0x0008u : 0x0002u;
-        uint up = rightButton ? 0x0010u : 0x0004u;
+        var window = Selected(command.TaskId!);
+        var point = new Point(x, y);
+        if (window is null || !window.SameWindow(DesktopWindows.Read(WindowFromPoint(point))))
+            throw new InvalidOperationException("Another window covers the click position. Capture the target again.");
+        if (!SetCursorPos(x, y))
+            throw new InvalidOperationException("Windows declined the cursor move.");
+
+        // Hover can open a different control. Recheck the approved target before dispatching the button pair.
+        if (GetElementAt(x, y) != approvedControl || !IsObservationCurrent(command.TaskId!) ||
+            !window.SameWindow(DesktopWindows.Read(WindowFromPoint(point))) ||
+            !GetCursorPos(out var cursor) || cursor != point)
+            throw new InvalidOperationException("The pointer or target changed before the click. A fresh capture is required.");
+
+        var right = command.Action == "right_click";
+        var down = new Input { Union = new InputUnion { Mouse = new MouseInput { Flags = right ? 0x0008u : 0x0002u } } };
+        var up = new Input { Union = new InputUnion { Mouse = new MouseInput { Flags = right ? 0x0010u : 0x0004u } } };
+        Input[] events = command.Action == "double_click" ? [down, up, down, up] : [down, up];
         token.ThrowIfCancellationRequested();
-        mouse_event(down, 0, 0, 0, UIntPtr.Zero);
-        mouse_event(up, 0, 0, 0, UIntPtr.Zero);
-        if (doubleClick)
+        var sent = SendInput((uint)events.Length, events, Marshal.SizeOf<Input>());
+        if (sent == 0)
+            throw new InvalidOperationException("Windows blocked the click. Check that the app is running at the same privilege level.");
+        if (sent != events.Length)
         {
-            Thread.Sleep(65);
-            token.ThrowIfCancellationRequested();
-            mouse_event(down, 0, 0, 0, UIntPtr.Zero);
-            mouse_event(up, 0, 0, 0, UIntPtr.Zero);
+            if (sent % 2 == 1) SendInput(1, [up], Marshal.SizeOf<Input>());
+            throw new InvalidOperationException("The partial click result is unknown. Stop without retry.");
         }
         return true;
     }
@@ -1704,7 +1686,7 @@ public sealed class VisualDesktopController
     private static bool SendDrag(int x, int y, int toX, int toY, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!SetAutomatedCursorPos(x, y)) return false;
+        if (!SetCursorPos(x, y)) return false;
         token.ThrowIfCancellationRequested();
         mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
         try
@@ -1715,7 +1697,7 @@ public sealed class VisualDesktopController
                 token.ThrowIfCancellationRequested();
                 var nextX = x + (toX - x) * step / steps;
                 var nextY = y + (toY - y) * step / steps;
-                SetAutomatedCursorPos(nextX, nextY);
+                SetCursorPos(nextX, nextY);
                 Thread.Sleep(20);
             }
             return true;
@@ -1729,7 +1711,7 @@ public sealed class VisualDesktopController
     private static bool SendScroll(int x, int y, int horizontal, int vertical, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!SetAutomatedCursorPos(x, y)) return false;
+        if (!SetCursorPos(x, y)) return false;
         if (vertical is < -1200 or > 1200 || horizontal is < -1200 or > 1200)
             return false;
         if (vertical != 0)
@@ -1856,12 +1838,6 @@ public sealed class VisualDesktopController
         };
     }
 
-    private static bool SetAutomatedCursorPos(int x, int y)
-    {
-        ManualInputMonitor.RecordAutomatedCursorMove(x, y);
-        return SetCursorPos(x, y);
-    }
-
     private enum WindowCommand { Minimize, Maximize, Close }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1915,6 +1891,8 @@ public sealed class VisualDesktopController
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extraInfo);
     [DllImport("user32.dll", SetLastError = true)]
