@@ -337,3 +337,236 @@ func TestDashboardAuthIsolationAndNoSecretExposure(t *testing.T) {
 		t.Fatalf("dashboard missing balance: %s", string(encoded))
 	}
 }
+
+func TestTaskClassifierSeparatesNativeCalculatorGeminiBrowserAndVisual(t *testing.T) {
+	vCfg := defaultVisualAIConfig()
+	cases := []struct {
+		msg  string
+		want taskKind
+	}{
+		{"open calculator", taskKindNativeCommand},
+		{"set volume to 50%", taskKindNativeCommand},
+		{"run routine gaming", taskKindNativeRoutine},
+		{"open calculator and calculate 245 * 18", taskKindCalculator},
+		{"calculate 150 + 75 on calculator", taskKindCalculator},
+		{"Explain DNS in one sentence.", taskKindGeminiReasoning},
+		{"open Netflix and select profile Ami", taskKindComplexBrowser},
+		{"go to youtube.com and search for lo-fi", taskKindComplexBrowser},
+		{"look at my screen and read the error", taskKindVisualAutopilot},
+		{"open settings and click the privacy button", taskKindVisualAutopilot},
+	}
+	for _, tc := range cases {
+		got := classifyTask(tc.msg, vCfg)
+		if got.Kind != tc.want {
+			t.Fatalf("%q: classified as %q, want %q", tc.msg, got.Kind, tc.want)
+		}
+	}
+	calc := classifyTask("open calculator and calculate 245 × 18", vCfg)
+	if !calc.HasNativeCall || calc.NativeCall.Name != "calculator_action" || calc.Expression != "245 * 18" {
+		t.Fatalf("unexpected calculator classification: %#v", calc)
+	}
+	if calc.Deadline != calculatorDeadline {
+		t.Fatalf("expected calculator deadline %v, got %v", calculatorDeadline, calc.Deadline)
+	}
+	ext := classifyTask("extended visual autopilot check on my screen", vCfg)
+	if ext.Deadline != maxVisualTaskTimeout {
+		t.Fatalf("expected extended visual timeout %v, got %v", maxVisualTaskTimeout, ext.Deadline)
+	}
+}
+
+func TestAsyncTaskSurvivesSiriHTTPRequestCancellationAndReturnsTaskID(t *testing.T) {
+	taskDone := make(chan struct{}, 1)
+	b, _ := newSiriHarness(t, "")
+	vCfg := defaultVisualAIConfig()
+	vCfg.provider = "openai_compatible"
+	vCfg.apiKey = "sk-live-mock"
+	vCfg.baseURL = "http://127.0.0.1:1/v1"
+	b.visualAICfg = vCfg
+	b.terra = newTerraClient(vCfg)
+	b.costLedger = newCostLedger("", vCfg)
+	b.visualExecutor = func(ctx context.Context, _ string, cmd command) (commandReply, bool, error) {
+		if cmd.Command == "visual_task_start" {
+			time.Sleep(120 * time.Millisecond)
+			if err := ctx.Err(); err != nil {
+				t.Errorf("background task inherited cancelled Siri request context: %v", err)
+			}
+			select {
+			case taskDone <- struct{}{}:
+			default:
+			}
+			return commandReply{OK: false, Message: "Stopped cleanly."}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	res := b.runSiri(reqCtx, "open Netflix and select profile Ami")
+	cancel() // Simulate Siri shortcut disconnecting immediately after acknowledgement.
+
+	if !res.OK || res.Model != "hybrid-router" || res.TaskID == "" {
+		t.Fatalf("expected immediate async ack with task_id, got %#v", res)
+	}
+	select {
+	case <-taskDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background task did not survive Siri HTTP context cancellation")
+	}
+}
+
+func TestComplexBrowserWorkflowRoutesToTerraContinuesAndSavesMemory(t *testing.T) {
+	var terraCalls atomic.Int32
+	terraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		n := terraCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{
+				"id":"resp_nf_1",
+				"output":[{"type":"function_call","call_id":"call_prof","name":"browser_dom_action","arguments":"{\"operation\":\"select_profile\",\"target\":\"Ami\"}"}],
+				"usage":{"input_tokens":80,"output_tokens":15,"total_tokens":95}
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"id":"resp_nf_2",
+			"output":[{"type":"message","content":[{"type":"output_text","text":"Selected Ami profile on Netflix."}]}],
+			"usage":{"input_tokens":60,"output_tokens":12,"total_tokens":72}
+		}`))
+	}))
+	defer terraSrv.Close()
+
+	vCfg := defaultVisualAIConfig()
+	vCfg.provider = "openai_compatible"
+	vCfg.baseURL = terraSrv.URL + "/v1"
+	vCfg.apiKey = "sk-live-mock"
+	vCfg.useComputerTool = false
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = vCfg
+	b.terra = newTerraClient(vCfg)
+	b.costLedger = newCostLedger("", vCfg)
+	b.workflows = newWorkflowStore(t.TempDir())
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Command {
+		case "visual_task_start", "visual_task_complete":
+			return commandReply{OK: true, Message: "ok"}, true, nil
+		case "browser_dom_action":
+			if cmd.Operation == "find_elements" {
+				return commandReply{OK: true, Data: json.RawMessage(`[{"name":"Ami","role":"ControlType.Button"}]`)}, true, nil
+			}
+			return commandReply{OK: true, Message: "Completed " + cmd.Operation}, true, nil
+		default:
+			return commandReply{OK: true, Message: "ok"}, true, nil
+		}
+	}
+
+	task1, _, _ := b.visualTasks.create("owner", testDeviceID, "nf-1", "open Netflix and select profile Ami", time.Now())
+	b.runVisualTask(task1)
+	st1 := task1.snapshot()
+	if st1.Status != "completed" || terraCalls.Load() != 2 || st1.WorkflowID == "" {
+		t.Fatalf("first Netflix task unexpected: status=%q terraCalls=%d wf=%q err=%q", st1.Status, terraCalls.Load(), st1.WorkflowID, st1.Error)
+	}
+
+	// Second run replays the saved semantic workflow with ZERO additional Terra calls!
+	task2, _, _ := b.visualTasks.create("owner", testDeviceID, "nf-2", "open Netflix and select profile Ami", time.Now())
+	b.runVisualTask(task2)
+	st2 := task2.snapshot()
+	if st2.Status != "completed" || st2.Model != "workflow-memory" || terraCalls.Load() != 2 {
+		t.Fatalf("expected workflow memory replay with 0 new Terra calls: status=%q model=%q terraCalls=%d",
+			st2.Status, st2.Model, terraCalls.Load())
+	}
+}
+
+func TestFailedActionsDoNotRepeatOrProduceFalseSuccess(t *testing.T) {
+	var terraCalls atomic.Int32
+	terraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		n := terraCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{
+				"id":"resp_f_1",
+				"output":[{"type":"function_call","call_id":"c1","name":"browser_dom_action","arguments":"{\"operation\":\"click_element\",\"target\":\"MissingBtn\"}"}]
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"id":"resp_f_2",
+			"output":[{"type":"function_call","call_id":"c2","name":"browser_dom_action","arguments":"{\"operation\":\"click_element\",\"target\":\"MissingBtn\"}"}]
+		}`))
+	}))
+	defer terraSrv.Close()
+
+	vCfg := defaultVisualAIConfig()
+	vCfg.provider = "openai_compatible"
+	vCfg.baseURL = terraSrv.URL + "/v1"
+	vCfg.apiKey = "sk-live-mock"
+	vCfg.useComputerTool = false
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = vCfg
+	b.terra = newTerraClient(vCfg)
+	b.costLedger = newCostLedger("", vCfg)
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		if cmd.Command == "browser_dom_action" && cmd.Operation == "click_element" {
+			return commandReply{OK: false, ErrorCode: "element_not_found", Message: "MissingBtn not found"}, true, nil
+		}
+		return commandReply{OK: true, Message: "ok"}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "fail-1", "open Netflix and click MissingBtn", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	// Because navigate succeeded before click_element failed, status must be partially_completed (never false completed!).
+	if st.Status != "partially_completed" {
+		t.Fatalf("expected partially_completed after partial progress + repeated failure, got %q (%q)", st.Status, st.Progress)
+	}
+	if terraCalls.Load() != 2 {
+		t.Fatalf("expected task to stop on repeated failed action after 2 calls, got %d", terraCalls.Load())
+	}
+}
+
+func TestDashboardShowsProgressStepsElapsedTimeAndAllowsCancel(t *testing.T) {
+	dashToken := "dashboard-only-secret-token-67890"
+	b := newBridge(testToken, testAPIToken, nil)
+	b.dashboardEnabled = true
+	b.dashboardToken = dashToken
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "dash-t1", "open Netflix and select profile Ami", time.Now())
+	task.setCheckpoint(&taskCheckpoint{
+		CompletedSteps: []string{"browser_dom_action:navigate"},
+		RemainingSteps: []string{"select_profile", "verify_completion"},
+	}, time.Now())
+
+	srv := httptest.NewServer(b.routes())
+	defer srv.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/dashboard/overview", nil)
+	req.Header.Set("Authorization", "Bearer "+dashToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("overview failed: %v %v", resp, err)
+	}
+	var payload map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(payload)
+	if !strings.Contains(string(raw), "elapsed_ms") || !strings.Contains(string(raw), "select_profile") {
+		t.Fatalf("dashboard overview missing elapsed_ms/remaining_steps: %s", string(raw))
+	}
+
+	// Cancel via dashboard token.
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/v1/tasks/"+task.snapshot().TaskID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+dashToken)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("dashboard cancel failed: %v %v", delResp, err)
+	}
+}

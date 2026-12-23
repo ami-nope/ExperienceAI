@@ -20,6 +20,8 @@ const (
 	defaultTerraInputINRPer1M       = 97.460262
 	defaultTerraOutputINRPer1M      = 487.301309
 	defaultTerraCachedInputINRPer1M = 4.873013
+	defaultVisualTaskTimeout        = 300 * time.Second
+	maxVisualTaskTimeout            = 900 * time.Second
 )
 
 var visualModelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,128}$`)
@@ -34,10 +36,12 @@ type visualAIConfig struct {
 	storeResponses         bool
 	dailyBudgetINR         float64
 	taskBudgetINR          float64
-	inputCostINRPer1M      float64
-	outputCostINRPer1M     float64
+	inputCostINRPer1M       float64
+	outputCostINRPer1M      float64
 	cachedInputCostINRPer1M float64
-	requestTimeout         time.Duration
+	requestTimeout          time.Duration
+	taskTimeout             time.Duration
+	extendedTaskTimeout     time.Duration
 }
 
 type dashboardConfig struct {
@@ -59,6 +63,8 @@ func defaultVisualAIConfig() visualAIConfig {
 		outputCostINRPer1M:      defaultTerraOutputINRPer1M,
 		cachedInputCostINRPer1M: defaultTerraCachedInputINRPer1M,
 		requestTimeout:          35 * time.Second,
+		taskTimeout:             defaultVisualTaskTimeout,
+		extendedTaskTimeout:     maxVisualTaskTimeout,
 	}
 }
 
@@ -140,6 +146,16 @@ func loadVisualAIConfig(aiTimeout time.Duration) (visualAIConfig, error) {
 	if cfg.cachedInputCostINRPer1M, err = envBoundedFloat("VISUAL_AI_CACHED_INPUT_COST_INR_PER_1M", defaultTerraCachedInputINRPer1M, 0, 100000); err != nil {
 		return visualAIConfig{}, err
 	}
+	taskSecs, err := envBoundedInt("VISUAL_TASK_TIMEOUT_SECONDS", int(defaultVisualTaskTimeout.Seconds()), 30, int(maxVisualTaskTimeout.Seconds()))
+	if err != nil {
+		return visualAIConfig{}, err
+	}
+	cfg.taskTimeout = time.Duration(taskSecs) * time.Second
+	extSecs, err := envBoundedInt("VISUAL_EXTENDED_TASK_TIMEOUT_SECONDS", int(maxVisualTaskTimeout.Seconds()), 300, int(maxVisualTaskTimeout.Seconds()))
+	if err != nil {
+		return visualAIConfig{}, err
+	}
+	cfg.extendedTaskTimeout = time.Duration(extSecs) * time.Second
 	return cfg, nil
 }
 

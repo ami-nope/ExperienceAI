@@ -552,6 +552,36 @@ func terraVisualFunctionTools() []any {
 			})
 		}
 	}
+	// Expose semantic browser & Calculator tools to Terra BEFORE screenshot fallback.
+	out = append(out, map[string]any{
+		"type":        "function",
+		"name":        "browser_dom_action",
+		"description": "Preferred semantic browser automation (navigate, find_elements, click_element, select_profile, search, wait_transition, read_visible_text) before taking screenshots. Never accesses cookies or passwords.",
+		"parameters": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"operation":    map[string]any{"type": "string", "enum": []string{"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text"}},
+				"browser":      map[string]any{"type": "string", "enum": []string{"default", "chrome", "brave", "edge", "firefox"}},
+				"url":          map[string]any{"type": "string"},
+				"target":       map[string]any{"type": "string"},
+				"element_name": map[string]any{"type": "string"},
+				"query":        map[string]any{"type": "string"},
+			},
+			"required": []string{"operation"},
+		},
+	})
+	out = append(out, map[string]any{
+		"type":        "function",
+		"name":        "calculator_action",
+		"description": "Evaluate arithmetic in Windows Calculator, press Equals, and verify the displayed result.",
+		"parameters": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"expression": map[string]any{"type": "string"},
+			},
+			"required": []string{"expression"},
+		},
+	})
 	return out
 }
 

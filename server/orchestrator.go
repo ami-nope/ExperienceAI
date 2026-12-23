@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,37 +12,66 @@ import (
 	"time"
 )
 
-var visualOrchestrationPattern = regexp.MustCompile(`(?i)\b(look\s+at\s+(?:my\s+|the\s+)?screen|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|read\s+(?:my\s+|the\s+)?screen|use\s+visual\s+autopilot|visually\s+(?:find|click|check|read|open|interact)|on\s+screen\s+click|click\s+the\s+\S+\s+button|fill\s+(?:out|in)\s+(?:the\s+)?form|operate\s+the\s+ui)\b`)
+const (
+	maxTerraActionsPerTurn = 4
+	maxRecoveryAttempts    = 3
+)
+
+var visualOrchestrationPattern = regexp.MustCompile(`(?i)\b(look\s+at\s+(?:my\s+|the\s+)?screen|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|read\s+(?:my\s+|the\s+)?screen|visual\s+autopilot|visually\s+(?:find|click|check|read|open|interact)|on\s+screen\s+click|click\s+the\s+\S+\s+button|fill\s+(?:out|in)\s+(?:the\s+)?form|operate\s+the\s+ui)\b`)
 
 func needsVisualOrchestration(message string) bool {
-	trimmed := strings.TrimSpace(message)
-	if trimmed == "" {
-		return false
-	}
-	// Deterministic native commands never enter visual orchestration.
-	if _, matched := deterministicNativeIntent(trimmed); matched {
-		return false
-	}
-	return visualOrchestrationPattern.MatchString(trimmed)
+	kind := classifyTask(message, defaultVisualAIConfig()).Kind
+	return kind == taskKindVisualAutopilot || kind == taskKindComplexBrowser
 }
 
 type taskCheckpoint struct {
-	CompletedSteps    []string  `json:"completed_steps,omitempty"`
-	CurrentWindow     string    `json:"current_window,omitempty"`
-	LastVerifiedState string    `json:"last_verified_state,omitempty"`
-	ActiveProvider    string    `json:"active_provider,omitempty"`
-	NextGoal          string    `json:"next_goal,omitempty"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	OriginalObjective  string    `json:"original_objective,omitempty"`
+	TaskKind           string    `json:"task_kind,omitempty"`
+	CompletedSteps     []string  `json:"completed_steps,omitempty"`
+	RemainingSteps     []string  `json:"remaining_steps,omitempty"`
+	CurrentWindow      string    `json:"current_window,omitempty"`
+	LastVerifiedState  string    `json:"last_verified_state,omitempty"`
+	FailedActions      []string  `json:"failed_actions,omitempty"`
+	RecoveryAttempts   int       `json:"recovery_attempts,omitempty"`
+	CompletionCriteria string    `json:"completion_criteria,omitempty"`
+	ActiveProvider     string    `json:"active_provider,omitempty"`
+	NextGoal           string    `json:"next_goal,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+func (b *bridge) execVisual(ctx context.Context, deviceID string, cmd command) (commandReply, bool, error) {
+	if b.visualExecutor != nil {
+		return b.visualExecutor(ctx, deviceID, cmd)
+	}
+	return b.executeVisualCommand(ctx, deviceID, cmd)
 }
 
 func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	status := task.snapshot()
+	classification := classifyTask(status.Objective, b.visualAICfg)
+	taskKindStr := string(classification.Kind)
+	if classification.Kind != taskKindComplexBrowser {
+		taskKindStr = string(taskKindVisualAutopilot)
+	}
+	task.setTaskKind(taskKindStr, time.Now())
+
 	useTerra := b.terra != nil && b.visualAICfg.terraEnabled()
 	providerName := "gemini"
 	if useTerra {
 		providerName = "aicredits"
 	}
 	task.setProvider(providerName, time.Now())
+
+	checkpoint := &taskCheckpoint{
+		OriginalObjective:  truncateUTF8(status.Objective, 240),
+		TaskKind:           taskKindStr,
+		RemainingSteps:     initialRemainingSteps(classification),
+		CompletionCriteria: classification.CompletionCriteria,
+		ActiveProvider:     "workflow_memory",
+		NextGoal:           truncateUTF8(status.Objective, 160),
+		UpdatedAt:          time.Now().UTC(),
+	}
+	task.setCheckpoint(checkpoint, time.Now())
 
 	// Enforce daily/per-task budget and live wallet balance BEFORE starting paid visual inference.
 	if useTerra && b.costLedger != nil {
@@ -53,7 +81,7 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 				Outcome: "rejected",
 				Result:  err.Error(),
 			}, time.Now())
-			b.finishVisualTask(task, "failed", err.Error(), nil, err)
+			b.finishVisualTask(task, "budget_exhausted", err.Error(), nil, err)
 			return
 		}
 		go b.terra.RefreshPricing(context.Background(), b.costLedger)
@@ -62,9 +90,9 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	task.setStatus("running", "Requesting local agent authorization.", time.Now())
 	startCommand := command{
 		Command: "visual_task_start", TaskID: status.TaskID,
-		Objective: status.Objective, Progress: "Preparing the hybrid task.",
+		Objective: status.Objective, Progress: "Preparing hybrid task.",
 	}
-	startReply, attempted, err := b.executeVisualCommand(ctx, task.deviceID, startCommand)
+	startReply, attempted, err := b.execVisual(ctx, task.deviceID, startCommand)
 	if err != nil || !startReply.OK {
 		outcome := "failed"
 		if err != nil {
@@ -78,8 +106,10 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 			Result: "The agent did not authorize Visual Autopilot locally.",
 		}, time.Now())
 		state := "failed"
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) {
 			state = "cancelled"
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			state = "timed_out"
 		}
 		b.finishVisualTask(task, state, "Local Visual Autopilot authorization is required.", nil, err)
 		if attempted {
@@ -88,11 +118,6 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 		return
 	}
 
-	checkpoint := &taskCheckpoint{
-		ActiveProvider: "workflow_memory",
-		NextGoal:       truncateUTF8(status.Objective, 160),
-		UpdatedAt:      time.Now().UTC(),
-	}
 	var recordedSteps []workflowStep
 
 	// 1. Revalidate & replay matching saved workflow before invoking paid visual AI.
@@ -103,10 +128,11 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 			replayedAll := b.replayWorkflowWithRevalidation(ctx, task, wf, checkpoint)
 			if replayedAll {
 				b.workflows.RecordOutcome(wf.ID, true)
-				checkpoint.LastVerifiedState = "workflow_completed"
+				checkpoint.RemainingSteps = nil
+				checkpoint.LastVerifiedState = "workflow_verified"
 				checkpoint.UpdatedAt = time.Now().UTC()
 				task.setCheckpoint(checkpoint, time.Now())
-				reply := "Completed remembered workflow after revalidating the window state."
+				reply := "Completed remembered workflow after revalidating interface state."
 				b.notifyVisualTaskEnd(task, "visual_task_complete", reply)
 				task.finish("completed", "Task completed.", reply, "", "completed", "workflow-memory", tokenUsage{}, b.visualTasks.ttl, time.Now())
 				b.logVisualTask(task)
@@ -117,13 +143,43 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 		}
 	}
 
-	// 2. Run Visual AI loop (AICredits GPT-6.1 Terra when configured; existing Gemini visual loop otherwise).
+	// 2. Semantic browser pre-step for known site/profile workflows before paid visual screenshots.
+	if classification.Kind == taskKindComplexBrowser && classification.TargetSite != "" && len(checkpoint.CompletedSteps) == 0 {
+		task.setStatus("running", "Navigating browser semantically.", time.Now())
+		navCmd := command{
+			Command:   "browser_dom_action",
+			TaskID:    status.TaskID,
+			Operation: "navigate",
+			URL:       classification.TargetSite,
+			Browser:   "default",
+		}
+		navReply, _, navErr := b.execVisual(ctx, task.deviceID, navCmd)
+		if navErr == nil && navReply.OK {
+			checkpoint.CompletedSteps = append(checkpoint.CompletedSteps, "browser_dom_action:navigate")
+			checkpoint.CurrentWindow = classification.TargetSite
+			checkpoint.LastVerifiedState = truncateUTF8(navReply.Message, 120)
+			checkpoint.RemainingSteps = removeFirstStep(checkpoint.RemainingSteps, "navigate")
+			checkpoint.UpdatedAt = time.Now().UTC()
+			task.setCheckpoint(checkpoint, time.Now())
+			task.addAction(chatAction{Name: "browser_dom_action", Outcome: "executed", Result: truncateUTF8(navReply.Message, 120)}, time.Now())
+			recordedSteps = append(recordedSteps, workflowStep{
+				Command:    "browser_dom_action",
+				Operation:  "navigate",
+				URL:        classification.TargetSite,
+				VerifyRule: "page_transition",
+			})
+		}
+	}
+
+	// 3. Run Visual AI loop (AICredits GPT-6.1 Terra when configured; existing Gemini visual loop otherwise).
 	var run visualTaskRun
+	var terraSteps []workflowStep
 	var runErr error
 	if useTerra {
 		checkpoint.ActiveProvider = "aicredits"
 		task.setCheckpoint(checkpoint, time.Now())
-		run, recordedSteps, runErr = b.runTerraVisualLoop(ctx, task, checkpoint)
+		run, terraSteps, runErr = b.runTerraVisualLoop(ctx, task, checkpoint)
+		recordedSteps = append(recordedSteps, terraSteps...)
 	} else {
 		checkpoint.ActiveProvider = "gemini"
 		task.setCheckpoint(checkpoint, time.Now())
@@ -133,7 +189,7 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 		execute := func(execCtx context.Context, deviceID string, requested command) (commandReply, bool, error) {
 			requested.TaskID = status.TaskID
 			requested.Progress = "Executing " + requested.Command + "."
-			return b.executeVisualCommand(execCtx, deviceID, requested)
+			return b.execVisual(execCtx, deviceID, requested)
 		}
 		recordInference := func(diagnostic visualInferenceDiagnostic) {
 			b.logVisualInference(task, diagnostic)
@@ -162,32 +218,75 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	if runErr != nil {
 		state := "failed"
 		prog := "Task stopped before confirmed completion."
-		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+		var provErr *providerError
+		switch {
+		case errors.Is(runErr, context.Canceled):
 			state = "cancelled"
-		} else if errors.Is(runErr, errVisualAuthorizationLost) {
+		case errors.Is(runErr, context.DeadlineExceeded):
+			state = "timed_out"
+			prog = "Task reached its execution deadline."
+		case errors.Is(runErr, errVisualAuthorizationLost):
 			state = "cancelled"
 			prog = "Local Visual Autopilot was disabled."
-		} else if errors.Is(runErr, errVisualBudgetExhausted) || errors.Is(runErr, errVisualCreditsExhausted) {
+		case errors.Is(runErr, errVisualBudgetExhausted), errors.Is(runErr, errVisualCreditsExhausted):
+			state = "budget_exhausted"
 			prog = runErr.Error()
+		case errors.As(runErr, &provErr):
+			state = "provider_unavailable"
+			prog = "Visual AI provider is temporarily unavailable."
+		case len(checkpoint.CompletedSteps) > 0:
+			state = "partially_completed"
+			prog = fmt.Sprintf("Completed %d step(s) before stopping: %s", len(checkpoint.CompletedSteps), truncateUTF8(runErr.Error(), 180))
 		}
 		b.finishVisualTask(task, state, prog, &run, runErr)
 		if !task.wasCancelNotified() {
-			b.notifyVisualTaskEnd(task, "visual_task_cancel", "Task stopped.")
+			b.notifyVisualTaskEnd(task, "visual_task_cancel", prog)
 		}
 		return
 	}
 
-	// 3. Save sanitized reusable workflow sequence on verified completion.
+	// 4. Save sanitized reusable workflow sequence on verified completion.
 	if b.workflows != nil && len(recordedSteps) > 0 {
 		if saved, ok := b.workflows.SaveFromRun(status.Objective, checkpoint.CurrentWindow, recordedSteps); ok {
 			task.setWorkflowID(saved.ID, time.Now())
 		}
 	}
 
+	checkpoint.RemainingSteps = nil
+	checkpoint.UpdatedAt = time.Now().UTC()
+	task.setCheckpoint(checkpoint, time.Now())
+
 	reply := redactSensitiveText(run.reply)
 	b.notifyVisualTaskEnd(task, "visual_task_complete", reply)
 	task.finish("completed", "Task completed.", reply, "", "completed", run.model, run.usage, b.visualTasks.ttl, time.Now())
 	b.logVisualTask(task)
+}
+
+func initialRemainingSteps(c taskClassification) []string {
+	switch c.Kind {
+	case taskKindComplexBrowser:
+		steps := []string{"navigate", "verify_page_ready"}
+		if c.ProfileName != "" {
+			steps = append(steps, "select_profile")
+		}
+		steps = append(steps, "verify_completion")
+		return steps
+	default:
+		return []string{"inspect_state", "execute_actions", "verify_completion"}
+	}
+}
+
+func removeFirstStep(steps []string, match string) []string {
+	out := make([]string, 0, len(steps))
+	removed := false
+	for _, s := range steps {
+		if !removed && strings.Contains(strings.ToLower(s), strings.ToLower(match)) {
+			removed = true
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 func (b *bridge) replayWorkflowWithRevalidation(
@@ -206,7 +305,7 @@ func (b *bridge) replayWorkflowWithRevalidation(
 		}
 		// Revalidate selector/window state before executing remembered UI interaction.
 		if step.Command == "visual_action" && step.Action == "activate_accessible_control" {
-			listReply, _, err := b.executeVisualCommand(ctx, task.deviceID, command{
+			listReply, _, err := b.execVisual(ctx, task.deviceID, command{
 				Command: "list_accessible_elements", TaskID: taskID, Progress: "Revalidating UI selector.",
 			})
 			if err != nil || !listReply.OK {
@@ -225,6 +324,17 @@ func (b *bridge) replayWorkflowWithRevalidation(
 				return false
 			}
 		}
+		if step.Command == "browser_dom_action" && (step.Operation == "select_profile" || step.Operation == "click_element") && step.SelectorName != "" {
+			findReply, _, err := b.execVisual(ctx, task.deviceID, command{
+				Command: "browser_dom_action", TaskID: taskID, Operation: "find_elements",
+			})
+			if err != nil || !findReply.OK {
+				return false
+			}
+			if len(findReply.Data) > 0 && !strings.Contains(strings.ToLower(string(findReply.Data)), strings.ToLower(step.SelectorName)) {
+				return false
+			}
+		}
 
 		cmd := command{
 			Command:     step.Command,
@@ -233,16 +343,23 @@ func (b *bridge) replayWorkflowWithRevalidation(
 			App:         step.App,
 			Operation:   step.Operation,
 			Target:      step.Target,
+			URL:         step.URL,
 			WindowTitle: step.Target,
 			ElementName: step.SelectorName,
 			ControlType: step.ControlType,
 			Progress:    fmt.Sprintf("Replaying verified step %d/%d.", idx+1, len(wf.Steps)),
 		}
-		reply, _, err := b.executeVisualCommand(ctx, task.deviceID, cmd)
+		reply, _, err := b.execVisual(ctx, task.deviceID, cmd)
 		if err != nil || !reply.OK {
 			return false
 		}
-		checkpoint.CompletedSteps = append(checkpoint.CompletedSteps, fmt.Sprintf("%s:%s", step.Command, step.Action))
+		label := step.Command
+		if step.Operation != "" {
+			label += ":" + step.Operation
+		} else if step.Action != "" {
+			label += ":" + step.Action
+		}
+		checkpoint.CompletedSteps = append(checkpoint.CompletedSteps, label)
 		if step.Target != "" {
 			checkpoint.CurrentWindow = step.Target
 		}
@@ -266,17 +383,15 @@ func (b *bridge) runTerraVisualLoop(
 	status := task.snapshot()
 	run := visualTaskRun{actions: []chatAction{}, model: b.visualAICfg.model}
 	var recordedSteps []workflowStep
+	failedCounts := make(map[string]int)
 
-	instructions := visualSystemInstruction + " Prefer native/UIA tools over raw coordinates. Do not repeat completed steps."
-	prompt := status.Objective
-	if len(checkpoint.CompletedSteps) > 0 {
-		prompt += "\n\nAlready completed verified steps: " + strings.Join(checkpoint.CompletedSteps, ", ")
-	}
+	instructions := visualSystemInstruction + " Prefer browser_dom_action and calculator_action before screenshots. Do not repeat completed or failed actions."
+	checkpointJSON, _ := json.Marshal(checkpoint)
 	input := []any{map[string]any{
 		"role": "user",
 		"content": []any{map[string]any{
 			"type": "input_text",
-			"text": prompt,
+			"text": "Objective: " + status.Objective + "\nCheckpoint: " + string(checkpointJSON),
 		}},
 	}}
 
@@ -292,7 +407,7 @@ func (b *bridge) runTerraVisualLoop(
 	execute := func(execCtx context.Context, deviceID string, requested command) (commandReply, bool, error) {
 		requested.TaskID = status.TaskID
 		requested.Progress = "Executing " + requested.Command + "."
-		return b.executeVisualCommand(execCtx, deviceID, requested)
+		return b.execVisual(execCtx, deviceID, requested)
 	}
 
 	for reqIdx := 0; reqIdx < maxReqs; reqIdx++ {
@@ -369,20 +484,26 @@ func (b *bridge) runTerraVisualLoop(
 			return run, recordedSteps, nil
 		}
 
-		// Build next turn input (compact outputs only when storeResponses chains previous_response_id).
+		// Compact checkpoint context on next turn (never resend full history).
 		nextInput := make([]any, 0, len(res.Calls)+1)
 		if !b.visualAICfg.storeResponses {
+			cpBytes, _ := json.Marshal(checkpoint)
 			nextInput = append(nextInput, map[string]any{
 				"role": "user",
 				"content": []any{map[string]any{
 					"type": "input_text",
-					"text": fmt.Sprintf("Objective: %s\nCompleted: %s\nContinue with the next minimal step.",
-						status.Objective, strings.Join(checkpoint.CompletedSteps, ", ")),
+					"text": "Checkpoint: " + string(cpBytes) + "\nContinue with minimal next steps.",
 				}},
 			})
 		}
 
-		for _, tc := range res.Calls {
+		batchLimit := len(res.Calls)
+		if batchLimit > maxTerraActionsPerTurn {
+			batchLimit = maxTerraActionsPerTurn
+		}
+
+		for i := 0; i < batchLimit; i++ {
+			tc := res.Calls[i]
 			toolCalls++
 			run.usage.ToolCallCount = toolCalls
 			if toolCalls > maxCalls {
@@ -394,6 +515,13 @@ func (b *bridge) runTerraVisualLoop(
 			var valErr error
 			if tc.Type == "computer_call" {
 				requested, isWait, valErr = translateComputerCall(tc.Action, status.TaskID)
+			} else if tc.Name == "browser_dom_action" || tc.Name == "calculator_action" {
+				argsMap := make(map[string]json.RawMessage)
+				if len(tc.Args) > 0 {
+					_ = json.Unmarshal(tc.Args, &argsMap)
+				}
+				requested, _, valErr = commandForFunction(geminiFunctionCall{ID: tc.CallID, Name: tc.Name, Args: argsMap})
+				requested.TaskID = status.TaskID
 			} else {
 				argsMap := make(map[string]json.RawMessage)
 				if len(tc.Args) > 0 {
@@ -403,7 +531,9 @@ func (b *bridge) runTerraVisualLoop(
 			}
 
 			if isWait {
-				task.setStatus("waiting", "Waiting briefly for interface update.", time.Now())
+				task.setStatus("waiting_for_application", "Waiting for interface transition.", time.Now())
+				checkpoint.RecoveryAttempts++
+				task.setCheckpoint(checkpoint, time.Now())
 				select {
 				case <-time.After(400 * time.Millisecond):
 				case <-ctx.Done():
@@ -414,7 +544,7 @@ func (b *bridge) runTerraVisualLoop(
 					"call_id": tc.CallID,
 					"output":  map[string]any{"type": "input_text", "text": "waited 400ms"},
 				})
-				continue
+				break
 			}
 
 			if valErr != nil {
@@ -422,7 +552,16 @@ func (b *bridge) runTerraVisualLoop(
 				run.actions = append(run.actions, act)
 				task.addAction(act, time.Now())
 				nextInput = append(nextInput, formatTerraToolOutput(tc, map[string]any{"ok": false, "error": valErr.Error()}, nil))
-				continue
+				break
+			}
+
+			// Prevent repeatedly retrying identical failed actions.
+			actionSig := requested.Command + ":" + requested.Operation + ":" + requested.Action + ":" + requested.Target + ":" + requested.ElementName
+			if failedCounts[actionSig] >= 1 && requested.Command != "capture_screen" {
+				act := chatAction{Name: requested.Command, Outcome: "rejected", Result: "Blocked repeat of previously failed action."}
+				run.actions = append(run.actions, act)
+				task.addAction(act, time.Now())
+				return run, recordedSteps, errors.New("stopped to avoid repeating failed action: " + actionSig)
 			}
 
 			task.setStatus("running", "Executing "+requested.Command+".", time.Now())
@@ -432,10 +571,40 @@ func (b *bridge) runTerraVisualLoop(
 			task.addAction(outcome.action, time.Now())
 
 			if execErr != nil {
+				// Recover from transient window loading/focus delays up to maxRecoveryAttempts.
+				if errors.Is(execErr, errVisualForeground) && checkpoint.RecoveryAttempts < maxRecoveryAttempts {
+					checkpoint.RecoveryAttempts++
+					task.setStatus("waiting_for_application", "Waiting for application window to become ready.", time.Now())
+					task.setCheckpoint(checkpoint, time.Now())
+					backoff := time.Duration(checkpoint.RecoveryAttempts*250) * time.Millisecond
+					select {
+					case <-time.After(backoff):
+					case <-ctx.Done():
+						return run, recordedSteps, ctx.Err()
+					}
+					nextInput = append(nextInput, formatTerraToolOutput(tc, map[string]any{"ok": false, "error": "window_not_ready", "note": "waited briefly; retry inspect or focus"}, nil))
+					break
+				}
 				return run, recordedSteps, execErr
 			}
+
+			if outcome.action.OK != nil && !*outcome.action.OK {
+				failedCounts[actionSig]++
+				checkpoint.FailedActions = append(checkpoint.FailedActions, actionSig)
+				checkpoint.UpdatedAt = time.Now().UTC()
+				task.setCheckpoint(checkpoint, time.Now())
+				nextInput = append(nextInput, formatTerraToolOutput(tc, outcome.result, nil))
+				break // Stop multi-action batch on first failure.
+			}
+
 			if outcome.action.OK != nil && *outcome.action.OK {
-				checkpoint.CompletedSteps = append(checkpoint.CompletedSteps, fmt.Sprintf("%s:%s", requested.Command, requested.Action))
+				stepTag := requested.Command
+				if requested.Operation != "" {
+					stepTag += ":" + requested.Operation
+				} else if requested.Action != "" {
+					stepTag += ":" + requested.Action
+				}
+				checkpoint.CompletedSteps = append(checkpoint.CompletedSteps, stepTag)
 				if requested.WindowTitle != "" {
 					checkpoint.CurrentWindow = requested.WindowTitle
 				}
@@ -444,16 +613,17 @@ func (b *bridge) runTerraVisualLoop(
 				task.setCheckpoint(checkpoint, time.Now())
 				recordedSteps = append(recordedSteps, workflowStep{
 					Command:      requested.Command,
+					Operation:    requested.Operation,
 					Action:       requested.Action,
 					App:          requested.App,
-					Target:       requested.WindowTitle,
+					Target:       firstNonEmpty(requested.Target, requested.WindowTitle),
 					SelectorName: requested.ElementName,
 					ControlType:  requested.ControlType,
-					VerifyRule:   "foreground_exists",
+					URL:          requested.URL,
+					VerifyRule:   "verified_transition",
 				})
 			}
 
-			// Avoid redundant inference when an unchanged screenshot is captured repeatedly.
 			var imageDataURL string
 			if image != nil && len(image.Parts) > 0 {
 				if w, ok := outcome.result["image_width"].(int); ok && w > 0 {
@@ -500,10 +670,22 @@ func (b *bridge) runTerraVisualLoop(
 				}
 				nextInput = append(nextInput, formatTerraToolOutput(tc, outcome.result, imgPtr))
 			}
+
+			// Stop batch after a fresh screenshot so the model observes the updated frame.
+			if imageDataURL != "" {
+				break
+			}
 		}
 		input = nextInput
 	}
 	return run, recordedSteps, errVisualModelRequestBudget
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
 }
 
 func formatTerraToolOutput(tc terraToolCall, result map[string]any, imageDataURL *string) any {
@@ -516,8 +698,6 @@ func formatTerraToolOutput(tc terraToolCall, result map[string]any, imageDataURL
 		}
 	}
 	if imageDataURL != nil && *imageDataURL != "" {
-		// Return function output plus a compact image input block in Responses format.
-		_ = base64.StdEncoding // keep import clean if extended later
 		return map[string]any{
 			"type":    "function_call_output",
 			"call_id": tc.CallID,

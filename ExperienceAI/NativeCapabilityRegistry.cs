@@ -13,6 +13,8 @@ internal sealed class NativeCapabilityRegistry
     private readonly NativeMediaCapability _media = new();
     private readonly NativeScreenshotCapability _screenshot;
     private readonly NativeBluetoothCapability _bluetooth;
+    private readonly NativeCalculatorCapability _calculator;
+    private readonly NativeBrowserAutomationCapability _browserAutomation;
     private readonly NativeSystemCapabilities _system;
 
     internal NativeCapabilityRegistry(
@@ -24,7 +26,9 @@ internal sealed class NativeCapabilityRegistry
         ISpotifyPlaybackBackend? spotifyPlayback = null,
         IScreenshotBackend? screenshotBackend = null,
         Func<string, bool>? executePowerAction = null,
-        IBluetoothBackend? bluetoothBackend = null)
+        IBluetoothBackend? bluetoothBackend = null,
+        ICalculatorBackend? calculatorBackend = null,
+        IBrowserAutomationBackend? browserBackend = null)
     {
         _settings = settings;
         _windows = new NativeWindowManager(windowBackend);
@@ -36,6 +40,8 @@ internal sealed class NativeCapabilityRegistry
         _documents = new NativeDocumentCapability(settings, starter);
         _screenshot = new NativeScreenshotCapability(settings, _windows, screenshotBackend);
         _bluetooth = new NativeBluetoothCapability(bluetoothBackend);
+        _calculator = new NativeCalculatorCapability(_windows, calculatorBackend);
+        _browserAutomation = new NativeBrowserAutomationCapability(_windows, _applications, browserBackend);
         _system = new NativeSystemCapabilities(approve, executePowerAction: executePowerAction);
     }
 
@@ -77,6 +83,8 @@ internal sealed class NativeCapabilityRegistry
             "run_routine" => Wrap(RunRoutineAsync(command, cancellationToken)),
             "take_screenshot" => Wrap(_screenshot.CaptureAsync(command, cancellationToken)),
             "bluetooth_action" => Wrap(_bluetooth.ExecuteAsync(command, cancellationToken)),
+            "calculator_action" => Wrap(_calculator.EvaluateAsync(command, cancellationToken)),
+            "browser_dom_action" => Wrap(_browserAutomation.ExecuteAsync(command, cancellationToken)),
             "power_action" => Wrap(_system.PowerAsync(command, cancellationToken)),
             _ => null
         };

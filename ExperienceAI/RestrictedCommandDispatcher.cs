@@ -170,7 +170,9 @@ public sealed class RestrictedCommandDispatcher
         ISpotifyPlaybackBackend? spotifyPlayback = null,
         IScreenshotBackend? screenshotBackend = null,
         Func<string, bool>? executePowerAction = null,
-        IBluetoothBackend? bluetoothBackend = null)
+        IBluetoothBackend? bluetoothBackend = null,
+        ICalculatorBackend? calculatorBackend = null,
+        IBrowserAutomationBackend? browserBackend = null)
     {
         _visualGate = visualGate ?? new VisualAutopilotGate();
         _log = log ?? (_ => { });
@@ -188,7 +190,9 @@ public sealed class RestrictedCommandDispatcher
             spotifyPlayback,
             screenshotBackend,
             executePowerAction,
-            bluetoothBackend);
+            bluetoothBackend,
+            calculatorBackend,
+            browserBackend);
     }
 
     public bool CancelActiveNativeAction(string? commandId = null)
@@ -389,6 +393,8 @@ public sealed class RestrictedCommandDispatcher
                 "disconnect" => "Disconnecting Bluetooth",
                 _ => "Checking Bluetooth"
             }, string.IsNullOrWhiteSpace(command.Target) ? "Windows" : command.Target),
+            "calculator_action" => ("Calculating", string.IsNullOrWhiteSpace(command.Query) ? "Calculator" : command.Query),
+            "browser_dom_action" => ($"Browser: {command.Operation ?? "action"}", command.Target ?? command.ElementName ?? command.Url ?? "Browser"),
             "window_action" => (command.Operation?.ToLowerInvariant() == "snap"
                 ? $"Snapping window ({command.Position ?? "position"})"
                 : $"Window: {command.Operation ?? "action"}", app),

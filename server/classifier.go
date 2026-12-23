@@ -1,0 +1,185 @@
+package main
+
+import (
+	"regexp"
+	"strings"
+	"time"
+)
+
+type taskKind string
+
+const (
+	taskKindNativeCommand   taskKind = "native_command"
+	taskKindNativeRoutine   taskKind = "native_routine"
+	taskKindCalculator      taskKind = "calculator"
+	taskKindGeminiReasoning taskKind = "gemini_reasoning"
+	taskKindComplexBrowser  taskKind = "complex_browser"
+	taskKindVisualAutopilot taskKind = "visual_autopilot"
+)
+
+const (
+	nativeCommandDeadline = 5 * time.Second
+	nativeRoutineDeadline = 30 * time.Second
+	calculatorDeadline    = 12 * time.Second
+	geminiTaskDeadline    = 60 * time.Second
+)
+
+var (
+	calculatorExprPattern = regexp.MustCompile(`(?i)(?:(?:open|launch|start|use)\s+(?:the\s+)?calculator\s+(?:and|to)\s+(?:calculate|compute|solve|evaluate|type)\s+([0-9.\s+\-*/%()x×÷]+)|(?:calculate|compute|evaluate)\s+([0-9.\s+\-*/%()x×÷]+)\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)`)
+	complexBrowserPattern = regexp.MustCompile(`(?i)\b(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|chatgpt)\b.*\b(and|profile|select|pick|choose|click|play|search|watch|continue|scroll|navigate|sign)\b|\b(in\s+(?:chrome|edge|brave|firefox)|open\s+(?:a\s+)?(?:website|webpage|page)\s+and|go\s+to\s+\S+\s+and)\b|\bselect\s+(?:the\s+)?profile\b|\bwho'?s\s+watching\b`)
+	multiStepGuiPattern   = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?[a-z0-9 _.-]+\s+and\s+(?:click|press|select|choose|fill|navigate|find|read|check|verify|enter|submit|type)\b`)
+	extendedTaskPattern   = regexp.MustCompile(`(?i)\b(extended|thorough|long[- ]running|keep trying|complete workflow|multi[- ]step)\b`)
+	profileSelectPattern  = regexp.MustCompile(`(?i)\b(?:select|pick|choose|open)\s+(?:the\s+)?(?:profile\s+)?["']?([A-Za-z0-9 _-]{2,32})["']?(?:\s+profile)?\b`)
+	knownSiteURLs         = map[string]string{
+		"netflix":     "https://www.netflix.com/",
+		"prime video": "https://www.primevideo.com/",
+		"hotstar":     "https://www.hotstar.com/",
+		"youtube":     "https://www.youtube.com/",
+		"twitch":      "https://www.twitch.tv/",
+		"chatgpt":     "https://chatgpt.com/",
+		"google":      "https://www.google.com/",
+	}
+)
+
+type taskClassification struct {
+	Kind               taskKind
+	NativeCall         geminiFunctionCall
+	HasNativeCall      bool
+	Cacheable          bool
+	Deadline           time.Duration
+	Expression         string
+	TargetApp          string
+	TargetSite         string
+	ProfileName        string
+	CompletionCriteria string
+}
+
+func normalizeCalcExpression(raw string) (string, bool) {
+	expr := strings.TrimSpace(raw)
+	expr = strings.TrimRight(expr, "=.?!,")
+	expr = strings.ReplaceAll(expr, "×", "*")
+	expr = strings.ReplaceAll(expr, "÷", "/")
+	expr = strings.ReplaceAll(expr, "x", "*")
+	expr = strings.ReplaceAll(expr, "X", "*")
+	expr = strings.TrimSpace(expr)
+	if expr == "" || len(expr) > 64 {
+		return "", false
+	}
+	hasDigit := false
+	hasOperator := false
+	for _, r := range expr {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r == '+' || r == '-' || r == '*' || r == '/' || r == '%':
+			hasOperator = true
+		case r == '.' || r == '(' || r == ')' || r == ' ':
+		default:
+			return "", false
+		}
+	}
+	if !hasDigit || !hasOperator {
+		return "", false
+	}
+	return expr, true
+}
+
+func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
+	trimmed := strings.TrimSpace(message)
+	if trimmed == "" {
+		return taskClassification{Kind: taskKindGeminiReasoning, Deadline: geminiTaskDeadline}
+	}
+
+	// 1. Explicit Calculator arithmetic (0 AI calls, verified display result).
+	if matches := calculatorExprPattern.FindStringSubmatch(trimmed); len(matches) == 3 {
+		rawExpr := matches[1]
+		if rawExpr == "" {
+			rawExpr = matches[2]
+		}
+		if expr, ok := normalizeCalcExpression(rawExpr); ok {
+			return taskClassification{
+				Kind:               taskKindCalculator,
+				NativeCall:         nativeCall("calculator_action", map[string]any{"expression": expr}),
+				HasNativeCall:      true,
+				Cacheable:          false,
+				Deadline:           calculatorDeadline,
+				Expression:         expr,
+				TargetApp:          "calculator",
+				CompletionCriteria: "Calculator displays the verified result for " + expr,
+			}
+		}
+	}
+
+	// 2. Single deterministic native commands & routines (0 AI calls, 0 Terra credits).
+	if call, matched, cacheable := deterministicNativeIntentWithCache(trimmed); matched {
+		if call.Name == "run_routine" {
+			return taskClassification{
+				Kind:          taskKindNativeRoutine,
+				NativeCall:    call,
+				HasNativeCall: true,
+				Cacheable:     cacheable,
+				Deadline:      nativeRoutineDeadline,
+			}
+		}
+		return taskClassification{
+			Kind:          taskKindNativeCommand,
+			NativeCall:    call,
+			HasNativeCall: true,
+			Cacheable:     cacheable,
+			Deadline:      nativeCommandDeadline,
+		}
+	}
+
+	// 3. Determine visual deadline (default 300s, extended up to 900s).
+	visualDeadline := visualCfg.taskTimeout
+	if visualDeadline <= 0 {
+		visualDeadline = defaultVisualTaskTimeout
+	}
+	if extendedTaskPattern.MatchString(trimmed) && visualCfg.extendedTaskTimeout > visualDeadline {
+		visualDeadline = visualCfg.extendedTaskTimeout
+	}
+	if visualDeadline > maxVisualTaskTimeout {
+		visualDeadline = maxVisualTaskTimeout
+	}
+
+	// 4. Complex browser / web-app workflow (prefers semantic browser_dom_action, then Terra).
+	if complexBrowserPattern.MatchString(trimmed) {
+		lower := strings.ToLower(trimmed)
+		site := ""
+		for name, url := range knownSiteURLs {
+			if strings.Contains(lower, name) {
+				site = url
+				break
+			}
+		}
+		profile := ""
+		if pm := profileSelectPattern.FindStringSubmatch(trimmed); len(pm) == 2 {
+			candidate := strings.TrimSpace(pm[1])
+			if candidate != "" && !strings.EqualFold(candidate, "netflix") && !strings.EqualFold(candidate, "youtube") {
+				profile = candidate
+			}
+		}
+		return taskClassification{
+			Kind:               taskKindComplexBrowser,
+			Deadline:           visualDeadline,
+			TargetSite:         site,
+			ProfileName:        profile,
+			CompletionCriteria: "Verify the requested browser page transition or target action completed.",
+		}
+	}
+
+	// 5. Visual Autopilot / multi-step desktop GUI objective (workflow memory -> native/UIA -> Terra).
+	if visualOrchestrationPattern.MatchString(trimmed) || multiStepGuiPattern.MatchString(trimmed) {
+		return taskClassification{
+			Kind:               taskKindVisualAutopilot,
+			Deadline:           visualDeadline,
+			CompletionCriteria: "Verify the final requested UI state before reporting completion.",
+		}
+	}
+
+	// 6. Ordinary Gemini reasoning, explanations, Q&A, content generation (0 Terra credits).
+	return taskClassification{
+		Kind:     taskKindGeminiReasoning,
+		Deadline: geminiTaskDeadline,
+	}
+}

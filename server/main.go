@@ -267,8 +267,9 @@ type bridge struct {
 	aiSessions       *aiSessionStore
 	aiSemaphore     chan struct{}
 	aiLimiter       *aiRateLimiter
-	aiExecutor      commandExecutor
-	visualTasks     *visualTaskManager
+	aiExecutor       commandExecutor
+	visualExecutor   visualCommandExecutor
+	visualTasks      *visualTaskManager
 	visualSem       chan struct{}
 	siriEnabled     bool
 	siriToken       string
@@ -906,6 +907,35 @@ func validCommand(requested command) bool {
 		}
 		if op == "device_status" || op == "disconnect" {
 			return strings.TrimSpace(requested.Target) != ""
+		}
+		return true
+	case "calculator_action":
+		expr := strings.TrimSpace(requested.Query)
+		if expr == "" {
+			expr = strings.TrimSpace(requested.Text)
+		}
+		_, ok := normalizeCalcExpression(expr)
+		return ok
+	case "browser_dom_action":
+		op := strings.ToLower(requested.Operation)
+		if !oneOf(op, "navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text") {
+			return false
+		}
+		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox") {
+			return false
+		}
+		if op == "navigate" {
+			return safeHTTPURL(requested.URL)
+		}
+		if op == "search" {
+			return strings.TrimSpace(requested.Query) != "" && len(requested.Query) <= 512
+		}
+		if op == "click_element" || op == "select_profile" {
+			label := strings.TrimSpace(requested.Target)
+			if label == "" {
+				label = strings.TrimSpace(requested.ElementName)
+			}
+			return label != "" && len(label) <= 160
 		}
 		return true
 	case "power_action":

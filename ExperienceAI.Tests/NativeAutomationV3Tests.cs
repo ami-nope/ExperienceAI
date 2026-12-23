@@ -928,6 +928,88 @@ public sealed class NativeAutomationV3Tests
         }
     }
 
+    [Fact]
+    public async Task CalculatorEvaluatesExpressionAndVerifiesDisplayedResult()
+    {
+        Assert.True(NativeCalculatorCapability.IsValidExpression("245 * 18"));
+        Assert.False(NativeCalculatorCapability.IsValidExpression("2 + 2; rm -rf /"));
+        Assert.True(NativeCalculatorCapability.TryComputeExpected("245 * 18", out var expected));
+        Assert.Equal(4410, expected);
+        Assert.Equal("4,410", NativeCalculatorCapability.ParseCalculatorDisplay("Display is 4,410"));
+
+        var manager = new NativeWindowManager(new FakeWindowBackend([], new WindowBounds(0, 0, 1920, 1080)));
+        var okBackend = new FakeCalculatorBackend((expr) =>
+            new CalculatorExecutionResult(true, "4,410", "4410", Message: $"{expr} = 4,410"));
+        var cap = new NativeCalculatorCapability(manager, okBackend);
+
+        var okReply = await cap.EvaluateAsync(new RemoteCommand { Id = "c-1", Command = "calculator_action", Query = "245 * 18" }, CancellationToken.None);
+        Assert.True(okReply.Ok, okReply.Message);
+        Assert.True(okReply.Data!.Value.GetProperty("verified").GetBoolean());
+        Assert.Equal("4,410", okReply.Data!.Value.GetProperty("result").GetString());
+
+        var badExpr = await cap.EvaluateAsync(new RemoteCommand { Id = "c-2", Command = "calculator_action", Query = "calc()" }, CancellationToken.None);
+        Assert.False(badExpr.Ok);
+        Assert.Equal("invalid_expression", badExpr.ErrorCode);
+
+        var mismatchCap = new NativeCalculatorCapability(manager, new FakeCalculatorBackend((_) =>
+            new CalculatorExecutionResult(false, "4,400", "4410", "calculator_result_mismatch", "Mismatch.")));
+        var mismatchReply = await mismatchCap.EvaluateAsync(new RemoteCommand { Id = "c-3", Command = "calculator_action", Query = "245 * 18" }, CancellationToken.None);
+        Assert.False(mismatchReply.Ok);
+        Assert.Equal("calculator_result_mismatch", mismatchReply.ErrorCode);
+    }
+
+    [Fact]
+    public async Task BrowserDomAutomationSupportsNavigateProfileSelectAndBlocksCredentials()
+    {
+        var root = Directory.CreateTempSubdirectory("experienceai-bdom-");
+        try
+        {
+            var settings = new NativeSettingsStore(root.FullName);
+            var catalog = new NativeApplicationCatalog(settings);
+            var manager = new NativeWindowManager(new FakeWindowBackend([], new WindowBounds(0, 0, 1920, 1080)));
+            var apps = new NativeApplicationCapability(catalog, settings, new RecordingProcessStarter(), (_, _) => Task.FromResult(false), manager);
+            var backend = new FakeBrowserAutomationBackend();
+            var cap = new NativeBrowserAutomationCapability(manager, apps, backend);
+
+            var nav = await cap.ExecuteAsync(new RemoteCommand { Id = "b-1", Command = "browser_dom_action", Operation = "navigate", Url = "https://www.netflix.com/" }, CancellationToken.None);
+            Assert.True(nav.Ok, nav.Message);
+
+            var prof = await cap.ExecuteAsync(new RemoteCommand { Id = "b-2", Command = "browser_dom_action", Operation = "select_profile", Target = "Ami" }, CancellationToken.None);
+            Assert.True(prof.Ok, prof.Message);
+            Assert.Equal("Home - Netflix", prof.Data!.Value.GetProperty("page_title").GetString());
+
+            var blockedCred = await cap.ExecuteAsync(new RemoteCommand { Id = "b-3", Command = "browser_dom_action", Operation = "search", Query = "password reset" }, CancellationToken.None);
+            Assert.False(blockedCred.Ok);
+            Assert.Equal("sensitive_field_blocked", blockedCred.ErrorCode);
+
+            var blockedUrl = await cap.ExecuteAsync(new RemoteCommand { Id = "b-4", Command = "browser_dom_action", Operation = "navigate", Url = "file:///C:/Windows/win.ini" }, CancellationToken.None);
+            Assert.False(blockedUrl.Ok);
+            Assert.Equal("invalid_url", blockedUrl.ErrorCode);
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    private sealed class FakeCalculatorBackend(Func<string, CalculatorExecutionResult> handler) : ICalculatorBackend
+    {
+        public Task<CalculatorExecutionResult> EvaluateAsync(string expression, CancellationToken cancellationToken) =>
+            Task.FromResult(handler(expression));
+    }
+
+    private sealed class FakeBrowserAutomationBackend : IBrowserAutomationBackend
+    {
+        public Task<BrowserDomResult> ExecuteAsync(RemoteCommand command, CancellationToken cancellationToken) =>
+            Task.FromResult(command.Operation?.ToLowerInvariant() switch
+            {
+                "navigate" => new BrowserDomResult(true, "Navigated.", "Who's watching? - Netflix"),
+                "select_profile" => new BrowserDomResult(true, $"Selected {command.Target}.", "Home - Netflix"),
+                "find_elements" => new BrowserDomResult(true, "Listed.", "Who's watching?", Elements: [new("Ami", "ControlType.Button", "", true)]),
+                _ => new BrowserDomResult(true, "Done.", "Netflix")
+            });
+    }
+
     private sealed class FakeBluetoothBackend : IBluetoothBackend
     {
         private string _radio = "on";

@@ -26,6 +26,7 @@ type workflowStep struct {
 	Target        string `json:"target,omitempty"`
 	SelectorName  string `json:"selector_name,omitempty"`
 	ControlType   string `json:"control_type,omitempty"`
+	URL           string `json:"url,omitempty"`
 	ExpectedState string `json:"expected_state,omitempty"`
 	VerifyRule    string `json:"verify_rule,omitempty"`
 }
@@ -119,6 +120,9 @@ func sanitizeWorkflowSteps(steps []workflowStep) []workflowStep {
 		switch cmd {
 		case "launch_visual_app", "launch_application", "open_website", "window_action", "list_windows", "list_accessible_elements":
 			allowed = true
+		case "browser_dom_action":
+			allowed = action == "navigate" || action == "select_profile" || action == "click_element" || action == "wait_transition" ||
+				step.Operation == "navigate" || step.Operation == "select_profile" || step.Operation == "click_element" || step.Operation == "wait_transition"
 		case "visual_action":
 			allowed = action == "focus_window" || action == "activate_accessible_control"
 		}
@@ -127,6 +131,10 @@ func sanitizeWorkflowSteps(steps []workflowStep) []workflowStep {
 		}
 		selector := redactSensitiveText(truncateUTF8(strings.TrimSpace(step.SelectorName), 120))
 		target := redactSensitiveText(truncateUTF8(strings.TrimSpace(step.Target), 120))
+		urlVal := ""
+		if strings.TrimSpace(step.URL) != "" && safeHTTPURL(step.URL) {
+			urlVal = strings.TrimSpace(step.URL)
+		}
 		if selector != "" && containsCredentialKeyword(selector) {
 			continue
 		}
@@ -141,6 +149,7 @@ func sanitizeWorkflowSteps(steps []workflowStep) []workflowStep {
 			Target:        target,
 			SelectorName:  selector,
 			ControlType:   truncateUTF8(strings.TrimSpace(step.ControlType), 48),
+			URL:           urlVal,
 			ExpectedState: redactSensitiveText(truncateUTF8(strings.TrimSpace(step.ExpectedState), 120)),
 			VerifyRule:    truncateUTF8(strings.TrimSpace(step.VerifyRule), 64),
 		}

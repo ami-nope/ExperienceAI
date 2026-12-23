@@ -1026,6 +1026,19 @@ func nativeGeminiTools() []geminiToolSet {
 				"operation": stringSchema("Bluetooth operation.", "status", "list", "enable", "disable", "device_status", "disconnect"),
 				"target":    stringSchema("Optional paired Bluetooth device name (required for device_status and disconnect)."),
 			}, "operation")},
+		{Name: "calculator_action", Description: "Evaluate an arithmetic expression natively inside Windows Calculator, press Equals, and verify the displayed result.",
+			Parameters: objectSchema(map[string]any{
+				"expression": stringSchema("Arithmetic expression (digits, ., +, -, *, /, %, parentheses)."),
+			}, "expression")},
+		{Name: "browser_dom_action", Description: "Perform scoped semantic browser automation (navigate, find elements, click, select profile, search, wait for transition, read visible text) without accessing cookies or passwords.",
+			Parameters: objectSchema(map[string]any{
+				"operation":    stringSchema("Browser automation operation.", "navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text"),
+				"browser":      stringSchema("Optional browser.", browsers...),
+				"url":          stringSchema("HTTP/HTTPS URL for navigate."),
+				"target":       stringSchema("Profile or control label for click_element or select_profile."),
+				"element_name": stringSchema("Optional semantic control name."),
+				"query":        stringSchema("Search phrase for search."),
+			}, "operation")},
 		{Name: "power_action", Description: "Lock, sleep, restart, or shut down Windows. Lock and sleep run automatically; restart and shutdown require explicit local approval.",
 			Parameters: objectSchema(map[string]any{
 				"operation": stringSchema("Power action.", "lock", "sleep", "restart", "shutdown"),
@@ -1853,6 +1866,62 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			return command{}, args, errors.New("bluetooth_action arguments failed validation")
 		}
 		return requested, args, nil
+	case "calculator_action":
+		if err := validateKeys([]string{"expression"}); err != nil {
+			return command{}, args, err
+		}
+		expr, err := stringValue("expression")
+		if err != nil {
+			return command{}, args, errors.New("expression must be a string")
+		}
+		normalized, ok := normalizeCalcExpression(expr)
+		if !ok {
+			return command{}, args, errors.New("expression must contain only safe arithmetic characters")
+		}
+		return command{Command: call.Name, Query: normalized}, args, nil
+	case "browser_dom_action":
+		if err := validateKeys([]string{"operation"}, "browser", "url", "target", "element_name", "query"); err != nil {
+			return command{}, args, err
+		}
+		operation, err := stringValue("operation", "navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text")
+		if err != nil {
+			return command{}, args, errors.New("browser_dom_action operation is not allowlisted")
+		}
+		requested := command{Command: call.Name, Operation: operation}
+		if _, exists := call.Args["browser"]; exists {
+			requested.Browser, err = stringValue("browser", "default", "chrome", "brave", "edge", "firefox")
+			if err != nil {
+				return command{}, args, errors.New("browser is not allowlisted")
+			}
+		}
+		if _, exists := call.Args["url"]; exists {
+			requested.URL, err = stringValue("url")
+			if err != nil {
+				return command{}, args, errors.New("url must be a string")
+			}
+		}
+		if _, exists := call.Args["target"]; exists {
+			requested.Target, err = stringValue("target")
+			if err != nil {
+				return command{}, args, errors.New("target must be a string")
+			}
+		}
+		if _, exists := call.Args["element_name"]; exists {
+			requested.ElementName, err = stringValue("element_name")
+			if err != nil {
+				return command{}, args, errors.New("element_name must be a string")
+			}
+		}
+		if _, exists := call.Args["query"]; exists {
+			requested.Query, err = stringValue("query")
+			if err != nil {
+				return command{}, args, errors.New("query must be a string")
+			}
+		}
+		if !validCommand(requested) {
+			return command{}, args, errors.New("browser_dom_action arguments failed validation")
+		}
+		return requested, args, nil
 	case "power_action":
 		if err := validateKeys([]string{"operation"}); err != nil {
 			return command{}, args, err
@@ -1994,7 +2063,8 @@ func canonicalActionNames(actions []chatAction) string {
 			"open_url", "search_web", "open_website", "spotify_search", "spotify_play",
 			"list_audio_devices", "audio_control", "media_control", "display_action",
 			"create_document", "document_action", "open_folder", "list_routines", "run_routine",
-			"execute_action_plan", "take_screenshot", "bluetooth_action", "power_action":
+			"execute_action_plan", "take_screenshot", "bluetooth_action", "calculator_action",
+			"browser_dom_action", "power_action":
 		default:
 			name = "unallowlisted"
 		}

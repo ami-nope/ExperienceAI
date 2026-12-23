@@ -148,6 +148,8 @@ internal static class ActivityEntryFormatter
                 "device_status" => string.IsNullOrWhiteSpace(command.Target) ? "Bluetooth status" : $"Bluetooth ({command.Target})",
                 _ => "Bluetooth status"
             },
+            "calculator_action" => string.IsNullOrWhiteSpace(command.Query) ? "Calculator" : $"Calculate ({command.Query})",
+            "browser_dom_action" => string.IsNullOrEmpty(op) ? "Browser automation" : $"Browser ({op.Replace('_', ' ')})",
             "power_action" => string.IsNullOrEmpty(op) ? "Power action" : $"Power ({op})",
             "native_action_cancel" => "Cancel native action",
             "visual_task_start" => "Visual task start",

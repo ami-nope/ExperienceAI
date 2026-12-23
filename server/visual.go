@@ -67,6 +67,8 @@ type visualTaskStatus struct {
 	Error             string             `json:"error,omitempty"`
 	TerminationReason string             `json:"termination_reason,omitempty"`
 	EstimatedCostINR  float64            `json:"estimated_cost_inr,omitempty"`
+	ElapsedMS         int64              `json:"elapsed_ms"`
+	TaskKind          string             `json:"task_kind,omitempty"`
 	WorkflowID        string             `json:"workflow_id,omitempty"`
 	Checkpoint        *taskCheckpoint    `json:"checkpoint,omitempty"`
 	Actions           []visualTaskAction `json:"actions"`
@@ -274,10 +276,17 @@ func (task *visualTask) snapshot() visualTaskStatus {
 	task.mu.RLock()
 	defer task.mu.RUnlock()
 	status := task.status
+	if status.FinishedAt != nil {
+		status.ElapsedMS = status.FinishedAt.Sub(status.CreatedAt).Milliseconds()
+	} else if !status.CreatedAt.IsZero() {
+		status.ElapsedMS = time.Since(status.CreatedAt).Milliseconds()
+	}
 	status.Actions = append([]visualTaskAction(nil), task.status.Actions...)
 	if task.status.Checkpoint != nil {
 		cp := *task.status.Checkpoint
 		cp.CompletedSteps = append([]string(nil), task.status.Checkpoint.CompletedSteps...)
+		cp.RemainingSteps = append([]string(nil), task.status.Checkpoint.RemainingSteps...)
+		cp.FailedActions = append([]string(nil), task.status.Checkpoint.FailedActions...)
 		status.Checkpoint = &cp
 	}
 	return status
@@ -302,7 +311,16 @@ func (task *visualTask) setCheckpoint(cp *taskCheckpoint, now time.Time) {
 	defer task.mu.Unlock()
 	copied := *cp
 	copied.CompletedSteps = append([]string(nil), cp.CompletedSteps...)
+	copied.RemainingSteps = append([]string(nil), cp.RemainingSteps...)
+	copied.FailedActions = append([]string(nil), cp.FailedActions...)
 	task.status.Checkpoint = &copied
+	task.status.UpdatedAt = now
+}
+
+func (task *visualTask) setTaskKind(kind string, now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	task.status.TaskKind = kind
 	task.status.UpdatedAt = now
 }
 
@@ -530,7 +548,7 @@ func (b *bridge) getVisualTask(response http.ResponseWriter, request *http.Reque
 }
 
 func (b *bridge) cancelVisualTask(response http.ResponseWriter, request *http.Request) {
-	if !b.authorized(response, request, b.apiToken) {
+	if !b.authorizedAPIOrDashboard(response, request) {
 		return
 	}
 	response.Header().Set("Cache-Control", "no-store")
@@ -538,7 +556,7 @@ func (b *bridge) cancelVisualTask(response http.ResponseWriter, request *http.Re
 		writeAPIError(response, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	task, err := b.visualTasks.get(callerFingerprint(b.apiToken), request.PathValue("taskID"))
+	task, err := b.visualTasks.getAny(request.PathValue("taskID"))
 	if err != nil {
 		writeAPIError(response, http.StatusNotFound, "visual task not found")
 		return
@@ -552,7 +570,14 @@ func (b *bridge) cancelVisualTask(response http.ResponseWriter, request *http.Re
 }
 
 func (b *bridge) runVisualTask(task *visualTask) {
-	ctx, cancel := context.WithTimeout(task.ctx, b.aiConfig.visualTaskTimeout)
+	timeout := b.visualAICfg.taskTimeout
+	if timeout <= 0 {
+		timeout = b.aiConfig.visualTaskTimeout
+	}
+	if extendedTaskPattern.MatchString(task.snapshot().Objective) && b.visualAICfg.extendedTaskTimeout > timeout {
+		timeout = b.visualAICfg.extendedTaskTimeout
+	}
+	ctx, cancel := context.WithTimeout(task.ctx, timeout)
 	defer cancel()
 	task.setStatus("running", "Preparing hybrid visual task.", time.Now())
 
@@ -1688,6 +1713,8 @@ func validVisualTaskCommand(requested command) bool {
 		return requested.Objective == "" && requested.App == "" && requested.Action == "" &&
 			requested.Text == "" && requested.Key == "" && requested.WindowTitle == "" &&
 			requested.ElementName == "" && requested.ControlType == ""
+	case "browser_dom_action", "calculator_action":
+		return validCommand(requested)
 	case "capture_screen":
 		return requested.Objective == "" && requested.App == "" && requested.Text == "" &&
 			requested.Key == "" && requested.ElementName == "" && requested.ControlType == "" &&

@@ -100,6 +100,7 @@ type siriResponse struct {
 	Reply     string `json:"reply"`
 	Model     string `json:"model"`
 	LatencyMS int64  `json:"latency_ms"`
+	TaskID    string `json:"task_id,omitempty"`
 }
 
 type siriCachedResponse struct {
@@ -229,19 +230,21 @@ func siriFingerprint(message string) string {
 
 func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(parent, b.aiConfig.requestTimeout)
-	defer cancel()
 	detailed := siriDetailedRequestPattern.MatchString(message)
 	var lat latencyBreakdown
 
 	intentStarted := time.Now()
-	call, matched, cacheable := deterministicNativeIntentWithCache(message)
+	classified := classifyTask(message, b.visualAICfg)
 	lat.IntentParseMS = time.Since(intentStarted).Milliseconds()
 
-	if matched {
-		measuredExecute := func(execCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
+	if classified.HasNativeCall {
+		call := classified.NativeCall
+		cacheable := classified.Cacheable
+		execCtx, execCancel := context.WithTimeout(parent, classified.Deadline)
+		defer execCancel()
+		measuredExecute := func(cCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
 			cmdStart := time.Now()
-			reply, attempted, err := b.aiExecutor(execCtx, devID, cmd)
+			reply, attempted, err := b.aiExecutor(cCtx, devID, cmd)
 			roundTripMS := time.Since(cmdStart).Milliseconds()
 			lat.WindowsExecutionMS += reply.ExecutionMS
 			lat.WindowActivationMS += reply.WindowActivationMS
@@ -252,14 +255,14 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 			lat.WebSocketMS += wsMS
 			return reply, attempted, err
 		}
-		outcome := executeFunctionCall(ctx, b.siriDeviceID, call, measuredExecute)
+		outcome := executeFunctionCall(execCtx, b.siriDeviceID, call, measuredExecute)
 		succeeded := outcome.action.Outcome == "executed" && outcome.action.OK != nil && *outcome.action.OK
 		reply := conciseSiriActionReply(outcome.action)
 		model := "native-router"
 
 		if succeeded {
-			if isDataQueryIntent(call) {
-				// Preserve live hardware/status/Bluetooth info verbatim with zero Gemini calls.
+			if isDataQueryIntent(call) || call.Name == "calculator_action" {
+				// Preserve live hardware/status/Bluetooth/Calculator verified results verbatim with zero AI calls.
 				if len(reply) > siriMaxReplyBytes {
 					reply = truncateUTF8(reply, siriMaxReplyBytes-3) + "..."
 				}
@@ -268,17 +271,15 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 					reply = limitSiriOneLiner(reply, siriPersonalityMaxWords)
 				}
 			} else if cacheable {
-				// Cached native tasks NEVER call Gemini; serve an instant 5-word reply from the pool.
 				b.siriReplies.MaybeRefreshAsync(b)
 				reply = b.siriReplies.NextReply()
 			} else {
-				// Non-cached dynamic native commands use ~80% cached pool / ~20% fresh Gemini.
 				b.siriReplies.MaybeRefreshAsync(b)
 				if !detailed && !b.siriReplies.ShouldGenerateFresh(b.siriPersonality.freshPercent) {
 					reply = b.siriReplies.NextReply()
 				} else {
 					persStart := time.Now()
-					personalized, usedModel, ok := b.personalizeSiriReply(ctx, message, reply, "confirmed_result", detailed, false)
+					personalized, usedModel, ok := b.personalizeSiriReply(execCtx, message, reply, "confirmed_result", detailed, false)
 					lat.PersonalityMS = time.Since(persStart).Milliseconds()
 					if ok {
 						reply = personalized
@@ -308,7 +309,9 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		b.logSiriRequest(res, lat, "native")
 		return res
 	}
-	if needsVisualOrchestration(message) && ((b.terra != nil && b.visualAICfg.terraEnabled()) || (b.ai != nil && b.ai.apiKey != "")) {
+
+	if (classified.Kind == taskKindComplexBrowser || classified.Kind == taskKindVisualAutopilot) &&
+		((b.terra != nil && b.visualAICfg.terraEnabled()) || (b.ai != nil && b.ai.apiKey != "")) {
 		if b.terra != nil && b.visualAICfg.terraEnabled() && b.costLedger != nil {
 			if err := b.costLedger.CanSpendVisual(0); err != nil {
 				msg := "Visual AI budget reached, try later."
@@ -327,6 +330,8 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 			b.logSiriRequest(res, lat, "failed")
 			return res
 		}
+		taskID := task.snapshot().TaskID
+		task.setTaskKind(string(classified.Kind), time.Now())
 		if created {
 			if err := b.visualTasks.enqueue(task, b.runVisualTask); err != nil {
 				b.visualTasks.discard(task)
@@ -335,11 +340,28 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 				return res
 			}
 		}
-		// Acknowledge immediately and let the visual task execute independently of the Siri request.
-		res := siriResponse{OK: true, Reply: "Started visual task on your PC.", Model: "hybrid-router", LatencyMS: time.Since(started).Milliseconds()}
+		shortID := taskID
+		if len(shortID) > 8 {
+			shortID = shortID[:8]
+		}
+		// Immediately acknowledge with task ID; execution is fully decoupled from the Siri HTTP request context.
+		res := siriResponse{
+			OK:        true,
+			Reply:     "Started task " + shortID + " on your PC.",
+			Model:     "hybrid-router",
+			LatencyMS: time.Since(started).Milliseconds(),
+			TaskID:    taskID,
+		}
 		b.logSiriRequest(res, lat, "async_visual")
 		return res
 	}
+
+	geminiTimeout := b.aiConfig.requestTimeout
+	if geminiTimeout <= 0 || geminiTimeout > geminiTaskDeadline {
+		geminiTimeout = geminiTaskDeadline
+	}
+	ctx, cancel := context.WithTimeout(parent, geminiTimeout)
+	defer cancel()
 	if genPrompt, genApp, ok := parseGenerateAndTypeIntent(message); ok {
 		if b.ai == nil || b.ai.apiKey == "" {
 			res := siriResponse{OK: false, Reply: "AI service is unavailable right now.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}

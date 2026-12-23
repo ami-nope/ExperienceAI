@@ -38,6 +38,8 @@ Use the first value for `BRIDGE_TOKEN` and enter it in the Windows app. Use the 
 | `VISUAL_AI_STORE_RESPONSES` | `false` | Enables `store: true` + `previous_response_id` chaining when `true` |
 | `VISUAL_AI_DAILY_BUDGET_INR` | `50.0` | Daily Terra visual spending cap in INR |
 | `VISUAL_AI_TASK_BUDGET_INR` | `10.0` | Per-task Terra visual spending cap in INR |
+| `VISUAL_TASK_TIMEOUT_SECONDS` | `300` | Default visual/browser async task deadline (`30`–`900` s) |
+| `VISUAL_EXTENDED_TASK_TIMEOUT_SECONDS` | `900` | Extended visual task deadline (`300`–`900` s) |
 | `BRIDGE_DATA_DIR` | `./data` | Directory for lightweight `usage_ledger.json` and `workflows.json` persistence |
 | `DASHBOARD_ENABLED` | `false` | Enables `/dashboard` and `/api/v1/dashboard/overview` |
 | `DASHBOARD_TOKEN` | unset | Dedicated dashboard bearer token (≥32 chars, distinct from bridge/API/Siri tokens) |

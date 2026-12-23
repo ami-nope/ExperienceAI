@@ -47,7 +47,7 @@ internal sealed class NativeSettingsStore
     {
         "launch_application", "manage_application", "window_action", "open_url", "search_web",
         "open_website", "spotify_search", "open_folder", "audio_control", "media_control",
-        "display_action", "browser_action", "keyboard_shortcut", "document_action", "take_screenshot", "bluetooth_action"
+        "display_action", "browser_action", "keyboard_shortcut", "document_action", "take_screenshot", "bluetooth_action", "calculator_action", "browser_dom_action"
     };
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
