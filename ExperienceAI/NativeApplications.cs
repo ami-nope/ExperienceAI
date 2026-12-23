@@ -18,7 +18,10 @@ internal sealed record NativeApplicationInfo(string Id, string DisplayName, stri
 internal sealed record ResolvedApplication(
     NativeApplicationDefinition Definition,
     string? ExecutablePath,
-    bool IsPackaged);
+    bool IsPackaged,
+    bool LaunchViaShell = false,
+    string? ProtocolUri = null,
+    bool IsDynamic = false);
 
 internal interface IProcessStarter
 {
@@ -37,9 +40,21 @@ internal sealed class NativeApplicationCatalog
     private static readonly string LocalAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
     private static readonly string RoamingAppData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
     private readonly NativeSettingsStore _settings;
+    private readonly IReadOnlyList<string> _extraStartMenuDirs;
     private readonly object _sync = new();
     private DateTimeOffset _discoveredAt;
     private IReadOnlyList<NativeApplicationInfo> _discovery = [];
+
+    private static readonly HashSet<string> BlockedAppNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+        "conhost", "conhost.exe", "wt", "wt.exe", "windowsterminal", "windowsterminal.exe",
+        "terminal", "windows terminal", "bash", "bash.exe", "wsl", "wsl.exe",
+        "regedit", "regedit.exe", "mmc", "mmc.exe", "taskmgr", "taskmgr.exe", "task manager",
+        "mshta", "mshta.exe", "wscript", "wscript.exe", "cscript", "cscript.exe",
+        "rundll32", "rundll32.exe", "msiexec", "msiexec.exe", "ssh", "ssh.exe",
+        "control", "control panel", "shutdown", "restart", "format", "diskpart"
+    };
 
     internal static IReadOnlySet<string> AppIds { get; } = new HashSet<string>(
         ["chrome", "brave", "edge", "firefox", "valorant", "riot_client", "spotify", "obs",
@@ -96,10 +111,20 @@ internal sealed class NativeApplicationCatalog
             "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
     ];
 
-    internal NativeApplicationCatalog(NativeSettingsStore settings)
+    internal NativeApplicationCatalog(NativeSettingsStore settings, IReadOnlyList<string>? extraStartMenuDirs = null)
     {
         _settings = settings;
+        _extraStartMenuDirs = extraStartMenuDirs ?? [];
         _settings.Changed += InvalidateDiscovery;
+    }
+
+    internal static bool IsBlockedAppName(string name)
+    {
+        var trimmed = name.Trim();
+        if (BlockedAppNames.Contains(trimmed))
+            return true;
+        var stem = Path.GetFileNameWithoutExtension(trimmed);
+        return BlockedAppNames.Contains(stem);
     }
 
     internal IReadOnlyList<NativeApplicationInfo> DiscoverInstalled(bool forceRefresh = false)
@@ -129,6 +154,128 @@ internal sealed class NativeApplicationCatalog
         if (definition is null)
             return null;
         return Resolve(definition);
+    }
+
+    internal ResolvedApplication? ResolveInstalledByName(string appName)
+    {
+        if (string.IsNullOrWhiteSpace(appName))
+            return null;
+        var trimmed = appName.Trim();
+        if (trimmed.Length > 64 || trimmed.Contains('/') || trimmed.Contains('\\') ||
+            trimmed.Contains(':') || trimmed.Contains("..", StringComparison.Ordinal))
+            return null;
+        if (IsBlockedAppName(trimmed))
+            return null;
+
+        // 1. Registry App Paths for <name>.exe
+        var exeName = trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? trimmed : trimmed + ".exe";
+        if (!exeName.Contains(' '))
+        {
+            var fromRegistry = FindAppPath(exeName);
+            if (fromRegistry is not null && !IsNetworkPath(fromRegistry) && !IsBlockedAppName(Path.GetFileName(fromRegistry)))
+            {
+                var def = new NativeApplicationDefinition(trimmed.ToLowerInvariant(), trimmed, Path.GetFileName(fromRegistry),
+                    Path.GetFileNameWithoutExtension(fromRegistry), []);
+                return new ResolvedApplication(def, fromRegistry, false, IsDynamic: true);
+            }
+        }
+
+        // 2. Common per-user install folders (e.g. Obsidian, Telegram, Notion, Slack)
+        var compact = trimmed.Replace(" ", "", StringComparison.Ordinal);
+        foreach (var root in new[] { Path.Combine(LocalAppData, "Programs"), LocalAppData })
+        {
+            foreach (var folderName in new[] { trimmed, compact })
+            {
+                var dir = Path.Combine(root, folderName);
+                if (!Directory.Exists(dir)) continue;
+                var candidate = Path.Combine(dir, folderName + ".exe");
+                if (File.Exists(candidate) && !IsNetworkPath(candidate) && !IsBlockedAppName(Path.GetFileName(candidate)))
+                {
+                    var def = new NativeApplicationDefinition(trimmed.ToLowerInvariant(), trimmed, Path.GetFileName(candidate),
+                        Path.GetFileNameWithoutExtension(candidate), []);
+                    return new ResolvedApplication(def, candidate, false, IsDynamic: true);
+                }
+            }
+        }
+
+        // 3. Start Menu shortcuts (.lnk)
+        var shortcutDirs = new List<string>(_extraStartMenuDirs);
+        if (_extraStartMenuDirs.Count == 0)
+        {
+            shortcutDirs.Add(Path.Combine(RoamingAppData, "Microsoft", "Windows", "Start Menu", "Programs"));
+            shortcutDirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "Microsoft", "Windows", "Start Menu", "Programs"));
+        }
+
+        string? exactMatch = null;
+        string? prefixMatch = null;
+        foreach (var dir in shortcutDirs)
+        {
+            if (!Directory.Exists(dir)) continue;
+            SearchShortcuts(dir, trimmed, 0, ref exactMatch, ref prefixMatch);
+            if (exactMatch is not null) break;
+        }
+        var shortcut = exactMatch ?? prefixMatch;
+        if (shortcut is not null && !IsNetworkPath(shortcut))
+        {
+            var displayName = Path.GetFileNameWithoutExtension(shortcut);
+            if (IsBlockedAppName(displayName))
+                return null;
+            var def = new NativeApplicationDefinition(trimmed.ToLowerInvariant(), displayName,
+                Path.GetFileName(shortcut), displayName, []);
+            return new ResolvedApplication(def, shortcut, false, LaunchViaShell: true, IsDynamic: true);
+        }
+
+        return null;
+    }
+
+    private static void SearchShortcuts(string directory, string target, int depth, ref string? exactMatch, ref string? prefixMatch)
+    {
+        if (depth > 4 || exactMatch is not null)
+            return;
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(directory, "*.lnk"))
+            {
+                var name = Path.GetFileNameWithoutExtension(file);
+                if (IsBlockedAppName(name)) continue;
+                if (string.Equals(name, target, StringComparison.OrdinalIgnoreCase))
+                {
+                    exactMatch = file;
+                    return;
+                }
+                if (prefixMatch is null &&
+                    (name.StartsWith(target + " ", StringComparison.OrdinalIgnoreCase) ||
+                     name.StartsWith(target + "-", StringComparison.OrdinalIgnoreCase)))
+                {
+                    prefixMatch = file;
+                }
+            }
+            foreach (var sub in Directory.EnumerateDirectories(directory))
+            {
+                SearchShortcuts(sub, target, depth + 1, ref exactMatch, ref prefixMatch);
+                if (exactMatch is not null) return;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static bool IsNetworkPath(string path) =>
+        path.StartsWith(@"\\", StringComparison.Ordinal);
+
+    private static bool IsProtocolRegistered(string scheme)
+    {
+        try
+        {
+            using var key = Registry.ClassesRoot.OpenSubKey(scheme);
+            return key is not null;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     internal void InvalidateDiscovery()
@@ -166,11 +313,16 @@ internal sealed class NativeApplicationCatalog
         foreach (var candidate in definition.Candidates)
         {
             if (File.Exists(candidate))
-                return new ResolvedApplication(definition, candidate, false);
+            {
+                var isAlias = candidate.Contains(@"\Microsoft\WindowsApps\", StringComparison.OrdinalIgnoreCase);
+                return new ResolvedApplication(definition, candidate, false, LaunchViaShell: isAlias);
+            }
         }
-        return definition.AppUserModelId is not null && IsPackagedAppInstalled(definition.AppUserModelId)
-            ? new ResolvedApplication(definition, null, true)
-            : null;
+        if (definition.AppUserModelId is not null && IsPackagedAppInstalled(definition.AppUserModelId))
+            return new ResolvedApplication(definition, null, true, LaunchViaShell: true);
+        if (definition.Id == "spotify" && IsProtocolRegistered("spotify"))
+            return new ResolvedApplication(definition, null, false, LaunchViaShell: true, ProtocolUri: "spotify:");
+        return null;
     }
 
     private static bool IsPackagedAppInstalled(string appUserModelId)

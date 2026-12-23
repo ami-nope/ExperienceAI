@@ -1,6 +1,9 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
 
 namespace ExperienceAI;
 
@@ -12,35 +15,140 @@ public partial class NativeActionHud : Window
     private const int WmMouseActivate = 0x0021;
     private const int MaNoActivate = 3;
 
+    private readonly DispatcherTimer _holdTimer;
+    private bool _animating;
+
     public event Action? CancelRequested;
 
     public NativeActionHud()
     {
         InitializeComponent();
+        _holdTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
+        _holdTimer.Tick += (_, _) =>
+        {
+            _holdTimer.Stop();
+            HideSmooth();
+        };
         SourceInitialized += (_, _) => ApplyNoActivateStyle();
         SizeChanged += (_, _) => PositionBottomRight();
     }
 
-    public void UpdateStatus(NativeActionStatus status)
+    public void UpdateStatus(NativeActionStatus status, bool immediateHide = false)
     {
         if (!Dispatcher.CheckAccess())
         {
-            _ = Dispatcher.BeginInvoke(() => UpdateStatus(status));
+            _ = Dispatcher.BeginInvoke(() => UpdateStatus(status, immediateHide));
             return;
         }
 
         if (!status.Active)
         {
-            Hide();
+            if (immediateHide)
+            {
+                _holdTimer.Stop();
+                StopMotion();
+                Hide();
+                return;
+            }
+            if (IsVisible)
+            {
+                _holdTimer.Stop();
+                _holdTimer.Start();
+            }
             return;
         }
 
+        _holdTimer.Stop();
         ActionText.Text = status.Action;
         TargetText.Text = status.Target;
         TargetText.Visibility = string.IsNullOrWhiteSpace(status.Target) ? Visibility.Collapsed : Visibility.Visible;
         PositionBottomRight();
+
         if (!IsVisible)
+        {
             Show();
+            StartMotion();
+        }
+        else
+        {
+            OuterFrame.BeginAnimation(OpacityProperty, null);
+            OuterFrame.Opacity = 1;
+            SlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+            SlideTransform.Y = 0;
+            if (!_animating)
+                StartMotion();
+        }
+    }
+
+    private void StartMotion()
+    {
+        Logo.IsOrchestrating = true;
+        if (!SystemParameters.ClientAreaAnimation)
+        {
+            OuterFrame.Opacity = 1;
+            SlideTransform.Y = 0;
+            _animating = false;
+            return;
+        }
+
+        _animating = true;
+        OuterFrame.BeginAnimation(OpacityProperty,
+            new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            });
+        SlideTransform.BeginAnimation(TranslateTransform.YProperty,
+            new DoubleAnimation(12, 0, TimeSpan.FromMilliseconds(220))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            });
+
+        var borderFlow = new DoubleAnimation(0, -2, TimeSpan.FromSeconds(2.8))
+        {
+            RepeatBehavior = RepeatBehavior.Forever
+        };
+        Timeline.SetDesiredFrameRate(borderFlow, 30);
+        BorderShift.BeginAnimation(TranslateTransform.XProperty, borderFlow);
+
+        var sweepFlow = new DoubleAnimation(-1, 2, TimeSpan.FromSeconds(1.8))
+        {
+            RepeatBehavior = RepeatBehavior.Forever
+        };
+        Timeline.SetDesiredFrameRate(sweepFlow, 30);
+        SweepShift.BeginAnimation(TranslateTransform.XProperty, sweepFlow);
+    }
+
+    private void HideSmooth()
+    {
+        if (!SystemParameters.ClientAreaAnimation)
+        {
+            StopMotion();
+            Hide();
+            return;
+        }
+
+        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(240))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        fade.Completed += (_, _) =>
+        {
+            if (!_holdTimer.IsEnabled && OuterFrame.Opacity <= 0.01)
+            {
+                StopMotion();
+                Hide();
+            }
+        };
+        OuterFrame.BeginAnimation(OpacityProperty, fade);
+    }
+
+    private void StopMotion()
+    {
+        _animating = false;
+        BorderShift.BeginAnimation(TranslateTransform.XProperty, null);
+        SweepShift.BeginAnimation(TranslateTransform.XProperty, null);
+        OuterFrame.BeginAnimation(OpacityProperty, null);
+        SlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
     }
 
     private void PositionBottomRight()
@@ -50,7 +158,11 @@ public partial class NativeActionHud : Window
         Top = Math.Max(area.Top + 8, area.Bottom - ActualHeight - 16);
     }
 
-    private void Cancel_Click(object sender, RoutedEventArgs e) => CancelRequested?.Invoke();
+    private void Cancel_Click(object sender, RoutedEventArgs e)
+    {
+        _holdTimer.Stop();
+        CancelRequested?.Invoke();
+    }
 
     private void ApplyNoActivateStyle()
     {

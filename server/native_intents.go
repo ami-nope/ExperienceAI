@@ -9,6 +9,8 @@ import (
 
 var nativeTypeIntent = regexp.MustCompile(`(?i)^type\s+(.+)$`)
 var nativeGenerateAndTypeIntent = regexp.MustCompile(`(?i)^generate\s+(.+?)\s+and\s+type(?:\s+(?:it|that|this))?(?:\s+out)?(?:\s+(?:in|into)\s+(?:the\s+)?([A-Za-z ]+))?[.!?]*$`)
+var nativeSpotifyPlayOpenIntent = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+spotify\s+and\s+play(?:\s+(.+))?$`)
+var nativeSpotifyPlayOnIntent = regexp.MustCompile(`(?i)^play\s+(.+?)\s+on\s+spotify$`)
 var nativeLaunchIntent = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?(.+)$`)
 var nativeFolderIntent = regexp.MustCompile(`(?i)^open\s+(?:my\s+|the\s+)?(desktop|documents|downloads|pictures|music|videos|configured)\s+folder$`)
 var nativeOpenDocIntent = regexp.MustCompile(`(?i)^open\s+document\s+(.+)$`)
@@ -143,14 +145,32 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 			return nativeCall("window_action", map[string]any{"operation": op, "app": app}), true
 		}
 	}
+	if matches := nativeSpotifyPlayOpenIntent.FindStringSubmatch(text); len(matches) == 2 {
+		query := strings.TrimSpace(matches[1])
+		args := map[string]any{}
+		if query != "" && len(query) <= 512 {
+			args["query"] = query
+		}
+		return nativeCall("spotify_play", args), true
+	}
+	if matches := nativeSpotifyPlayOnIntent.FindStringSubmatch(text); len(matches) == 2 {
+		query := strings.TrimSpace(matches[1])
+		if query != "" && len(query) <= 512 {
+			return nativeCall("spotify_play", map[string]any{"query": query}), true
+		}
+	}
 	if matches := nativeLaunchIntent.FindStringSubmatch(text); len(matches) == 2 {
-		target := strings.ToLower(strings.TrimSpace(matches[1]))
+		rawTarget := strings.TrimSpace(matches[1])
+		target := strings.ToLower(rawTarget)
 		if app, exists := nativeApplicationPhrases[target]; exists {
 			return nativeCall("launch_application", map[string]any{"app": app}), true
 		}
 		switch target {
 		case "google", "youtube", "twitch", "chatgpt":
 			return nativeCall("open_website", map[string]any{"target": target, "browser": "default"}), true
+		}
+		if !strings.Contains(target, " and ") && len(strings.Fields(rawTarget)) <= 3 && safeLaunchAppName(rawTarget) {
+			return nativeCall("launch_application", map[string]any{"app": rawTarget}), true
 		}
 	}
 	if matches := nativeSpotifySearchIntent.FindStringSubmatch(text); len(matches) == 2 {

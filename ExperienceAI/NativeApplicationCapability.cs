@@ -3,18 +3,105 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Windows.Automation;
 using Microsoft.Win32;
+using Windows.Media.Control;
 
 namespace ExperienceAI;
+
+internal interface ISpotifyPlaybackBackend
+{
+    Task<bool> TryStartSearchPlaybackAsync(nint spotifyHwnd, string query, CancellationToken cancellationToken);
+    Task<bool> TryResumeSpotifyAsync(CancellationToken cancellationToken);
+}
+
+internal sealed class Win32SpotifyPlaybackBackend : ISpotifyPlaybackBackend
+{
+    public async Task<bool> TryStartSearchPlaybackAsync(nint spotifyHwnd, string query, CancellationToken cancellationToken)
+    {
+        var deadline = Stopwatch.GetTimestamp() + (long)(2.5 * Stopwatch.Frequency);
+        while (Stopwatch.GetTimestamp() < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (spotifyHwnd != 0 && TryInvokeFirstPlayButton(spotifyHwnd))
+            {
+                await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+                return true;
+            }
+            await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+        }
+        return await TryResumeSpotifyAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<bool> TryResumeSpotifyAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            var session = manager.GetSessions().FirstOrDefault(s =>
+                s.SourceAppUserModelId.Contains("Spotify", StringComparison.OrdinalIgnoreCase));
+            if (session is null)
+                return false;
+            var status = session.GetPlaybackInfo().PlaybackStatus;
+            if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                return true;
+            return await session.TryPlayAsync();
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryInvokeFirstPlayButton(nint hwnd)
+    {
+        try
+        {
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root is null) return false;
+            var buttons = root.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            foreach (AutomationElement button in buttons)
+            {
+                var current = button.Current;
+                if (!current.IsEnabled) continue;
+                var name = current.Name?.Trim() ?? string.Empty;
+                if (name.Length == 0) continue;
+                if (name.Contains("Play/Pause", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("Play Queue", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("Now Playing", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("Pause", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (string.Equals(name, "Play", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("Play ", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (button.TryGetCurrentPattern(InvokePattern.Pattern, out var patternObj) &&
+                        patternObj is InvokePattern invoke)
+                    {
+                        invoke.Invoke();
+                        return true;
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
+        {
+        }
+        return false;
+    }
+}
 
 internal sealed class NativeApplicationCapability(
     NativeApplicationCatalog catalog,
     NativeSettingsStore settings,
     IProcessStarter processStarter,
     Func<string, CancellationToken, Task<bool>> approve,
-    NativeWindowManager? windowManager = null)
+    NativeWindowManager? windowManager = null,
+    ISpotifyPlaybackBackend? spotifyPlayback = null)
 {
     private readonly NativeWindowManager _windowManager = windowManager ?? new NativeWindowManager();
+    private readonly ISpotifyPlaybackBackend _spotifyPlayback = spotifyPlayback ?? new Win32SpotifyPlaybackBackend();
     private readonly bool _usesLiveProcessStarter = processStarter is SystemProcessStarter;
     private static readonly IReadOnlyDictionary<string, string> Websites =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -44,18 +131,21 @@ internal sealed class NativeApplicationCapability(
         if (error is not null)
             return error;
 
-        var shouldTrackWindow = process is not null || (application!.IsPackaged && _usesLiveProcessStarter);
+        var shouldTrackWindow = process is not null || ((application!.IsPackaged || application.LaunchViaShell) && _usesLiveProcessStarter);
         process?.Dispose();
         if (!shouldTrackWindow)
             return new CommandReply(command.Id, true, $"Windows accepted the launch request for {application!.Definition.DisplayName}.");
 
-        var activation = await _windowManager.WaitForAndFocusAppAsync(
-            application!.Definition.Id, TimeSpan.FromMilliseconds(2500), cancellationToken).ConfigureAwait(false);
+        var activation = application!.IsDynamic
+            ? await _windowManager.WaitForAndFocusTitleAsync(
+                application.Definition.DisplayName, TimeSpan.FromMilliseconds(2500), cancellationToken).ConfigureAwait(false)
+            : await _windowManager.WaitForAndFocusAppAsync(
+                application.Definition.Id, TimeSpan.FromMilliseconds(2500), cancellationToken).ConfigureAwait(false);
         var message = activation.Focused
             ? $"{application.Definition.DisplayName} launched and focused."
             : $"Windows accepted the launch request for {application.Definition.DisplayName}.";
         return new CommandReply(command.Id, true, message,
-            Json(new { app = application.Definition.Id, window_focused = activation.Focused }),
+            Json(new { app = application.Definition.Id, display_name = application.Definition.DisplayName, window_focused = activation.Focused }),
             WindowActivationMs: activation.ActivationMs);
     }
 
@@ -66,12 +156,15 @@ internal sealed class NativeApplicationCapability(
     {
         application = null;
         started = null;
-        if (string.IsNullOrWhiteSpace(command.App) || !NativeApplicationCatalog.AppIds.Contains(command.App))
-            return Failure(command, "app must name a supported application.", "invalid_application");
-        application = catalog.Resolve(command.App);
+        var rawApp = command.App?.Trim();
+        if (string.IsNullOrWhiteSpace(rawApp) || rawApp.Length > 64 || NativeApplicationCatalog.IsBlockedAppName(rawApp))
+            return Failure(command, "app must name a safe installed application.", "invalid_application");
+
+        application = NativeApplicationCatalog.AppIds.Contains(rawApp)
+            ? catalog.Resolve(rawApp)
+            : catalog.ResolveInstalledByName(rawApp);
         if (application is null)
-            return Failure(command, "The application is not installed or its configured executable is unavailable.",
-                "application_unavailable");
+            return Failure(command, $"{rawApp} is not installed on PC.", "application_unavailable");
         try
         {
             started = processStarter.Start(CreateStartInfo(application));
@@ -159,6 +252,64 @@ internal sealed class NativeApplicationCapability(
         {
             return Failure(command, "Windows could not open Spotify search: " + ex.Message, "spotify_unavailable");
         }
+    }
+
+    internal async Task<CommandReply> SpotifyPlayAsync(RemoteCommand command, CancellationToken cancellationToken)
+    {
+        var query = command.Query?.Trim() ?? string.Empty;
+        if (query.Length > 512)
+            return Failure(command, "query must contain at most 512 characters.", "invalid_search_query");
+
+        if (query.Length == 0)
+        {
+            var launch = await LaunchAsync(new RemoteCommand
+            {
+                Id = command.Id,
+                Command = "launch_application",
+                App = "spotify"
+            }, cancellationToken).ConfigureAwait(false);
+            if (!launch.Ok)
+                return Failure(command, "Spotify is not installed or unavailable on PC.", "spotify_unavailable");
+
+            var resumed = await _spotifyPlayback.TryResumeSpotifyAsync(cancellationToken).ConfigureAwait(false);
+            return new CommandReply(command.Id, true,
+                resumed ? "Playing on Spotify." : "Spotify opened; press play if needed.",
+                Json(new { playing = resumed }),
+                WindowActivationMs: launch.WindowActivationMs);
+        }
+
+        try
+        {
+            var uri = "spotify:search:" + Uri.EscapeDataString(query);
+            using var started = processStarter.Start(new ProcessStartInfo(uri) { UseShellExecute = true });
+        }
+        catch (Win32Exception)
+        {
+            return Failure(command, "Spotify is not installed or URI unregistered.", "spotify_unavailable");
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Failure(command, "Windows could not open Spotify: " + ex.Message, "spotify_unavailable");
+        }
+
+        long? activationMs = null;
+        nint spotifyHwnd = 0;
+        if (_usesLiveProcessStarter)
+        {
+            var activation = await _windowManager.WaitForAndFocusAppAsync(
+                "spotify", TimeSpan.FromMilliseconds(4000), cancellationToken).ConfigureAwait(false);
+            activationMs = activation.ActivationMs;
+            spotifyHwnd = activation.Window?.Root.Handle ?? 0;
+        }
+
+        var playing = await _spotifyPlayback.TryStartSearchPlaybackAsync(spotifyHwnd, query, cancellationToken)
+            .ConfigureAwait(false);
+        var message = playing
+            ? $"Playing {query} on Spotify."
+            : $"Opened Spotify search for {query}.";
+        return new CommandReply(command.Id, true, message,
+            Json(new { query, playing }),
+            WindowActivationMs: activationMs);
     }
 
     internal CommandReply OpenFolder(RemoteCommand command)
@@ -368,6 +519,9 @@ internal sealed class NativeApplicationCapability(
 
     private static ProcessStartInfo CreateStartInfo(ResolvedApplication application)
     {
+        if (!string.IsNullOrWhiteSpace(application.ProtocolUri))
+            return new ProcessStartInfo(application.ProtocolUri) { UseShellExecute = true };
+
         if (application.IsPackaged)
         {
             var packageInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "explorer.exe"))
@@ -380,12 +534,15 @@ internal sealed class NativeApplicationCapability(
 
         var executable = application.ExecutablePath
             ?? throw new FileNotFoundException("No executable is configured for this application.");
+        var useShell = application.LaunchViaShell ||
+                       executable.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ||
+                       executable.Contains(@"\Microsoft\WindowsApps\", StringComparison.OrdinalIgnoreCase);
         var startInfo = new ProcessStartInfo(executable)
         {
-            UseShellExecute = false,
-            WorkingDirectory = Path.GetDirectoryName(executable) ?? Environment.SystemDirectory
+            UseShellExecute = useShell,
+            WorkingDirectory = useShell ? string.Empty : (Path.GetDirectoryName(executable) ?? Environment.SystemDirectory)
         };
-        if (application.Definition.Arguments is not null)
+        if (!useShell && application.Definition.Arguments is not null)
             foreach (var argument in application.Definition.Arguments)
                 startInfo.ArgumentList.Add(argument);
         return startInfo;

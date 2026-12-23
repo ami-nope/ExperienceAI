@@ -18,14 +18,15 @@ internal sealed class NativeCapabilityRegistry
         Func<string, CancellationToken, Task<bool>> approve,
         IProcessStarter? processStarter = null,
         IWindowBackend? windowBackend = null,
-        IFocusedInputBackend? inputBackend = null)
+        IFocusedInputBackend? inputBackend = null,
+        ISpotifyPlaybackBackend? spotifyPlayback = null)
     {
         _settings = settings;
         _windows = new NativeWindowManager(windowBackend);
         _textInput = new NativeTextInputCapability(_windows, inputBackend);
         var starter = processStarter ?? new SystemProcessStarter();
         var catalog = new NativeApplicationCatalog(settings);
-        _applications = new NativeApplicationCapability(catalog, settings, starter, approve, _windows);
+        _applications = new NativeApplicationCapability(catalog, settings, starter, approve, _windows, spotifyPlayback);
         _audio = new NativeAudioCapability(approve);
         _documents = new NativeDocumentCapability(settings, starter);
         _system = new NativeSystemCapabilities(approve);
@@ -47,6 +48,7 @@ internal sealed class NativeCapabilityRegistry
             "search_web" => Wrap(_applications.SearchWebAsync(command, cancellationToken)),
             "open_website" => Wrap(_applications.OpenWebsiteAsync(command, cancellationToken)),
             "spotify_search" => Task.FromResult<CommandReply?>(_applications.SpotifySearch(command)),
+            "spotify_play" => Wrap(_applications.SpotifyPlayAsync(command, cancellationToken)),
             "open_folder" => Wrap(_applications.OpenFolderAsync(command, cancellationToken)),
             "list_audio_devices" => Task.FromResult<CommandReply?>(_audio.ListDevices(command)),
             "audio_control" => Wrap(_audio.ControlAsync(command, cancellationToken)),

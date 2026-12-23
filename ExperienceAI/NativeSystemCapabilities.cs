@@ -28,7 +28,7 @@ internal sealed class NativeSystemCapabilities
         {
             if (!GetSystemTimes(out var idleBefore, out var kernelBefore, out var userBefore))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(150, cancellationToken).ConfigureAwait(false);
             if (!GetSystemTimes(out var idleAfter, out var kernelAfter, out var userAfter))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             cancellationToken.ThrowIfCancellationRequested();
@@ -49,20 +49,32 @@ internal sealed class NativeSystemCapabilities
             var idle = FileTimeValue(idleAfter) - FileTimeValue(idleBefore);
             var total = (FileTimeValue(kernelAfter) - FileTimeValue(kernelBefore)) +
                 (FileTimeValue(userAfter) - FileTimeValue(userBefore));
-            var cpuPercent = total == 0 ? (double?)null : Math.Round(100d * (1d - (double)idle / total), 1);
+            var cpuPercent = total == 0
+                ? (double?)null
+                : Math.Clamp(Math.Round(100d * (1d - (double)idle / total), 1), 0.0, 100.0);
             var batteryPercent = power.BatteryLifePercent == 255 ? (byte?)null : power.BatteryLifePercent;
             var batteryStatus = GetBatteryStatus(power);
             var batterySeconds = power.BatteryLifeTime == uint.MaxValue ? (uint?)null : power.BatteryLifeTime;
+            var usedBytes = memory.TotalPhysical >= memory.AvailablePhysical
+                ? memory.TotalPhysical - memory.AvailablePhysical
+                : 0UL;
             var memoryUsedPercent = memory.TotalPhysical == 0
                 ? (double?)null
-                : Math.Round(100d * (memory.TotalPhysical - memory.AvailablePhysical) / memory.TotalPhysical, 1);
+                : Math.Round(100d * usedBytes / memory.TotalPhysical, 1);
+            var memUsedDisplay = FormatBytes(usedBytes);
+            var memAvailDisplay = FormatBytes(memory.AvailablePhysical);
+            var memTotalDisplay = FormatBytes(memory.TotalPhysical);
             var data = new
             {
                 os_version = Environment.OSVersion.Version.ToString(),
                 cpu_percent = cpuPercent,
                 memory_total_bytes = memory.TotalPhysical,
                 memory_available_bytes = memory.AvailablePhysical,
+                memory_used_bytes = usedBytes,
                 memory_used_percent = memoryUsedPercent,
+                memory_used_display = memUsedDisplay,
+                memory_available_display = memAvailDisplay,
+                memory_total_display = memTotalDisplay,
                 gpu_adapters = adapters,
                 gpu_status = adapters.Length == 0 ? "unsupported" : "available",
                 battery_percent = batteryPercent,
@@ -72,7 +84,22 @@ internal sealed class NativeSystemCapabilities
                 drives,
                 network_interfaces = networks
             };
-            return new CommandReply(command.Id, true, "System status collected.", Json(data));
+            var parts = new List<string>
+            {
+                cpuPercent.HasValue ? $"CPU {cpuPercent.Value:0.#}%" : "CPU unavailable",
+                memoryUsedPercent.HasValue
+                    ? $"RAM {memUsedDisplay} / {memTotalDisplay} ({memoryUsedPercent.Value:0.#}%)"
+                    : $"RAM {memUsedDisplay} / {memTotalDisplay}"
+            };
+            if (batteryPercent.HasValue && batteryStatus != "no_battery")
+                parts.Add($"Battery {batteryPercent.Value}% ({batteryStatus})");
+            if (drives.Length > 0)
+            {
+                var first = drives[0];
+                parts.Add($"{first.name.TrimEnd('\\')} {first.free_display} free");
+            }
+            var summary = string.Join(", ", parts) + ".";
+            return new CommandReply(command.Id, true, summary, Json(data));
         }
         catch (OperationCanceledException)
         {
@@ -165,9 +192,35 @@ internal sealed class NativeSystemCapabilities
         return "discharging";
     }
 
-    private static object[] GetDrives()
+    internal static string FormatBytes(ulong bytes)
     {
-        var result = new List<object>();
+        const double GiB = 1024.0 * 1024.0 * 1024.0;
+        const double MiB = 1024.0 * 1024.0;
+        if (bytes >= (ulong)GiB)
+            return $"{bytes / GiB:0.#} GB";
+        if (bytes >= (ulong)MiB)
+            return $"{bytes / MiB:0} MB";
+        return $"{Math.Max(1.0, bytes / 1024.0):0} KB";
+    }
+
+    internal static string FormatBytes(long bytes) =>
+        bytes <= 0 ? "0 KB" : FormatBytes((ulong)bytes);
+
+    private sealed record DriveSummary(
+        string name,
+        string label,
+        string format,
+        long total_bytes,
+        long free_bytes,
+        long used_bytes,
+        string total_display,
+        string free_display,
+        string used_display,
+        double used_percent);
+
+    private static DriveSummary[] GetDrives()
+    {
+        var result = new List<DriveSummary>();
         foreach (var drive in DriveInfo.GetDrives())
         {
             try
@@ -176,16 +229,19 @@ internal sealed class NativeSystemCapabilities
                     continue;
                 var total = drive.TotalSize;
                 var free = drive.AvailableFreeSpace;
-                var usedPercent = total <= 0 ? 0.0 : Math.Round(100d * (total - free) / total, 1);
-                result.Add(new
-                {
-                    name = drive.Name,
-                    label = drive.VolumeLabel,
-                    format = drive.DriveFormat,
-                    total_bytes = total,
-                    free_bytes = free,
-                    used_percent = usedPercent
-                });
+                var used = total >= free ? total - free : 0L;
+                var usedPercent = total <= 0 ? 0.0 : Math.Round(100d * used / total, 1);
+                result.Add(new DriveSummary(
+                    drive.Name,
+                    drive.VolumeLabel,
+                    drive.DriveFormat,
+                    total,
+                    free,
+                    used,
+                    FormatBytes(total),
+                    FormatBytes(free),
+                    FormatBytes(used),
+                    usedPercent));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

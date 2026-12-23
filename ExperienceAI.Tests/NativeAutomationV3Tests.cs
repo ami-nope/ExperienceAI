@@ -265,9 +265,155 @@ public sealed class NativeAutomationV3Tests
         Assert.True(reply.Ok, reply.Message);
         var data = reply.Data!.Value;
         Assert.True(data.TryGetProperty("memory_used_percent", out _));
+        Assert.True(data.TryGetProperty("memory_total_bytes", out var memTotal));
+        Assert.True(memTotal.GetUInt64() > 0);
+        Assert.True(data.TryGetProperty("memory_used_display", out var memUsed));
+        Assert.True(data.TryGetProperty("memory_total_display", out var memTotalDisplay));
+        Assert.Matches("(MB|GB)$", memUsed.GetString()!);
+        Assert.Matches("(MB|GB)$", memTotalDisplay.GetString()!);
+        Assert.Contains("CPU", reply.Message);
+        Assert.Contains("RAM", reply.Message);
         Assert.True(data.TryGetProperty("battery_status", out _));
         Assert.True(data.TryGetProperty("drives", out var drives));
         Assert.Equal(JsonValueKind.Array, drives.ValueKind);
+
+        Assert.Equal("512 KB", NativeSystemCapabilities.FormatBytes(512UL * 1024));
+        Assert.Equal("256 MB", NativeSystemCapabilities.FormatBytes(256UL * 1024 * 1024));
+        Assert.Equal("16 GB", NativeSystemCapabilities.FormatBytes(16UL * 1024 * 1024 * 1024));
+        Assert.Equal("7.5 GB", NativeSystemCapabilities.FormatBytes((ulong)(7.5 * 1024 * 1024 * 1024)));
+    }
+
+    [Fact]
+    public async Task SpotifyPlayOpensSearchAndInvokesPlaybackBackend()
+    {
+        var root = Directory.CreateTempSubdirectory("ExperienceAI-v3-spotify-");
+        try
+        {
+            var settings = new NativeSettingsStore(root.FullName);
+            var catalog = new NativeApplicationCatalog(settings);
+            var starter = new RecordingProcessStarter();
+            var playback = new FakeSpotifyPlaybackBackend { SearchStarted = true, ResumeStarted = true };
+            var capability = new NativeApplicationCapability(
+                catalog, settings, starter, (_, _) => Task.FromResult(false),
+                new NativeWindowManager(new FakeWindowBackend([], new WindowBounds(0, 0, 1920, 1080))),
+                playback);
+
+            var reply = await capability.SpotifyPlayAsync(new RemoteCommand
+            {
+                Id = "sp-1", Command = "spotify_play", Query = "blinding lights"
+            }, CancellationToken.None);
+
+            Assert.True(reply.Ok, reply.Message);
+            Assert.Equal("spotify:search:blinding%20lights", starter.LastFileName);
+            Assert.True(starter.LastUseShellExecute);
+            Assert.Equal("blinding lights", playback.LastQuery);
+            Assert.True(reply.Data!.Value.GetProperty("playing").GetBoolean());
+
+            var failingCap = new NativeApplicationCapability(
+                catalog, settings, new FailingWin32Starter(), (_, _) => Task.FromResult(false),
+                new NativeWindowManager(new FakeWindowBackend([], new WindowBounds(0, 0, 1920, 1080))),
+                playback);
+            var unavailable = await failingCap.SpotifyPlayAsync(new RemoteCommand
+            {
+                Id = "sp-fail", Command = "spotify_play", Query = "starboy"
+            }, CancellationToken.None);
+            Assert.False(unavailable.Ok);
+            Assert.Equal("spotify_unavailable", unavailable.ErrorCode);
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task DynamicAppDiscoveryResolvesStartMenuShortcutBlocksShellAndReportsMissingApps()
+    {
+        var root = Directory.CreateTempSubdirectory("ExperienceAI-v3-apps-");
+        try
+        {
+            var startMenu = Path.Combine(root.FullName, "StartMenu");
+            Directory.CreateDirectory(startMenu);
+            var obsidianShortcut = Path.Combine(startMenu, "Obsidian.lnk");
+            File.WriteAllText(obsidianShortcut, "stub");
+
+            var settings = new NativeSettingsStore(root.FullName);
+            var catalog = new NativeApplicationCatalog(settings, [startMenu]);
+            var resolved = catalog.ResolveInstalledByName("obsidian");
+            Assert.NotNull(resolved);
+            Assert.Equal(obsidianShortcut, resolved!.ExecutablePath);
+            Assert.True(resolved.LaunchViaShell);
+
+            Assert.Null(catalog.ResolveInstalledByName("powershell"));
+            Assert.Null(catalog.ResolveInstalledByName("cmd"));
+
+            var starter = new RecordingProcessStarter();
+            var capability = new NativeApplicationCapability(
+                catalog, settings, starter, (_, _) => Task.FromResult(false),
+                new NativeWindowManager(new FakeWindowBackend([], new WindowBounds(0, 0, 1920, 1080))));
+
+            var launched = await capability.LaunchAsync(new RemoteCommand
+            {
+                Id = "app-obs", Command = "launch_application", App = "obsidian"
+            }, CancellationToken.None);
+            Assert.True(launched.Ok, launched.Message);
+            Assert.Equal(obsidianShortcut, starter.LastFileName);
+            Assert.True(starter.LastUseShellExecute);
+
+            var missing = await capability.LaunchAsync(new RemoteCommand
+            {
+                Id = "app-missing", Command = "launch_application", App = "NonExistentAppXYZ123"
+            }, CancellationToken.None);
+            Assert.False(missing.Ok);
+            Assert.Equal("application_unavailable", missing.ErrorCode);
+            Assert.Contains("not installed", missing.Message, StringComparison.OrdinalIgnoreCase);
+
+            var blocked = await capability.LaunchAsync(new RemoteCommand
+            {
+                Id = "app-blocked", Command = "launch_application", App = "powershell"
+            }, CancellationToken.None);
+            Assert.False(blocked.Ok);
+            Assert.Equal("invalid_application", blocked.ErrorCode);
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    private sealed class RecordingProcessStarter : IProcessStarter
+    {
+        public string? LastFileName { get; private set; }
+        public bool LastUseShellExecute { get; private set; }
+
+        public System.Diagnostics.Process? Start(System.Diagnostics.ProcessStartInfo startInfo)
+        {
+            LastFileName = startInfo.FileName;
+            LastUseShellExecute = startInfo.UseShellExecute;
+            return null;
+        }
+    }
+
+    private sealed class FailingWin32Starter : IProcessStarter
+    {
+        public System.Diagnostics.Process? Start(System.Diagnostics.ProcessStartInfo startInfo) =>
+            throw new System.ComponentModel.Win32Exception("URI not registered");
+    }
+
+    private sealed class FakeSpotifyPlaybackBackend : ISpotifyPlaybackBackend
+    {
+        public bool SearchStarted { get; set; }
+        public bool ResumeStarted { get; set; }
+        public string? LastQuery { get; private set; }
+
+        public Task<bool> TryStartSearchPlaybackAsync(nint spotifyHwnd, string query, CancellationToken cancellationToken)
+        {
+            LastQuery = query;
+            return Task.FromResult(SearchStarted);
+        }
+
+        public Task<bool> TryResumeSpotifyAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(ResumeStarted);
     }
 
     [Fact]

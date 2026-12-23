@@ -29,7 +29,44 @@ const commandTimeout = 15 * time.Second
 const visualCommandTimeout = 2 * time.Minute
 
 var deviceIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+var safeAppNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
 var approvedApps = map[string]bool{"notepad": true, "calculator": true}
+var blockedLaunchApps = map[string]bool{
+	"cmd": true, "cmd.exe": true,
+	"powershell": true, "powershell.exe": true,
+	"pwsh": true, "pwsh.exe": true,
+	"terminal": true, "windows terminal": true, "windowsterminal": true, "windowsterminal.exe": true,
+	"wt": true, "wt.exe": true,
+	"conhost": true, "conhost.exe": true,
+	"bash": true, "bash.exe": true,
+	"wsl": true, "wsl.exe": true,
+	"regedit": true, "regedit.exe": true,
+	"mmc": true, "mmc.exe": true,
+	"taskmgr": true, "taskmgr.exe": true, "task manager": true,
+	"mshta": true, "mshta.exe": true,
+	"wscript": true, "wscript.exe": true,
+	"cscript": true, "cscript.exe": true,
+	"rundll32": true, "rundll32.exe": true,
+	"msiexec": true, "msiexec.exe": true,
+	"ssh": true, "ssh.exe": true,
+	"control": true, "control panel": true,
+	"shutdown": true, "restart": true, "format": true, "diskpart": true,
+}
+
+func safeLaunchAppName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || len(trimmed) > 64 {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if blockedLaunchApps[lower] {
+		return false
+	}
+	if nativeApps[lower] {
+		return true
+	}
+	return safeAppNamePattern.MatchString(trimmed)
+}
 var nativeApps = map[string]bool{
 	"chrome": true, "brave": true, "edge": true, "firefox": true, "valorant": true,
 	"riot_client": true, "spotify": true, "obs": true, "discord": true, "vscode": true,
@@ -687,7 +724,7 @@ func validCommand(requested command) bool {
 		return requested.App == "" && requested.Operation == "" && requested.URL == "" &&
 			requested.Query == "" && requested.Title == "" && requested.Content == ""
 	case "launch_application":
-		return nativeApps[strings.ToLower(requested.App)]
+		return safeLaunchAppName(requested.App)
 	case "manage_application":
 		return nativeApps[strings.ToLower(requested.App)] &&
 			oneOf(strings.ToLower(requested.Operation), "focus", "restore", "minimize", "minimise", "maximize", "close")
@@ -778,6 +815,8 @@ func validCommand(requested command) bool {
 			oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox")
 	case "spotify_search":
 		return strings.TrimSpace(requested.Query) != "" && len(requested.Query) <= 512
+	case "spotify_play":
+		return len(requested.Query) <= 512
 	case "audio_control":
 		op := strings.ToLower(requested.Operation)
 		if !oneOf(strings.ToLower(requested.Target), "speakers", "microphone") ||

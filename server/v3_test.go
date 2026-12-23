@@ -387,3 +387,97 @@ func TestV3LatencyBreakdownLoggingPreservesSiriResponseSchema(t *testing.T) {
 		t.Fatalf("unexpected siri latency log record: %#v", record)
 	}
 }
+
+func TestV3ExecuteFunctionCallForwardsDataPayload(t *testing.T) {
+	outcome := executeFunctionCall(
+		context.Background(),
+		testDeviceID,
+		nativeCall("get_status", map[string]any{}),
+		func(context.Context, string, command) (commandReply, bool, error) {
+			return commandReply{
+				OK:      true,
+				Message: "CPU 12.5%, RAM 8.2 GB / 16 GB (51.3%).",
+				Data:    json.RawMessage(`{"cpu_percent":12.5,"memory_used_display":"8.2 GB","memory_total_display":"16 GB"}`),
+			}, true, nil
+		},
+	)
+	data, ok := outcome.result["data"].(map[string]any)
+	if !ok || data["memory_used_display"] != "8.2 GB" || data["cpu_percent"] != 12.5 {
+		t.Fatalf("reply.Data was not forwarded to Gemini functionResponse: %#v", outcome.result)
+	}
+}
+
+func TestV3SpotifyPlayAndDynamicAppLaunchRouting(t *testing.T) {
+	tests := []struct {
+		msg  string
+		want string
+		key  string
+		val  string
+	}{
+		{"open spotify and play blinding lights", "spotify_play", "query", "blinding lights"},
+		{"play starboy on spotify", "spotify_play", "query", "starboy"},
+		{"open spotify and play", "spotify_play", "", ""},
+		{"open obsidian", "launch_application", "app", "obsidian"},
+	}
+	for _, tc := range tests {
+		call, ok := deterministicNativeIntent(tc.msg)
+		if !ok || call.Name != tc.want {
+			t.Fatalf("%q: got call=%q ok=%t want=%q", tc.msg, call.Name, ok, tc.want)
+		}
+		if tc.key != "" {
+			var got string
+			if err := json.Unmarshal(call.Args[tc.key], &got); err != nil || got != tc.val {
+				t.Fatalf("%q arg %s=%q err=%v want=%q", tc.msg, tc.key, got, err, tc.val)
+			}
+		}
+	}
+
+	for _, blocked := range []string{"open powershell", "open cmd", "open regedit"} {
+		if call, ok := deterministicNativeIntent(blocked); ok {
+			t.Fatalf("blocked app %q should not route deterministically: %#v", blocked, call)
+		}
+		if safeLaunchAppName(strings.TrimPrefix(blocked, "open ")) {
+			t.Fatalf("blocked app %q passed safeLaunchAppName", blocked)
+		}
+	}
+}
+
+func TestV3SiriDoesNotClaimSuccessWhenOnlyReadOnlyToolRan(t *testing.T) {
+	var calls, persCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if strings.Contains(request.URL.Path, "/models/gemini-personality:") {
+			persCalls.Add(1)
+			writeGeminiText(response, "Obsidian is ready, go touch grass.")
+			return
+		}
+		if calls.Add(1) == 1 {
+			_, _ = response.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"list_applications","args":{},"id":"list-1"}}]}}]}`))
+			return
+		}
+		writeGeminiText(response, "Obsidian is ready!")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.model = "gemini-exec"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b, server := newSiriHarness(t, cfg.apiKey)
+	b.ai = newGeminiClient(cfg)
+	b.aiConfig = cfg
+	b.siriPersonality.model = "gemini-personality"
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: true, Message: "Supported installed applications listed.", Data: json.RawMessage(`[]`)}, true, nil
+	}
+
+	resp := postSiri(server, b.siriToken, `{"message":"Please open obsidian for me.","request_id":"req-obsidian-readonly"}`)
+	var result siriResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != http.StatusOK || result.OK || persCalls.Load() != 0 ||
+		len(strings.Fields(result.Reply)) > siriPersonalityMaxWords {
+		t.Fatalf("Siri falsely confirmed a read-only discovery for an open command: status=%d res=%#v pers=%d",
+			resp.Code, result, persCalls.Load())
+	}
+}

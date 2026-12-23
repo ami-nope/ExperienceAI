@@ -892,8 +892,8 @@ func nativeGeminiTools() []geminiToolSet {
 			Parameters: objectSchema(map[string]any{
 				"refresh": map[string]any{"type": "BOOLEAN", "description": "Optional flag to bypass the discovery cache."},
 			})},
-		{Name: "launch_application", Description: "Launch an installed application from the fixed ExperienceAI registry and wait to focus its window.",
-			Parameters: objectSchema(map[string]any{"app": stringSchema("Allowlisted application ID.", apps...)}, "app")},
+		{Name: "launch_application", Description: "Launch an installed application by allowlisted ID or safe installed display name (e.g., obsidian, steam, telegram) and focus its window.",
+			Parameters: objectSchema(map[string]any{"app": stringSchema("Allowlisted app ID or safe installed application name (1-64 chars).")}, "app")},
 		{Name: "manage_application", Description: "Focus, restore, minimize, maximize, or gracefully close a permitted application.",
 			Parameters: objectSchema(map[string]any{
 				"app":       stringSchema("Allowlisted application ID.", apps...),
@@ -947,6 +947,10 @@ func nativeGeminiTools() []geminiToolSet {
 			Parameters: objectSchema(map[string]any{
 				"query": stringSchema("Search phrase, up to 512 characters."),
 			}, "query")},
+		{Name: "spotify_play", Description: "Open Spotify and play a requested song, artist, or playlist (or resume playback if query is omitted).",
+			Parameters: objectSchema(map[string]any{
+				"query": stringSchema("Optional song, artist, or playlist to play, up to 512 characters."),
+			})},
 		{Name: "list_audio_devices", Description: "List active speaker and microphone endpoints so a later audio command can target one.",
 			Parameters: objectSchema(map[string]any{})},
 		{Name: "audio_control", Description: "Read or change volume/mute on the default or explicitly selected audio endpoint.",
@@ -1299,6 +1303,12 @@ func executeFunctionCall(ctx context.Context, deviceID string, call geminiFuncti
 		outcome.action.Outcome = "failed"
 	}
 	outcome.result = map[string]any{"ok": reply.OK, "message": outcome.action.Result}
+	if len(reply.Data) > 0 && len(reply.Data) <= 4096 {
+		var parsed any
+		if json.Unmarshal(reply.Data, &parsed) == nil {
+			outcome.result["data"] = parsed
+		}
+	}
 	return outcome
 }
 
@@ -1394,9 +1404,12 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 		if err := validateKeys([]string{"app"}); err != nil {
 			return command{}, args, err
 		}
-		app, err := stringValue("app", mapKeys(nativeApps)...)
-		if err != nil {
-			return command{}, args, errors.New("app must be an application ID from the allowlist")
+		app, err := readString("app")
+		if err != nil || !safeLaunchAppName(app) {
+			return command{}, args, errors.New("app must be a safe installed application name")
+		}
+		if nativeApps[strings.ToLower(app)] {
+			app = strings.ToLower(app)
 		}
 		return command{Command: call.Name, App: app}, args, nil
 	case "manage_application":
@@ -1646,6 +1659,19 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			return command{}, args, errors.New("query must contain 1-512 characters")
 		}
 		return command{Command: call.Name, Query: query}, args, nil
+	case "spotify_play":
+		if err := validateKeys(nil, "query"); err != nil {
+			return command{}, args, err
+		}
+		requested := command{Command: call.Name}
+		if _, exists := call.Args["query"]; exists {
+			query, err := readString("query")
+			if err != nil || len(query) > 512 {
+				return command{}, args, errors.New("query must contain at most 512 characters")
+			}
+			requested.Query = query
+		}
+		return requested, args, nil
 	case "audio_control":
 		if err := validateKeys([]string{"target", "operation"}, "value", "endpoint_id"); err != nil {
 			return command{}, args, err
@@ -1836,6 +1862,37 @@ func hasUnconfirmedAction(actions []chatAction) bool {
 	return false
 }
 
+func isReadOnlyActionName(name string) bool {
+	switch strings.ToLower(name) {
+	case "ping", "get_status", "list_applications", "list_audio_devices", "list_routines":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasExecutedMutatingAction(actions []chatAction) bool {
+	for _, action := range actions {
+		if action.OK != nil && *action.OK &&
+			(action.Outcome == "executed" || action.Outcome == "deduplicated") &&
+			!isReadOnlyActionName(action.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func requestsMutatingAction(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	if strings.HasPrefix(lower, "list ") || strings.HasPrefix(lower, "show ") ||
+		strings.HasPrefix(lower, "check ") || strings.HasPrefix(lower, "get ") ||
+		strings.HasPrefix(lower, "what ") || strings.HasPrefix(lower, "how ") ||
+		strings.HasPrefix(lower, "is ") || strings.HasPrefix(lower, "explain ") {
+		return false
+	}
+	return approvedAppIntentPattern.MatchString(lower) || directDesktopActionPattern.MatchString(lower)
+}
+
 func requestsSupportedAction(message string) bool {
 	message = strings.ToLower(message)
 	return approvedAppIntentPattern.MatchString(message) ||
@@ -1860,7 +1917,7 @@ func canonicalActionNames(actions []chatAction) string {
 		switch name {
 		case "ping", "get_status", "launch_approved_app", "list_applications", "launch_application",
 			"manage_application", "window_action", "type_text", "keyboard_shortcut", "browser_action",
-			"open_url", "search_web", "open_website", "spotify_search",
+			"open_url", "search_web", "open_website", "spotify_search", "spotify_play",
 			"list_audio_devices", "audio_control", "media_control", "display_action",
 			"create_document", "document_action", "open_folder", "list_routines", "run_routine",
 			"execute_action_plan", "power_action":

@@ -21,6 +21,8 @@ public partial class MainWindow : Window
     private readonly ActivityLogger _activityLogger = new();
     private readonly TaskBorder _taskBorder = new();
     private readonly NativeActionHud _actionHud = new();
+    private readonly DispatcherTimer _borderHoldTimer;
+    private bool _nativeActionActive;
     private readonly RestrictedCommandDispatcher _dispatcher;
     private readonly VisualAutopilotGate _visualGate = new();
     private readonly ManualInputMonitor _manualInputMonitor;
@@ -57,11 +59,30 @@ public partial class MainWindow : Window
         _manualInputMonitor = new ManualInputMonitor(_visualGate, () => IsActive, LogActivity);
         DeviceNameText.Text = $"{Environment.MachineName} · {_deviceId[..8]}";
         DeviceNameText.ToolTip = _deviceId;
+        _borderHoldTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
+        _borderHoldTimer.Tick += (_, _) =>
+        {
+            _borderHoldTimer.Stop();
+            if (!_nativeActionActive && _activeTask is null)
+                UpdateTaskBorder();
+        };
         _dispatcher = new RestrictedCommandDispatcher(
             _visualGate, RequestSensitiveApprovalAsync, LogActivity, _nativeSettings);
         _dispatcher.NativeActionChanged += status => Dispatcher.BeginInvoke(() =>
         {
+            _nativeActionActive = status.Active;
             _actionHud.UpdateStatus(status);
+            if (status.Active)
+            {
+                _borderHoldTimer.Stop();
+                if (_activeTask is null)
+                    _taskBorder.Show(TaskBorder.Mode.Orchestrating);
+            }
+            else if (_activeTask is null)
+            {
+                _borderHoldTimer.Stop();
+                _borderHoldTimer.Start();
+            }
             if (_activeTask is null)
             {
                 TaskStateText.Text = status.Active ? status.Action : "No active task";
@@ -71,6 +92,10 @@ public partial class MainWindow : Window
         });
         _actionHud.CancelRequested += () =>
         {
+            _borderHoldTimer.Stop();
+            _nativeActionActive = false;
+            _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty), immediateHide: true);
+            UpdateTaskBorder();
             if (_dispatcher.CancelActiveNativeAction())
                 LogActivity("Active native action cancelled from feedback overlay.");
         };
@@ -354,8 +379,11 @@ public partial class MainWindow : Window
         _diagnostics?.Reset();
         var wasEnabled = _visualGate.IsEnabled;
         _visualGate.EmergencyStop();
+        _borderHoldTimer.Stop();
+        _nativeActionActive = false;
         _dispatcher.CancelActiveNativeAction();
-        _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty));
+        _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty), immediateHide: true);
+        _taskBorder.Show(TaskBorder.Mode.Off);
         ResolveSensitiveApproval(false);
         if (_session is not null && !_session.IsCancellationRequested)
         {

@@ -375,7 +375,8 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		return res
 	}
 	unconfirmed := hasUnconfirmedAction(run.actions) ||
-		(len(run.actions) == 0 && run.usage.ToolCallCount == 0 && requestsSupportedAction(message))
+		(len(run.actions) == 0 && run.usage.ToolCallCount == 0 && requestsSupportedAction(message)) ||
+		(requestsMutatingAction(message) && !hasExecutedMutatingAction(run.actions))
 	if unconfirmed {
 		res := siriResponse{
 			OK:        false,

@@ -165,7 +165,8 @@ public sealed class RestrictedCommandDispatcher
         NativeSettingsStore? nativeSettings,
         IProcessStarter? processStarter = null,
         IWindowBackend? windowBackend = null,
-        IFocusedInputBackend? inputBackend = null)
+        IFocusedInputBackend? inputBackend = null,
+        ISpotifyPlaybackBackend? spotifyPlayback = null)
     {
         _visualGate = visualGate ?? new VisualAutopilotGate();
         _log = log ?? (_ => { });
@@ -179,7 +180,8 @@ public sealed class RestrictedCommandDispatcher
             localApproval,
             processStarter,
             windowBackend,
-            inputBackend);
+            inputBackend,
+            spotifyPlayback);
     }
 
     public bool CancelActiveNativeAction(string? commandId = null)
@@ -350,6 +352,7 @@ public sealed class RestrictedCommandDispatcher
             "open_url" or "open_website" => ("Opening web page", command.Browser ?? "Browser"),
             "search_web" => ($"Searching {command.Engine ?? "web"}", command.Browser ?? "Browser"),
             "spotify_search" => ("Searching Spotify", "Spotify"),
+            "spotify_play" => ("Playing on Spotify", string.IsNullOrWhiteSpace(command.Query) ? "Spotify" : command.Query),
             "open_folder" => ("Opening folder", command.Folder ?? "Explorer"),
             "audio_control" => ($"Audio: {command.Operation ?? "change"}", command.Target ?? "Audio"),
             "media_control" => ($"Media: {command.Operation ?? "control"}", command.App ?? "Media"),

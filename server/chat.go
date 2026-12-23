@@ -251,7 +251,8 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 	outcome := "success"
 	if runErr == nil {
 		mustAvoidUnconfirmedClaim := hasUnconfirmedAction(run.actions) ||
-			(len(run.actions) == 0 && run.usage.ToolCallCount == 0 && requestsSupportedAction(body.Message))
+			(len(run.actions) == 0 && run.usage.ToolCallCount == 0 && requestsSupportedAction(body.Message)) ||
+			(requestsMutatingAction(body.Message) && !hasExecutedMutatingAction(run.actions))
 		if mustAvoidUnconfirmedClaim {
 			outcome = "partial"
 			responseBody.Reply = summarizeActions(run.actions)

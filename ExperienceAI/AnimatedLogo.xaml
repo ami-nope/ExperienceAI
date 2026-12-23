@@ -1,0 +1,54 @@
+<UserControl x:Class="ExperienceAI.AnimatedLogo"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             IsHitTestVisible="False">
+    <Viewbox Stretch="Uniform">
+        <Grid Width="100" Height="100">
+            <!-- Outer luminous aura -->
+            <Ellipse x:Name="Halo" Margin="-8" Fill="{StaticResource CoreHalo}" Opacity="0.78"
+                     RenderTransformOrigin="0.5,0.5">
+                <Ellipse.RenderTransform>
+                    <ScaleTransform x:Name="HaloScale" ScaleX="1" ScaleY="1"/>
+                </Ellipse.RenderTransform>
+            </Ellipse>
+
+            <!-- Deep indigo inner well -->
+            <Ellipse Margin="18">
+                <Ellipse.Fill>
+                    <RadialGradientBrush>
+                        <GradientStop Color="#FA3B3160" Offset="0"/>
+                        <GradientStop Color="#F0251C42" Offset="0.62"/>
+                        <GradientStop Color="#CC1A1533" Offset="1"/>
+                    </RadialGradientBrush>
+                </Ellipse.Fill>
+            </Ellipse>
+
+            <!-- Interlocking cyan / pink / periwinkle vortex ribbons -->
+            <Rectangle Fill="{StaticResource FusionCore}" RenderTransformOrigin="0.5,0.5">
+                <Rectangle.RenderTransform>
+                    <RotateTransform x:Name="VortexRotation" Angle="0"/>
+                </Rectangle.RenderTransform>
+            </Rectangle>
+
+            <!-- Subtle orbiting spark visible when orchestrating -->
+            <Canvas x:Name="OrbitCanvas" Width="100" Height="100" RenderTransformOrigin="0.5,0.5" Opacity="0">
+                <Canvas.RenderTransform>
+                    <RotateTransform x:Name="OrbitRotation" Angle="0"/>
+                </Canvas.RenderTransform>
+                <Ellipse Canvas.Left="46" Canvas.Top="1" Width="8" Height="8" Fill="#8879F0FF"/>
+                <Ellipse Canvas.Left="48" Canvas.Top="3" Width="4" Height="4" Fill="#FFFFFF"/>
+            </Canvas>
+
+            <!-- Luminous 4-point center star -->
+            <Grid Width="34" Height="34" HorizontalAlignment="Center" VerticalAlignment="Center"
+                  RenderTransformOrigin="0.5,0.5">
+                <Grid.RenderTransform>
+                    <ScaleTransform x:Name="StarScale" ScaleX="1" ScaleY="1"/>
+                </Grid.RenderTransform>
+                <Ellipse Fill="#66DCCBFF" Margin="-4"/>
+                <Path Data="M17,1 Q18.5,14 33,17 Q18.5,20 17,33 Q15.5,20 1,17 Q15.5,14 17,1 Z"
+                      Fill="#F5F0FF"/>
+            </Grid>
+        </Grid>
+    </Viewbox>
+</UserControl>

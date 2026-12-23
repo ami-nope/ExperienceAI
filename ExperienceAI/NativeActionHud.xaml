@@ -1,23 +1,64 @@
 <Window x:Class="ExperienceAI.NativeActionHud"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:ExperienceAI"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ShowActivated="False"
         ResizeMode="NoResize" SizeToContent="WidthAndHeight">
-    <Border Background="#E6112230" BorderBrush="#496884" BorderThickness="1"
-            CornerRadius="14" Padding="14,10" Margin="6">
-        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-            <Ellipse Width="8" Height="8" Fill="#71E9D7" Margin="0,0,10,0" VerticalAlignment="Center"/>
-            <StackPanel Margin="0,0,14,0" MaxWidth="260">
-                <TextBlock x:Name="ActionText" Text="Working..." Foreground="#F2F1FA"
-                           FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                <TextBlock x:Name="TargetText" Text="" Foreground="#A8BDCF"
-                           FontSize="11" TextTrimming="CharacterEllipsis"/>
-            </StackPanel>
-            <Button Content="Cancel" Click="Cancel_Click" Focusable="False"
-                    Background="#342631" Foreground="#FFC4C7" BorderBrush="#684651"
-                    BorderThickness="1" Padding="10,4" FontSize="12" FontWeight="SemiBold"
-                    Cursor="Hand"/>
-        </StackPanel>
+    <Border x:Name="OuterFrame" CornerRadius="17" Padding="1.5" Margin="8" Opacity="0"
+            RenderTransformOrigin="0.5,0.5">
+        <Border.RenderTransform>
+            <TranslateTransform x:Name="SlideTransform" Y="12"/>
+        </Border.RenderTransform>
+        <Border.Background>
+            <LinearGradientBrush x:Name="SpectrumBorder" StartPoint="0,0" EndPoint="1,1"
+                                 SpreadMethod="Reflect">
+                <LinearGradientBrush.RelativeTransform>
+                    <TranslateTransform x:Name="BorderShift" X="0" Y="0"/>
+                </LinearGradientBrush.RelativeTransform>
+                <GradientStop Color="#4EEBFF" Offset="0.0"/>
+                <GradientStop Color="#9E8CFF" Offset="0.33"/>
+                <GradientStop Color="#F08CE8" Offset="0.66"/>
+                <GradientStop Color="#63F0E3" Offset="1.0"/>
+            </LinearGradientBrush>
+        </Border.Background>
+        <Border Background="#EB0F1B2B" CornerRadius="15.5" ClipToBounds="True">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="2.5"/>
+                </Grid.RowDefinitions>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="12,9,12,8">
+                    <local:AnimatedLogo x:Name="Logo" Width="34" Height="34" Margin="0,0,11,0"
+                                        IsOrchestrating="True"/>
+                    <StackPanel Margin="0,0,14,0" MaxWidth="250" VerticalAlignment="Center">
+                        <TextBlock x:Name="ActionText" Text="Working..." Foreground="#F5F3FF"
+                                   FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="TargetText" Text="" Foreground="#B4C7DC"
+                                   FontSize="11" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                    <Button Content="Cancel" Click="Cancel_Click" Focusable="False"
+                            VerticalAlignment="Center"
+                            Background="#342631" Foreground="#FFC4C7" BorderBrush="#764C5B"
+                            BorderThickness="1" Padding="10,4" FontSize="12" FontWeight="SemiBold"
+                            Cursor="Hand"/>
+                </StackPanel>
+                <!-- Subtle Click-to-Do-style AI light sweep bar -->
+                <Rectangle Grid.Row="1" Height="2.5">
+                    <Rectangle.Fill>
+                        <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5" SpreadMethod="Reflect">
+                            <LinearGradientBrush.RelativeTransform>
+                                <TranslateTransform x:Name="SweepShift" X="0" Y="0"/>
+                            </LinearGradientBrush.RelativeTransform>
+                            <GradientStop Color="#004EEBFF" Offset="0.0"/>
+                            <GradientStop Color="#FF4EEBFF" Offset="0.25"/>
+                            <GradientStop Color="#FFF08CE8" Offset="0.50"/>
+                            <GradientStop Color="#FF9E8CFF" Offset="0.75"/>
+                            <GradientStop Color="#0063F0E3" Offset="1.0"/>
+                        </LinearGradientBrush>
+                    </Rectangle.Fill>
+                </Rectangle>
+            </Grid>
+        </Border>
     </Border>
 </Window>
