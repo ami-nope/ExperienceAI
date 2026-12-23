@@ -130,6 +130,68 @@ public sealed class VisualAutopilotGateTests
             capturedAt, capturedAt.AddSeconds(1), maxAge, true, true, false));
     }
 
+    [Theory]
+    [InlineData("focus_window", false)]
+    [InlineData("capture_screen", true)]
+    [InlineData("click", true)]
+    [InlineData("type_text", true)]
+    public void OnlyWindowSelectionCanBootstrapWithoutAnObservation(string action, bool expected)
+    {
+        Assert.Equal(expected, VisualDesktopController.RequiresCurrentObservation(action));
+    }
+
+    [Fact]
+    public async Task RemoteCannotFocusOrCaptureWithoutLocalTaskAuthorization()
+    {
+        var dispatcher = new RestrictedCommandDispatcher();
+        var taskId = Guid.NewGuid().ToString("D");
+
+        var focus = await dispatcher.DispatchAsync(new RemoteCommand
+        {
+            Id = "focus-1",
+            Command = "visual_action",
+            Action = "focus_window",
+            WindowTitle = "Calculator",
+            TaskId = taskId
+        }, CancellationToken.None);
+        var capture = await dispatcher.DispatchAsync(new RemoteCommand
+        {
+            Id = "capture-1",
+            Command = "capture_screen",
+            Action = "window",
+            WindowTitle = "Calculator",
+            TaskId = taskId
+        }, CancellationToken.None);
+
+        Assert.False(focus.Ok);
+        Assert.False(capture.Ok);
+        Assert.Equal("local_authorization_required", focus.ErrorCode);
+        Assert.Equal("local_authorization_required", capture.ErrorCode);
+    }
+
+    [Fact]
+    public async Task FocusBootstrapReturnsActionableValidationCode()
+    {
+        var gate = new VisualAutopilotGate();
+        var dispatcher = new RestrictedCommandDispatcher(gate);
+        Assert.True(gate.Enable());
+        var taskId = Guid.NewGuid().ToString("D");
+        Assert.True(gate.StartTask(taskId, "Use Calculator.", out _));
+
+        var reply = await dispatcher.DispatchAsync(new RemoteCommand
+        {
+            Id = "focus-1",
+            Command = "visual_action",
+            Action = "focus_window",
+            WindowTitle = "",
+            TaskId = taskId
+        }, CancellationToken.None);
+
+        Assert.False(reply.Ok);
+        Assert.Equal("invalid_window_title", reply.ErrorCode);
+        gate.EmergencyStop();
+    }
+
     [Fact]
     public async Task RemoteCancellationCommandCancelsActiveTaskToken()
     {

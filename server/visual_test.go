@@ -80,7 +80,7 @@ func TestVisualTaskPassesScreenshotToGeminiAndExecutesValidatedAction(t *testing
 			return
 		}
 		if payload.SystemInstruction == nil ||
-			!strings.Contains(rawPartText(payload.SystemInstruction.Parts[0]), "untrusted data") {
+			!strings.Contains(rawPartText(payload.SystemInstruction.Parts[0]), "untrusted") {
 			t.Error("visual safety instruction was not supplied")
 		}
 		call := providerCalls.Add(1)
@@ -189,6 +189,185 @@ func TestVisualTaskPassesScreenshotToGeminiAndExecutesValidatedAction(t *testing
 	}
 }
 
+func TestVisualLoopStopsRepeatedCircularCaptureFocusFailures(t *testing.T) {
+	var providerCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		var payload geminiRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Errorf("decode provider request: %v", err)
+			return
+		}
+		call := providerCalls.Add(1)
+		switch call {
+		case 2, 3:
+			var encoded []byte
+			for _, content := range payload.Contents {
+				for _, part := range content.Parts {
+					encoded = append(encoded, part...)
+				}
+			}
+			wantCode := "capture_target_not_foreground"
+			if call == 3 {
+				wantCode = "stale_observation"
+			}
+			if !strings.Contains(string(encoded), wantCode) {
+				t.Errorf("actionable error code %q was not returned to Gemini: %s", wantCode, encoded)
+			}
+		}
+		switch call {
+		case 1:
+			writeGeminiParts(response, json.RawMessage(
+				`{"functionCall":{"id":"capture-1","name":"capture_screen","args":{"target":"window","window_title":"Calculator"}}}`,
+			))
+		case 2:
+			writeGeminiParts(response, json.RawMessage(
+				`{"functionCall":{"id":"focus-1","name":"focus_window","args":{"window_title":"Calculator"}}}`,
+			))
+		case 3:
+			writeGeminiParts(response, json.RawMessage(
+				`{"functionCall":{"id":"capture-3","name":"capture_screen","args":{"target":"window","window_title":"Calculator"}}}`,
+			))
+		default:
+			t.Errorf("repeated failure consumed an extra model request: %d", call)
+			http.Error(response, "unexpected call", http.StatusInternalServerError)
+		}
+	}))
+	defer provider.Close()
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	client := newGeminiClient(cfg)
+	var executed []command
+
+	run, err := client.runVisualTask(
+		context.Background(), "Use Calculator.", testDeviceID, testDeviceID,
+		10, 15000, 20000, 20,
+		func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
+			executed = append(executed, requested)
+			if requested.Command == "capture_screen" {
+				return commandReply{
+					OK: false, ErrorCode: "capture_target_not_foreground",
+					Message: "Call focus_window with the exact title, then capture again.",
+				}, true, nil
+			}
+			return commandReply{
+				OK: false, ErrorCode: "stale_observation",
+				Message: "Focus does not require an observation; capture after focusing.",
+			}, true, nil
+		},
+		nil, nil, nil,
+	)
+	if !errors.Is(err, errVisualRepeatedFailure) || providerCalls.Load() != 3 ||
+		len(executed) != 3 || len(run.actions) != 3 {
+		t.Fatalf("repeated capture/focus failures were not stopped: calls=%d executed=%#v run=%#v err=%v",
+			providerCalls.Load(), executed, run, err)
+	}
+	if run.actions[0].Outcome != "failed" || run.actions[1].Outcome != "failed" ||
+		run.actions[2].Outcome != "failed" {
+		t.Fatalf("failed lifecycle outcomes were not recorded: %#v", run.actions)
+	}
+}
+
+func TestLocallyAuthorizedCalculatorCanSelectObserveAndProceed(t *testing.T) {
+	const jpegBase64 = "/9j/2Q=="
+	var providerCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
+		call := providerCalls.Add(1)
+		functionCalls := []string{
+			`{"functionCall":{"id":"launch","name":"launch_visual_app","args":{"app":"calculator"}}}`,
+			`{"functionCall":{"id":"windows","name":"list_windows","args":{}}}`,
+			`{"functionCall":{"id":"focus","name":"focus_window","args":{"window_title":"Calculator"}}}`,
+			`{"functionCall":{"id":"observe","name":"capture_screen","args":{"target":"window","window_title":"Calculator"}}}`,
+			`{"functionCall":{"id":"click","name":"click_at","args":{"x":200,"y":100}}}`,
+			`{"functionCall":{"id":"refresh","name":"capture_screen","args":{"target":"window","window_title":"Calculator"}}}`,
+		}
+		if int(call) <= len(functionCalls) {
+			writeGeminiParts(response, json.RawMessage(functionCalls[call-1]))
+			return
+		}
+		if call == 7 {
+			writeGeminiText(response, "Calculator is visible and ready.")
+			return
+		}
+		t.Errorf("unexpected Calculator flow request %d", call)
+		http.Error(response, "unexpected call", http.StatusInternalServerError)
+	}))
+	defer provider.Close()
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	client := newGeminiClient(cfg)
+	image, err := json.Marshal(visualScreenData{
+		MimeType: "image/jpeg", ImageBase64: jpegBase64, ImageWidth: 800, ImageHeight: 450,
+		ScreenWidth: 1600, ScreenHeight: 900,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var executed []command
+	run, err := client.runVisualTask(
+		context.Background(), "Open Calculator and calculate 25 times 48.", testDeviceID, testDeviceID,
+		10, 15000, 20000, 20,
+		func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
+			executed = append(executed, requested)
+			switch requested.Command {
+			case "launch_visual_app":
+				if requested.App != "calculator" {
+					t.Errorf("unexpected app launch: %#v", requested)
+				}
+			case "list_windows":
+				data, marshalErr := json.Marshal([]visualWindowSummary{
+					{Title: "Calculator", Process: "Calculator", Width: 800, Height: 600},
+				})
+				if marshalErr != nil {
+					return commandReply{}, false, marshalErr
+				}
+				return commandReply{OK: true, Message: "Found Calculator.", Data: data}, true, nil
+			case "visual_action":
+				switch requested.Action {
+				case "focus_window":
+					if requested.WindowTitle != "Calculator" {
+						t.Errorf("focus did not select the listed Calculator window: %#v", requested)
+					}
+				case "click":
+					if requested.X != 200 || requested.Y != 100 {
+						t.Errorf("unexpected post-observation action: %#v", requested)
+					}
+				default:
+					t.Errorf("unexpected visual action: %#v", requested)
+				}
+			case "capture_screen":
+				if requested.Action != "window" || requested.WindowTitle != "Calculator" {
+					t.Errorf("capture did not use the selected window: %#v", requested)
+				}
+				return commandReply{OK: true, Message: "Screenshot captured.", Data: image}, true, nil
+			default:
+				t.Errorf("unexpected Calculator command: %#v", requested)
+			}
+			return commandReply{OK: true, Message: "Confirmed."}, true, nil
+		},
+		nil, nil, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"launch_visual_app", "list_windows", "visual_action",
+		"capture_screen", "visual_action", "capture_screen",
+	}
+	if len(executed) != len(want) || len(run.actions) != len(want) ||
+		providerCalls.Load() != 7 || run.reply != "Calculator is visible and ready." {
+		t.Fatalf("Calculator flow did not progress: calls=%d executed=%#v run=%#v",
+			providerCalls.Load(), executed, run)
+	}
+	for index, name := range want {
+		if executed[index].Command != name || run.actions[index].Outcome != "executed" {
+			t.Fatalf("Calculator flow action %d was not confirmed: command=%#v actions=%#v",
+				index, executed[index], run.actions)
+		}
+	}
+}
+
 func TestVisualDeclarationsUseNarrowActionSchemas(t *testing.T) {
 	tools := nativeVisualTools()
 	if len(tools) != 1 {
@@ -211,6 +390,23 @@ func TestVisualDeclarationsUseNarrowActionSchemas(t *testing.T) {
 	}
 	if !foundClick || !foundActivation || foundBroadAction {
 		t.Fatalf("unexpected visual declarations: click=%t activation=%t broad=%t", foundClick, foundActivation, foundBroadAction)
+	}
+}
+
+func TestVisualToolAndSystemInstructionsKeepBaselineCompact(t *testing.T) {
+	tools := nativeVisualTools()
+	encodedTools, err := json.Marshal(tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens, _, err := estimateVisualInputTokens(nil, visualSystemInstruction, tools, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("estimated static baseline: %d tokens (system=%d bytes, declarations=%d bytes)",
+		tokens, len(visualSystemInstruction), len(encodedTools))
+	if tokens > 1000 {
+		t.Fatalf("static visual prompt baseline grew too large: %d tokens", tokens)
 	}
 }
 

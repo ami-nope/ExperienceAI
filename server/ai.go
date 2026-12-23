@@ -433,7 +433,7 @@ type geminiFunctionCall struct {
 
 type geminiFunctionDeclaration struct {
 	Name        string         `json:"name"`
-	Description string         `json:"description"`
+	Description string         `json:"description,omitempty"`
 	Parameters  map[string]any `json:"parameters"`
 }
 

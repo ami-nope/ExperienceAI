@@ -62,7 +62,12 @@ public sealed class RemoteCommand
     public string? ControlType { get; set; }
 }
 
-public sealed record CommandReply(string? Id, bool Ok, string Message, JsonElement? Data = null);
+public sealed record CommandReply(
+    string? Id,
+    bool Ok,
+    string Message,
+    JsonElement? Data = null,
+    [property: JsonPropertyName("error_code")] string? ErrorCode = null);
 
 public sealed class RestrictedCommandDispatcher
 {

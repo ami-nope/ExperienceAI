@@ -140,10 +140,11 @@ type command struct {
 }
 
 type commandReply struct {
-	ID      string          `json:"id"`
-	OK      bool            `json:"ok"`
-	Message string          `json:"message"`
-	Data    json.RawMessage `json:"data,omitempty"`
+	ID        string          `json:"id"`
+	OK        bool            `json:"ok"`
+	Message   string          `json:"message"`
+	Data      json.RawMessage `json:"data,omitempty"`
+	ErrorCode string          `json:"error_code,omitempty"`
 }
 
 type bridge struct {

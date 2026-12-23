@@ -460,6 +460,7 @@ public sealed class VisualDesktopController
     private readonly Dictionary<string, Size> _imageSizes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> _observationWindows = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _observationTimes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IntPtr> _selectedWindows = new(StringComparer.Ordinal);
     private readonly HashSet<string> _tasksWithTypedText = new(StringComparer.Ordinal);
     private static readonly TimeSpan ObservationMaxAge = TimeSpan.FromSeconds(30);
 
@@ -480,7 +481,8 @@ public sealed class VisualDesktopController
     public async Task<CommandReply> DispatchAsync(RemoteCommand command, CancellationToken connectionToken)
     {
         if (command.TaskId is null || !_gate.TryGetTaskToken(command.TaskId, out var taskToken))
-            return new CommandReply(command.Id, false, "Visual Autopilot is not locally enabled for this task.");
+            return new CommandReply(command.Id, false, "Visual Autopilot is not locally enabled for this task.",
+                ErrorCode: "local_authorization_required");
 
         using var taskLifetime = CancellationTokenSource.CreateLinkedTokenSource(connectionToken, taskToken);
         try
@@ -519,16 +521,40 @@ public sealed class VisualDesktopController
     {
         token.ThrowIfCancellationRequested();
         if (command.Action is not ("" or "desktop" or "window"))
-            return new CommandReply(command.Id, false, "Capture target is invalid.");
+            return new CommandReply(command.Id, false, "Capture target must be desktop or window.",
+                ErrorCode: "invalid_capture_target");
 
-        var target = command.Action == "window"
-            ? FindWindow(command.WindowTitle)
-            : IntPtr.Zero;
+        var target = IntPtr.Zero;
+        var ambiguousTarget = false;
+        if (command.Action == "window")
+            target = FindWindow(command.WindowTitle, out ambiguousTarget);
+        if (ambiguousTarget)
+            return new CommandReply(command.Id, false,
+                "The title matches multiple visible windows; use a unique title before selecting it.",
+                ErrorCode: "window_title_ambiguous");
         if (command.Action == "window" && target == IntPtr.Zero)
-            return new CommandReply(command.Id, false, "The requested visible window was not found.");
+            return new CommandReply(command.Id, false, "The exact visible window title was not found; call list_windows for current titles.",
+                ErrorCode: "window_not_found");
         var observedWindow = target == IntPtr.Zero ? GetForegroundWindow() : target;
-        if (observedWindow == IntPtr.Zero || GetForegroundWindow() != observedWindow)
-            return new CommandReply(command.Id, false, "Focus the target window before capturing it.");
+        if (observedWindow == IntPtr.Zero || !IsWindow(observedWindow) || !IsWindowVisible(observedWindow))
+            return new CommandReply(command.Id, false, "No visible target window is available; call list_windows.",
+                ErrorCode: "capture_window_unavailable");
+        lock (_captureRegions)
+        {
+            if (target != IntPtr.Zero &&
+                _selectedWindows.TryGetValue(command.TaskId!, out var selectedWindow) &&
+                selectedWindow != target)
+                return new CommandReply(command.Id, false,
+                    "A different window is selected; call focus_window with the exact requested title, then capture again.",
+                    ErrorCode: "capture_target_not_selected");
+        }
+        if (GetForegroundWindow() != observedWindow)
+        {
+            var title = command.Action == "window" ? command.WindowTitle : "the current window";
+            return new CommandReply(command.Id, false,
+                $"The target is not foreground; call focus_window with the exact visible title for {title}, then capture again.",
+                ErrorCode: "capture_target_not_foreground");
+        }
 
         var capture = CaptureScreen(target);
         token.ThrowIfCancellationRequested();
@@ -539,6 +565,7 @@ public sealed class VisualDesktopController
             _imageSizes[command.TaskId!] = new Size(capture.ImageWidth, capture.ImageHeight);
             _observationWindows[command.TaskId!] = observedWindow;
             _observationTimes[command.TaskId!] = DateTimeOffset.UtcNow;
+            _selectedWindows[command.TaskId!] = observedWindow;
         }
         return new CommandReply(
             command.Id,
@@ -589,6 +616,7 @@ public sealed class VisualDesktopController
             if (process is null)
                 return new CommandReply(command.Id, false, "Windows did not start the approved app.");
             InvalidateObservation(command.TaskId!);
+            ClearSelectedWindow(command.TaskId!);
             return new CommandReply(command.Id, true, $"Started approved app: {command.App}.");
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or FileNotFoundException)
@@ -600,14 +628,18 @@ public sealed class VisualDesktopController
     private async Task<CommandReply> ActAsync(RemoteCommand command, CancellationToken token)
     {
         if (command.Action is null)
-            return new CommandReply(command.Id, false, "An action is required.");
+            return new CommandReply(command.Id, false, "An action is required.", ErrorCode: "action_required");
 
-        if (!IsObservationCurrent(command.TaskId!))
+        var requiresObservation = RequiresCurrentObservation(command.Action);
+        if (requiresObservation && !IsObservationCurrent(command.TaskId!))
             return new CommandReply(command.Id, false,
-                "The observation is stale or the foreground window changed. Capture the current window before acting.");
+                "Capture the selected foreground window before this action; use focus_window first if the target changed.",
+                ErrorCode: "stale_observation");
 
         if (command.Action == "activate_accessible_control")
             return await ActivateAccessibleControlAsync(command, token).ConfigureAwait(false);
+        if (command.Action == "focus_window")
+            return FocusWindow(command, token);
 
         var bounds = GetVirtualBounds();
         var x = command.X;
@@ -652,14 +684,15 @@ public sealed class VisualDesktopController
                 return new CommandReply(command.Id, false, "Typing credentials or secure-entry values is disabled.");
         }
 
-        if (!IsObservationCurrent(command.TaskId!))
-            return new CommandReply(command.Id, false, "The target window changed before input; observe again.");
+        if (requiresObservation && !IsObservationCurrent(command.TaskId!))
+            return new CommandReply(command.Id, false, "The target window changed before input; select it and capture again.",
+                ErrorCode: "target_window_changed");
         token.ThrowIfCancellationRequested();
         try
         {
             if (command.Action == "type_text")
                 MarkTypedText(command.TaskId!);
-            var succeeded = command.Action switch
+            bool succeeded = command.Action switch
             {
                 "click" => SendMouseClick(x, y, false, token),
                 "double_click" => SendMouseClick(x, y, true, token),
@@ -668,7 +701,6 @@ public sealed class VisualDesktopController
                 "scroll" => SendScroll(x, y, command.ScrollX, command.ScrollY, token),
                 "type_text" => SendText(command.Text, token),
                 "key_press" => SendKey(command.Key, token),
-                "focus_window" => SetWindowState(command.WindowTitle, WindowCommand.Focus, token),
                 "minimize_window" => SetWindowState(command.WindowTitle, WindowCommand.Minimize, token),
                 "maximize_window" => SetWindowState(command.WindowTitle, WindowCommand.Maximize, token),
                 "close_window" => SetWindowState(command.WindowTitle, WindowCommand.Close, token),
@@ -877,11 +909,13 @@ public sealed class VisualDesktopController
             if (update.Progress.StartsWith("Paused because manual input", StringComparison.Ordinal))
             {
                 InvalidateObservation(update.TaskId);
+                ClearSelectedWindow(update.TaskId);
                 ClearTypedText(update.TaskId);
             }
             return;
         }
         InvalidateObservation(update.TaskId);
+        ClearSelectedWindow(update.TaskId);
         ClearTypedText(update.TaskId);
     }
 
@@ -894,6 +928,46 @@ public sealed class VisualDesktopController
             _observationWindows.Remove(taskId);
             _observationTimes.Remove(taskId);
         }
+    }
+
+    private void ClearSelectedWindow(string taskId)
+    {
+        lock (_captureRegions)
+            _selectedWindows.Remove(taskId);
+    }
+
+    internal static bool RequiresCurrentObservation(string action) =>
+        !string.Equals(action, "focus_window", StringComparison.Ordinal);
+
+    private CommandReply FocusWindow(RemoteCommand command, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(command.WindowTitle) || command.WindowTitle.Length > 256)
+            return new CommandReply(command.Id, false, "Provide the exact visible title returned by list_windows.",
+                ErrorCode: "invalid_window_title");
+        var handle = FindWindow(command.WindowTitle, out var ambiguous);
+        if (ambiguous)
+            return new CommandReply(command.Id, false,
+                "The title matches multiple visible windows; use a unique title before selecting it.",
+                ErrorCode: "window_title_ambiguous");
+        if (handle == IntPtr.Zero)
+            return new CommandReply(command.Id, false, "The exact visible window title was not found; call list_windows.",
+                ErrorCode: "window_not_found");
+        InvalidateObservation(command.TaskId!);
+        token.ThrowIfCancellationRequested();
+        if (IsIconic(handle))
+            ShowWindow(handle, 9);
+        if (GetForegroundWindow() != handle && !SetForegroundWindow(handle))
+            return new CommandReply(command.Id, false, "Windows refused to focus the selected window; retry after selecting it locally.",
+                ErrorCode: "window_focus_failed");
+        token.ThrowIfCancellationRequested();
+        if (!IsWindow(handle) || !IsWindowVisible(handle) || GetForegroundWindow() != handle)
+            return new CommandReply(command.Id, false, "The target changed while being focused; call list_windows and select again.",
+                ErrorCode: "target_window_changed");
+        lock (_captureRegions)
+            _selectedWindows[command.TaskId!] = handle;
+        token.ThrowIfCancellationRequested();
+        return new CommandReply(command.Id, true,
+            "Selected and focused the visible window. Capture it before further actions.");
     }
 
     private bool HasTypedText(string taskId)
@@ -950,13 +1024,20 @@ public sealed class VisualDesktopController
     {
         Rectangle region;
         IntPtr observedWindow;
+        IntPtr selectedWindow;
         DateTimeOffset capturedAt;
         lock (_captureRegions)
         {
             if (!_captureRegions.TryGetValue(taskId, out region) ||
                 !_observationWindows.TryGetValue(taskId, out observedWindow) ||
-                !_observationTimes.TryGetValue(taskId, out capturedAt))
+                !_observationTimes.TryGetValue(taskId, out capturedAt) ||
+                !_selectedWindows.TryGetValue(taskId, out selectedWindow))
                 return false;
+        }
+        if (selectedWindow != observedWindow)
+        {
+            InvalidateObservation(taskId);
+            return false;
         }
 
         var foregroundMatches = observedWindow != IntPtr.Zero && GetForegroundWindow() == observedWindow;
@@ -964,8 +1045,11 @@ public sealed class VisualDesktopController
         var currentBounds = region == GetVirtualBounds()
             ? GetVirtualBounds()
             : GetWindowBounds(observedWindow);
-        return IsObservationFresh(capturedAt, DateTimeOffset.UtcNow, ObservationMaxAge,
+        var isFresh = IsObservationFresh(capturedAt, DateTimeOffset.UtcNow, ObservationMaxAge,
             windowValid, foregroundMatches, currentBounds == region);
+        if (!isFresh)
+            InvalidateObservation(taskId);
+        return isFresh;
     }
 
     internal static bool IsObservationFresh(
@@ -1375,7 +1459,6 @@ public sealed class VisualDesktopController
         token.ThrowIfCancellationRequested();
         return action switch
         {
-            WindowCommand.Focus => SetForegroundWindow(handle),
             WindowCommand.Minimize => ShowWindow(handle, 6),
             WindowCommand.Maximize => ShowWindow(handle, 3),
             WindowCommand.Close => PostMessage(handle, 0x0010, IntPtr.Zero, IntPtr.Zero),
@@ -1391,23 +1474,38 @@ public sealed class VisualDesktopController
 
     private static IntPtr FindWindow(string? title)
     {
+        var handle = FindWindow(title, out var ambiguous);
+        return ambiguous ? IntPtr.Zero : handle;
+    }
+
+    private static IntPtr FindWindow(string? title, out bool ambiguous)
+    {
+        var foundMultiple = false;
+        ambiguous = false;
         if (string.IsNullOrWhiteSpace(title)) return IntPtr.Zero;
         var target = IntPtr.Zero;
         EnumWindows((handle, _) =>
         {
+            if (!IsWindowVisible(handle)) return true;
             var buffer = new System.Text.StringBuilder(512);
             var length = GetWindowText(handle, buffer, buffer.Capacity);
             if (length > 0 && string.Equals(buffer.ToString(), title, StringComparison.OrdinalIgnoreCase))
             {
+                if (target != IntPtr.Zero)
+                {
+                    foundMultiple = true;
+                    target = IntPtr.Zero;
+                    return false;
+                }
                 target = handle;
-                return false;
             }
             return true;
         }, IntPtr.Zero);
+        ambiguous = foundMultiple;
         return target;
     }
 
-    private enum WindowCommand { Focus, Minimize, Maximize, Close }
+    private enum WindowCommand { Minimize, Maximize, Close }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
@@ -1455,6 +1553,7 @@ public sealed class VisualDesktopController
         IntPtr source, int sourceX, int sourceY, int sourceWidth, int sourceHeight, uint operation);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr state);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int maxCount);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Rect rect);
