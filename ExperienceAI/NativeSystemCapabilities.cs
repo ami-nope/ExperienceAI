@@ -277,7 +277,7 @@ internal sealed class NativeSystemCapabilities
         var monitor = MonitorFromPoint(center, 2);
         if (monitor == 0 || !GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, out var count) || count == 0)
             return new NativeBrightnessResult(false, "unsupported_hardware",
-                "Brightness control is unsupported for this display.");
+                "Monitor does not support DDC/CI brightness control.");
 
         var physicalMonitors = new PhysicalMonitor[count];
         try
@@ -289,7 +289,7 @@ internal sealed class NativeSystemCapabilities
                 return BrightnessFailure();
             if (maximum <= minimum)
                 return new NativeBrightnessResult(false, "unsupported_hardware",
-                    "This display does not expose a supported brightness control.");
+                    "Monitor does not support DDC/CI brightness control.");
             var level = minimum + (uint)Math.Round((maximum - minimum) * value / 100d);
             return SetMonitorBrightness(physical, level)
                 ? new NativeBrightnessResult(true)
@@ -306,7 +306,7 @@ internal sealed class NativeSystemCapabilities
         var error = Marshal.GetLastWin32Error();
         return error is 1 or 50
             ? new NativeBrightnessResult(false, "unsupported_hardware",
-                "Brightness control is unsupported by this display.")
+                "Monitor does not support DDC/CI brightness control.")
             : new NativeBrightnessResult(false, "brightness_change_failed",
                 "Windows could not change display brightness: " + new Win32Exception(error).Message);
     }

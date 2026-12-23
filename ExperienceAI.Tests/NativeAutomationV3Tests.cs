@@ -381,6 +381,54 @@ public sealed class NativeAutomationV3Tests
         }
     }
 
+    [Fact]
+    public void ActivityFormatterShowsDetailedErrorsSupportsExpandAndProtectsTypedText()
+    {
+        var brightnessCmd = new RemoteCommand { Id = "b-1", Command = "display_action", Operation = "set_brightness", Value = 60 };
+        var brightnessReply = new CommandReply("b-1", false, "Monitor does not support DDC/CI brightness control.",
+            ErrorCode: "unsupported_hardware", ExecutionMs: 14);
+        var failed = ActivityEntryFormatter.FormatCommandActivity(brightnessCmd, brightnessReply);
+
+        Assert.Equal("FAILED", failed.StatusLabel);
+        Assert.False(failed.Passed);
+        Assert.Contains("Display brightness", failed.Title);
+        Assert.Contains("Reason: Monitor does not support DDC/CI brightness control.", failed.Details);
+        Assert.Contains("Error: unsupported_hardware", failed.Details);
+        Assert.Contains("14 ms", failed.Details);
+        Assert.Contains("FAILED", failed.LogLine);
+        Assert.Contains("Monitor does not support DDC/CI brightness control.", failed.LogLine);
+        Assert.Contains("unsupported_hardware", failed.LogLine);
+        Assert.DoesNotContain("rejected", failed.LogLine, StringComparison.OrdinalIgnoreCase);
+
+        var passCmd = new RemoteCommand { Id = "s-1", Command = "get_status" };
+        var passReply = new CommandReply("s-1", true, "CPU 12%, RAM 8 GB / 16 GB (50%).", ExecutionMs: 155);
+        var passed = ActivityEntryFormatter.FormatCommandActivity(passCmd, passReply);
+        Assert.Equal("PASS", passed.StatusLabel);
+        Assert.True(passed.Passed);
+        Assert.Contains("Result: CPU 12%, RAM 8 GB / 16 GB (50%).", passed.Details);
+        Assert.Contains("155 ms", passed.Details);
+
+        const string secretText = "super-private-message-123";
+        var typeCmd = new RemoteCommand { Id = "t-1", Command = "type_text", Text = secretText, App = "notepad" };
+        var typeReply = new CommandReply("t-1", true, "Typed 25 characters.", ExecutionMs: 9);
+        var typed = ActivityEntryFormatter.FormatCommandActivity(typeCmd, typeReply);
+        Assert.DoesNotContain(secretText, typed.Title);
+        Assert.DoesNotContain(secretText, typed.Details);
+        Assert.DoesNotContain(secretText, typed.LogLine);
+
+        var entry = new ActivityEntry("17:40:00", failed.Title, failed.StatusLabel, failed.Passed, failed.Details);
+        var changedProps = new List<string>();
+        entry.PropertyChanged += (_, args) => changedProps.Add(args.PropertyName ?? string.Empty);
+        Assert.Equal(System.Windows.Visibility.Collapsed, entry.DetailsVisibility);
+        Assert.Equal("▸", entry.ChevronText);
+        entry.IsExpanded = true;
+        Assert.Equal(System.Windows.Visibility.Visible, entry.DetailsVisibility);
+        Assert.Equal("▾", entry.ChevronText);
+        Assert.Contains(nameof(ActivityEntry.IsExpanded), changedProps);
+        Assert.Contains(nameof(ActivityEntry.DetailsVisibility), changedProps);
+        Assert.Contains(nameof(ActivityEntry.ChevronText), changedProps);
+    }
+
     private sealed class RecordingProcessStarter : IProcessStarter
     {
         public string? LastFileName { get; private set; }

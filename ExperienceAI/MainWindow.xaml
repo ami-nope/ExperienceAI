@@ -251,19 +251,82 @@
                     <Grid>
                         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
                         <DockPanel Margin="0,0,0,9">
-                            <TextBlock DockPanel.Dock="Right" Text="Local time" Style="{StaticResource Note}" VerticalAlignment="Center"/>
+                            <TextBlock DockPanel.Dock="Right" Text="Click an entry for details · Local time" Style="{StaticResource Note}" VerticalAlignment="Center"/>
                             <TextBlock Text="Recent activity" Style="{StaticResource Heading}"/>
                         </DockPanel>
-                        <ListBox x:Name="ActivityList" Grid.Row="1" Background="Transparent" BorderThickness="0" MaxHeight="275"
+                        <ListBox x:Name="ActivityList" Grid.Row="1" Background="Transparent" BorderThickness="0" MaxHeight="300"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch"
                                  AutomationProperties.Name="Recent activity">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="Padding" Value="0"/>
+                                    <Setter Property="Margin" Value="0,2"/>
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                    <Setter Property="Background" Value="Transparent"/>
+                                    <Setter Property="BorderThickness" Value="0"/>
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="ListBoxItem">
+                                                <ContentPresenter/>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
-                                    <Grid Margin="0,3">
-                                        <Grid.ColumnDefinitions><ColumnDefinition Width="76"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                        <TextBlock Text="{Binding Time}" Foreground="#ACA3C5" FontFamily="Consolas" FontSize="13" Margin="0,2,0,0"/>
-                                        <TextBlock Grid.Column="1" Text="{Binding Message}" Foreground="#DAD8E7" TextWrapping="Wrap" FontSize="13"/>
-                                    </Grid>
+                                    <StackPanel>
+                                        <Button Click="ActivityRow_Click" Tag="{Binding}" Background="Transparent"
+                                                BorderThickness="0" Padding="4,4" MinHeight="26"
+                                                HorizontalContentAlignment="Stretch" Foreground="#DAD8E7"
+                                                FontWeight="Normal" Cursor="Hand">
+                                            <Button.Template>
+                                                <ControlTemplate TargetType="Button">
+                                                    <Border x:Name="RowBg" Background="{TemplateBinding Background}"
+                                                            CornerRadius="7" Padding="{TemplateBinding Padding}">
+                                                        <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                                                    </Border>
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter TargetName="RowBg" Property="Background" Value="#192D3E"/>
+                                                        </Trigger>
+                                                        <Trigger Property="IsKeyboardFocused" Value="True">
+                                                            <Setter TargetName="RowBg" Property="Background" Value="#1B3246"/>
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </Button.Template>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="72"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="20"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding Time}" Foreground="#ACA3C5" FontFamily="Consolas"
+                                                           FontSize="12.5" VerticalAlignment="Center"/>
+                                                <TextBlock Grid.Column="1" Text="{Binding Message}" Foreground="#E2E0EE"
+                                                           TextTrimming="CharacterEllipsis" FontSize="13" VerticalAlignment="Center"
+                                                           Margin="0,0,8,0"/>
+                                                <Border Grid.Column="2" Background="{Binding BadgeBackground}" CornerRadius="6"
+                                                        Padding="7,2" VerticalAlignment="Center" Visibility="{Binding BadgeVisibility}">
+                                                    <TextBlock Text="{Binding StatusLabel}" Foreground="{Binding BadgeForeground}"
+                                                               FontSize="10.5" FontWeight="SemiBold" FontFamily="Consolas"/>
+                                                </Border>
+                                                <TextBlock Grid.Column="3" Text="{Binding ChevronText}" Foreground="#8FA7BE"
+                                                           FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                                           Visibility="{Binding ChevronVisibility}"/>
+                                            </Grid>
+                                        </Button>
+                                        <Border Background="#0B1925" BorderBrush="{Binding AccentBrush}" BorderThickness="2,0,0,0"
+                                                CornerRadius="0,7,7,0" Padding="10,7" Margin="72,2,4,4"
+                                                Visibility="{Binding DetailsVisibility}">
+                                            <TextBox Text="{Binding Details, Mode=OneWay}" IsReadOnly="True"
+                                                     Background="Transparent" BorderThickness="0" Foreground="#C8D7E6"
+                                                     FontFamily="Consolas" FontSize="12" TextWrapping="Wrap"
+                                                     Padding="0" Cursor="IBeam"/>
+                                        </Border>
+                                    </StackPanel>
                                 </DataTemplate>
                             </ListBox.ItemTemplate>
                         </ListBox>

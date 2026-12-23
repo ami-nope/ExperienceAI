@@ -10,8 +10,6 @@ using MediaBrush = System.Windows.Media.Brush;
 
 namespace ExperienceAI;
 
-public sealed record ActivityEntry(string Time, string Message);
-
 public partial class MainWindow : Window
 {
     private readonly ConnectionStore _store = new(Path.Combine(
@@ -102,7 +100,8 @@ public partial class MainWindow : Window
         _desktop = _dispatcher.Desktop;
         _connection = new WebSocketConnection(
             _dispatcher,
-            LogActivity);
+            LogActivity,
+            LogCommandActivity);
         _taskBorder.Failed += () => LogActivity("Windows could not display the task border.");
         _visualGate.EnabledChanged += enabled => Dispatcher.BeginInvoke(() =>
         {
@@ -526,19 +525,39 @@ public partial class MainWindow : Window
         Hide();
     }
 
+    private void ActivityRow_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: ActivityEntry entry } && entry.HasDetails)
+            entry.IsExpanded = !entry.IsExpanded;
+    }
+
+    private void LogCommandActivity(RemoteCommand command, CommandReply reply)
+    {
+        var now = DateTimeOffset.Now;
+        var time = now.ToString("HH:mm:ss");
+        var formatted = ActivityEntryFormatter.FormatCommandActivity(command, reply);
+        var entry = new ActivityEntry(time, formatted.Title, formatted.StatusLabel, formatted.Passed, formatted.Details);
+        PrependActivity(now, formatted.LogLine, entry);
+    }
+
     private void LogActivity(string message)
     {
         var now = DateTimeOffset.Now;
         var time = now.ToString("HH:mm:ss");
-        var entry = new ActivityEntry(time, message.ReplaceLineEndings(" "));
+        var clean = message.ReplaceLineEndings(" ");
+        PrependActivity(now, clean, new ActivityEntry(time, clean));
+    }
+
+    private void PrependActivity(DateTimeOffset now, string logText, ActivityEntry entry)
+    {
         ActivityEntry? failure = null;
         try
         {
-            _activityLogger.Write($"{now:yyyy-MM-dd HH:mm:ss zzz}  {entry.Message}");
+            _activityLogger.Write($"{now:yyyy-MM-dd HH:mm:ss zzz}  {logText}");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            failure = new ActivityEntry(time, "Could not write the activity log. " + ex.Message);
+            failure = new ActivityEntry(now.ToString("HH:mm:ss"), "Could not write the activity log. " + ex.Message, "FAILED", false, ex.Message);
         }
 
         Dispatcher.BeginInvoke(() =>

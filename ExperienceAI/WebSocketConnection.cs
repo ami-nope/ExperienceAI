@@ -12,11 +12,16 @@ public sealed class WebSocketConnection
 
     private readonly RestrictedCommandDispatcher _dispatcher;
     private readonly Action<string> _log;
+    private readonly Action<RemoteCommand, CommandReply>? _onCommandCompleted;
 
-    public WebSocketConnection(RestrictedCommandDispatcher dispatcher, Action<string> log)
+    public WebSocketConnection(
+        RestrictedCommandDispatcher dispatcher,
+        Action<string> log,
+        Action<RemoteCommand, CommandReply>? onCommandCompleted = null)
     {
         _dispatcher = dispatcher;
         _log = log;
+        _onCommandCompleted = onCommandCompleted;
     }
 
     public async Task RunAsync(
@@ -178,7 +183,10 @@ public sealed class WebSocketConnection
     {
         cancellationToken.ThrowIfCancellationRequested();
         var reply = await _dispatcher.DispatchAsync(command, cancellationToken);
-        _log($"Command '{command.Command ?? "(missing)"}' completed: {(reply.Ok ? "allowed" : "rejected")}.");
+        if (_onCommandCompleted is not null)
+            _onCommandCompleted(command, reply);
+        else
+            _log(ActivityEntryFormatter.FormatCommandActivity(command, reply).LogLine);
         var response = JsonSerializer.SerializeToUtf8Bytes(reply, JsonOptions);
         await sendLock.WaitAsync(cancellationToken);
         try
