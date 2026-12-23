@@ -49,6 +49,9 @@ type config struct {
 	maxLogBytes   int64
 	maxLogBackups int
 	ai            aiConfig
+	siriEnabled   bool
+	siriToken     string
+	siriDeviceID  string
 }
 
 type commandRequest struct {
@@ -58,10 +61,17 @@ type commandRequest struct {
 
 func loadConfig() (config, error) {
 	cfg := config{
-		addr:     envOrDefault("BRIDGE_ADDR", "127.0.0.1:8080"),
-		token:    os.Getenv("BRIDGE_TOKEN"),
-		apiToken: os.Getenv("BRIDGE_API_TOKEN"),
-		logDir:   envOrDefault("BRIDGE_LOG_DIR", "./logs"),
+		addr:         envOrDefault("BRIDGE_ADDR", "127.0.0.1:8080"),
+		token:        os.Getenv("BRIDGE_TOKEN"),
+		apiToken:     os.Getenv("BRIDGE_API_TOKEN"),
+		logDir:       envOrDefault("BRIDGE_LOG_DIR", "./logs"),
+		siriToken:    os.Getenv("SIRI_API_TOKEN"),
+		siriDeviceID: os.Getenv("SIRI_DEFAULT_DEVICE_ID"),
+	}
+	var err error
+	cfg.siriEnabled, err = strconv.ParseBool(envOrDefault("SIRI_ENABLED", "false"))
+	if err != nil {
+		return config{}, errors.New("SIRI_ENABLED must be true or false")
 	}
 	if err := validateToken("BRIDGE_TOKEN", cfg.token); err != nil {
 		return config{}, err
@@ -73,7 +83,6 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("BRIDGE_API_TOKEN must differ from BRIDGE_TOKEN")
 	}
 
-	var err error
 	cfg.maxLogBytes, err = envInt64("BRIDGE_LOG_MAX_BYTES", 10*1024*1024)
 	if err != nil || cfg.maxLogBytes < 1024 {
 		return config{}, errors.New("BRIDGE_LOG_MAX_BYTES must be an integer of at least 1024")
@@ -85,6 +94,18 @@ func loadConfig() (config, error) {
 	cfg.ai, err = loadAIConfig()
 	if err != nil {
 		return config{}, err
+	}
+	if cfg.siriEnabled {
+		if err := validateToken("SIRI_API_TOKEN", cfg.siriToken); err != nil {
+			return config{}, err
+		}
+		if subtle.ConstantTimeCompare([]byte(cfg.siriToken), []byte(cfg.token)) == 1 ||
+			subtle.ConstantTimeCompare([]byte(cfg.siriToken), []byte(cfg.apiToken)) == 1 {
+			return config{}, errors.New("SIRI_API_TOKEN must differ from bridge credentials")
+		}
+		if !deviceIDPattern.MatchString(cfg.siriDeviceID) {
+			return config{}, errors.New("SIRI_DEFAULT_DEVICE_ID must be a UUID when Siri is enabled")
+		}
 	}
 	return cfg, nil
 }
@@ -167,20 +188,25 @@ type commandReply struct {
 }
 
 type bridge struct {
-	token       string
-	apiToken    string
-	logger      *jsonLineLogger
-	upgrader    websocket.Upgrader
-	sessions    map[string]*deviceSession
-	sessionsM   sync.RWMutex
-	ai          *geminiClient
-	aiConfig    aiConfig
-	aiSessions  *aiSessionStore
-	aiSemaphore chan struct{}
-	aiLimiter   *aiRateLimiter
-	aiExecutor  commandExecutor
-	visualTasks *visualTaskManager
-	visualSem   chan struct{}
+	token        string
+	apiToken     string
+	logger       *jsonLineLogger
+	upgrader     websocket.Upgrader
+	sessions     map[string]*deviceSession
+	sessionsM    sync.RWMutex
+	ai           *geminiClient
+	aiConfig     aiConfig
+	aiSessions   *aiSessionStore
+	aiSemaphore  chan struct{}
+	aiLimiter    *aiRateLimiter
+	aiExecutor   commandExecutor
+	visualTasks  *visualTaskManager
+	visualSem    chan struct{}
+	siriEnabled  bool
+	siriToken    string
+	siriDeviceID string
+	siriLimiter  *aiRateLimiter
+	siriRequests *siriRequestStore
 }
 
 type pendingCommand struct {
@@ -214,17 +240,19 @@ func newBridge(token, apiToken string, logger *jsonLineLogger) *bridge {
 
 func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg aiConfig) *bridge {
 	b := &bridge{
-		token:       token,
-		apiToken:    apiToken,
-		logger:      logger,
-		sessions:    make(map[string]*deviceSession),
-		ai:          newGeminiClient(aiCfg),
-		aiConfig:    aiCfg,
-		aiSessions:  newAISessionStore(aiCfg.maxSessions, aiCfg.historyTurns, aiCfg.sessionTTL),
-		aiSemaphore: make(chan struct{}, aiCfg.maxConcurrent),
-		aiLimiter:   newAIRateLimiter(aiCfg.requestsPerMinute),
-		visualTasks: newVisualTaskManager(aiCfg.maxVisualQueued, 128, 24*time.Hour, aiCfg.visualTaskTimeout),
-		visualSem:   make(chan struct{}, aiCfg.maxVisualTasks),
+		token:        token,
+		apiToken:     apiToken,
+		logger:       logger,
+		sessions:     make(map[string]*deviceSession),
+		ai:           newGeminiClient(aiCfg),
+		aiConfig:     aiCfg,
+		aiSessions:   newAISessionStore(aiCfg.maxSessions, aiCfg.historyTurns, aiCfg.sessionTTL),
+		aiSemaphore:  make(chan struct{}, aiCfg.maxConcurrent),
+		aiLimiter:    newAIRateLimiter(aiCfg.requestsPerMinute),
+		visualTasks:  newVisualTaskManager(aiCfg.maxVisualQueued, 128, 24*time.Hour, aiCfg.visualTaskTimeout),
+		visualSem:    make(chan struct{}, aiCfg.maxVisualTasks),
+		siriLimiter:  newAIRateLimiter(aiCfg.requestsPerMinute),
+		siriRequests: newSiriRequestStore(256, idempotencyTTL),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(request *http.Request) bool {
 				return request.Header.Get("Origin") == ""
@@ -235,6 +263,14 @@ func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg a
 	return b
 }
 
+func configuredBridge(cfg config, logger *jsonLineLogger) *bridge {
+	b := newBridgeWithConfig(cfg.token, cfg.apiToken, logger, cfg.ai)
+	b.siriEnabled = cfg.siriEnabled
+	b.siriToken = cfg.siriToken
+	b.siriDeviceID = cfg.siriDeviceID
+	return b
+}
+
 func (b *bridge) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", b.health)
@@ -242,6 +278,7 @@ func (b *bridge) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/devices/{deviceID}/commands", b.apiCommand)
 	mux.HandleFunc("POST /api/v1/devices/{deviceID}/voice", b.voiceCommand)
 	mux.HandleFunc("POST /api/v1/chat", b.chat)
+	mux.HandleFunc("POST /api/v1/siri", b.siri)
 	mux.HandleFunc("POST /api/v1/tasks", b.startVisualTask)
 	mux.HandleFunc("GET /api/v1/tasks/{taskID}", b.getVisualTask)
 	mux.HandleFunc("DELETE /api/v1/tasks/{taskID}", b.cancelVisualTask)
@@ -737,7 +774,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              cfg.addr,
-		Handler:           newBridgeWithConfig(cfg.token, cfg.apiToken, logger, cfg.ai).routes(),
+		Handler:           configuredBridge(cfg, logger).routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Printf("ExperienceAI bridge listening on %s", cfg.addr)

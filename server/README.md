@@ -20,6 +20,9 @@ Use the first value for `BRIDGE_TOKEN` and enter it in the Windows app. Use the 
 | `BRIDGE_ADDR` | `127.0.0.1:8080` | HTTP listener; keep loopback when using a TLS reverse proxy |
 | `BRIDGE_TOKEN` | required | Desktop WebSocket credential; at least 32 printable, non-space ASCII characters |
 | `BRIDGE_API_TOKEN` | required | Separate HTTP API credential; same format, must differ from `BRIDGE_TOKEN` |
+| `SIRI_ENABLED` | `false` | Enables the Siri and iOS Shortcuts endpoint when set to `true` |
+| `SIRI_API_TOKEN` | unset | Dedicated Siri bearer credential; at least 32 printable, non-space ASCII characters and different from both bridge tokens |
+| `SIRI_DEFAULT_DEVICE_ID` | unset | UUID of the Windows device Siri is allowed to control; the request cannot choose a device |
 | `BRIDGE_LOG_DIR` | `./logs` | Directory for `bridge.jsonl` and rotated backups |
 | `BRIDGE_LOG_MAX_BYTES` | `10485760` | Maximum active log size before rotation; at least 1024 |
 | `BRIDGE_LOG_BACKUPS` | `5` | Number of retained rotated files, from 1 to 100 |
@@ -108,6 +111,39 @@ Gemini receives typed declarations for application discovery/launch/window manag
 The application registry contains Chrome, Brave, Edge, Firefox, VALORANT/Riot Client, Spotify, OBS, Discord, VS Code, Antigravity, Word, Notepad, and Calculator. App paths and the document destination are configured locally in the WPF app. Documents are limited to that folder or the default ExperienceAI documents folder and are created with no-overwrite semantics. Audio endpoint IDs select a device for an individual operation; the bridge does not change Windows' system-wide default audio endpoint. Spotify features depend on its installed app, signed-in account, and active Windows media session. Brightness changes return an explicit unsupported result when the monitor lacks a supported control.
 
 The Windows app requires local approval for volume/mute changes, brightness changes, application closing, and power actions. The owner can deny the approval or use emergency stop. No unrestricted shell, arbitrary code execution, or raw file path tool is supplied. Visual Autopilot remains a separate, locally enabled experimental capability and is not used for ordinary native actions. General conversation does not require a connected device; if the model requests a tool while the device is offline, the model receives a not-executed result.
+
+## Siri and iOS Shortcuts
+
+Siri uses `POST /api/v1/siri` with its own revocable bearer token. The iPhone receives only `SIRI_API_TOKEN`; never put `BRIDGE_TOKEN`, `BRIDGE_API_TOKEN`, or `GOOGLE_AI_API_KEY` in a Shortcut. Siri requests contain only `message` (the transcribed command) and a unique `request_id`. The server always uses `SIRI_DEFAULT_DEVICE_ID`. Native intents such as app launches, web searches, media controls, and volume changes route without Gemini; other requests use the configured Gemini model with a fresh, single-turn context. This endpoint does not invoke Visual Autopilot. Responses contain only `ok`, a short `reply`, `model`, and `latency_ms`. Duplicate IDs replay the first result; reusing an ID with different text returns 409. Requests are rate limited using `AI_RATE_LIMIT_PER_MINUTE`. Device offline, local approval, and timeout results are returned as short spoken replies. Windows validation, local sensitive-action approval, and Emergency stop continue to apply.
+
+Enable it on the VPS after identifying the device UUID shown by the Windows app (stored at `%LOCALAPPDATA%\ExperienceAI\device-id`). Generate a new Siri-only secret:
+
+```sh
+openssl rand -hex 32
+sudoedit /etc/experienceai-bridge.env
+```
+
+Set `SIRI_ENABLED=true`, paste that value as `SIRI_API_TOKEN`, and set `SIRI_DEFAULT_DEVICE_ID` to the Windows UUID. Keep `SIRI_API_TOKEN` private. Apply the configuration:
+
+```sh
+sudo systemctl restart experienceai-bridge
+sudo systemctl status experienceai-bridge
+curl -i https://your-domain.example/api/v1/siri
+```
+
+The last command is a GET and should return 405, confirming the HTTPS route is reachable. To revoke access, replace `SIRI_API_TOKEN` with a new random value (or set `SIRI_ENABLED=false`) and restart the service. The token is checked in constant time and never logged.
+
+Create the iOS Shortcut:
+
+1. In **Shortcuts**, tap **+**, name it `ExperienceAI`, and add **Dictate Text**. Set the language you use with Siri.
+2. Add **Generate UUID**. This value is the unique `request_id` for this invocation.
+3. Add **Get Contents of URL** and enter `https://your-domain.example/api/v1/siri`. Set the method to **POST**.
+4. Under **Headers**, add `Authorization` with value `Bearer YOUR_SIRI_API_TOKEN`, and `Content-Type` with value `application/json`.
+5. Set **Request Body** to **JSON**. Add `message` as the **Dictated Text** variable and `request_id` as the **Generated UUID** variable. Do not add a `device_id` field.
+6. Add **Get Dictionary Value** for `reply` from the URL result, then **Speak Text** for that value. Optionally show the `reply` with **Show Result** for troubleshooting.
+7. Run the Shortcut once while the Windows app is connected. Then invoke it with “Siri, ExperienceAI” and dictate a command such as “open Chrome”.
+
+The request body must be JSON shaped like `{"message":"open Chrome","request_id":"a-new-uuid"}`. The Shortcut sends the transcript directly to your server over HTTPS; transcripts are not written to application logs. Use a valid TLS certificate and do not share/export the Shortcut with its bearer token embedded.
 
 ## Visual Autopilot tasks
 
