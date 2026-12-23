@@ -1,6 +1,6 @@
 # ExperienceAI
 
-Windows-only WPF starter for an outbound, authenticated `wss://` connection to a VPS. The agent runs in the current Windows user's session and has no inbound listener.
+Windows-only WPF agent targeting Windows 10 version 2004 (build 19041) or later. It opens an outbound, authenticated `wss://` connection to a VPS, runs in the current Windows user's session, and has no inbound listener.
 
 ## Run
 
@@ -18,15 +18,23 @@ The VPS sends a single JSON object per text WebSocket message:
 {"id":"request-1","command":"ping"}
 ```
 
-Supported commands:
+The legacy direct-command endpoint supports:
 
 - `ping`
 - `get_status`
 - `launch_approved_app` with `"app":"notepad"` or `"app":"calculator"`
 
-The reply is JSON with `id`, `ok`, and `message` fields. Unknown commands and apps are rejected. The Restricted command set has no shell or arbitrary process launch. WebSocket messages are limited to 1 MiB to accommodate size-capped compressed screenshot responses in Visual Autopilot.
+The reply is JSON with `id`, `ok`, and `message` fields. Authenticated AI chat can also dispatch the typed native capabilities described below; the bridge and Windows agent validate them independently. Unknown commands and apps are rejected. Restricted mode has no shell or arbitrary code execution. WebSocket messages are limited to 1 MiB to accommodate size-capped compressed screenshot responses in Visual Autopilot.
 
 The Go bridge in [`server/`](server/README.md) authenticates the connection, sends a `ping` on connect, and exposes a separate-token HTTP API for allowlisted actions, AI chat, and bounded asynchronous Visual Autopilot tasks. Voice integrations can submit recognized text to its restricted transcript endpoint; microphone capture and speech-to-text are provided by the caller.
+
+## Native Windows capabilities
+
+The authenticated chat API can select typed native actions, with a matching allowlist enforced again by the Go bridge and the Windows agent. Available app IDs are Chrome, Brave, Edge, Firefox, VALORANT/Riot Client, Spotify, OBS, Discord, VS Code, Antigravity, Word, Notepad, and Calculator. Installed-app discovery is cached; locally selected executable paths and the document destination are configured from **Configure app paths and document folder**.
+
+Native actions include application launch/window management, validated HTTP(S) navigation and Google/YouTube search, Spotify search, Windows media-session controls, audio endpoint queries and volume/mute operations, display enumeration and supported monitor brightness, File Explorer locations, system status, and TXT/DOCX creation. Documents are created only in the locally configured destination or its default ExperienceAI documents folder, and existing files are never overwritten. Browser addresses and app IDs are validated locally; arbitrary paths and shell commands are not native capabilities.
+
+Local approval is required before changing audio or brightness settings, closing an app, or requesting lock/sleep/restart/shutdown. Declined approvals are reported as failures. Brightness returns an unsupported result when the monitor does not expose a compatible control. Audio endpoint IDs select the endpoint for an individual operation; ExperienceAI does not change Windows' system-wide default audio device. Spotify search and playback remain subject to Spotify sign-in, account, and session restrictions. Visual Autopilot remains separate and experimental; ordinary native commands do not capture screenshots.
 
 ## Desktop controls
 

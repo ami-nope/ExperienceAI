@@ -30,8 +30,8 @@ const (
 	maxAIResponseBytes    = 128 * 1024
 	maxCachedChatReplies  = 64
 	idempotencyTTL        = time.Hour
-	maxFunctionRounds     = 2
-	maxChatReplyBytes     = 8 * 1024
+	maxFunctionRounds     = 4
+	maxChatReplyBytes     = 32 * 1024
 	maxActionResultBytes  = 2 * 1024
 	maxStoredTurnBytes    = 64 * 1024
 	maxStoredSessionBytes = 256 * 1024
@@ -54,6 +54,7 @@ type aiConfig struct {
 	fallbackModel        string
 	endpoint             string
 	requestTimeout       time.Duration
+	maxOutputTokens      int
 	maxConcurrent        int
 	historyTurns         int
 	sessionTTL           time.Duration
@@ -79,6 +80,9 @@ func loadAIConfig() (aiConfig, error) {
 	if cfg.requestTimeout, err = envSeconds("AI_REQUEST_TIMEOUT_SECONDS", 35, 5, 120); err != nil {
 		return aiConfig{}, err
 	}
+	if cfg.maxOutputTokens, err = envBoundedInt("AI_MAX_OUTPUT_TOKENS", 4096, 256, 8192); err != nil {
+		return aiConfig{}, err
+	}
 	if cfg.maxConcurrent, err = envBoundedInt("AI_MAX_CONCURRENT_REQUESTS", 2, 1, 32); err != nil {
 		return aiConfig{}, err
 	}
@@ -96,7 +100,7 @@ func loadAIConfig() (aiConfig, error) {
 	if cfg.requestsPerMinute, err = envBoundedInt("AI_RATE_LIMIT_PER_MINUTE", 20, 1, 10000); err != nil {
 		return aiConfig{}, err
 	}
-	if cfg.maxToolCalls, err = envBoundedInt("AI_MAX_TOOL_CALLS", 3, 1, 10); err != nil {
+	if cfg.maxToolCalls, err = envBoundedInt("AI_MAX_TOOL_CALLS", 8, 1, 20); err != nil {
 		return aiConfig{}, err
 	}
 	if cfg.maxVisualTasks, err = envBoundedInt("VISUAL_MAX_ACTIVE_TASKS", 2, 1, 8); err != nil {
@@ -143,12 +147,13 @@ func defaultAIConfig() aiConfig {
 		model:                defaultAIModel,
 		endpoint:             "https://generativelanguage.googleapis.com/v1beta",
 		requestTimeout:       35 * time.Second,
+		maxOutputTokens:      4096,
 		maxConcurrent:        2,
 		historyTurns:         8,
 		sessionTTL:           time.Hour,
 		maxSessions:          64,
 		requestsPerMinute:    20,
-		maxToolCalls:         3,
+		maxToolCalls:         8,
 		maxVisualTasks:       2,
 		maxVisualQueued:      4,
 		maxVisualCalls:       25,
@@ -470,11 +475,12 @@ type geminiResponse struct {
 }
 
 type geminiClient struct {
-	apiKey        string
-	endpoint      string
-	httpClient    *http.Client
-	model         string
-	fallbackModel string
+	apiKey          string
+	endpoint        string
+	httpClient      *http.Client
+	model           string
+	fallbackModel   string
+	maxOutputTokens int
 }
 
 type providerError struct {
@@ -527,13 +533,14 @@ func newGeminiClient(cfg aiConfig) *geminiClient {
 				return http.ErrUseLastResponse
 			},
 		},
-		model:         cfg.model,
-		fallbackModel: cfg.fallbackModel,
+		model:           cfg.model,
+		fallbackModel:   cfg.fallbackModel,
+		maxOutputTokens: cfg.maxOutputTokens,
 	}
 }
 
 func (c *geminiClient) generate(ctx context.Context, model string, contents []geminiContent, tools bool) (geminiResponse, string, error) {
-	instruction := "You are ExperienceAI. Respond conversationally. Only request the provided ping, get_status, or launch_approved_app functions when the user explicitly asks for those actions. Never invent or claim an action succeeded; use the function response and its confirmed result. You do not have shell, file, screenshot, or desktop-control tools."
+	instruction := "You are ExperienceAI, a Windows personal assistant. Use only the typed native capabilities provided when the user explicitly requests an action. Prefer native application, browser, audio, media, display, document, folder, and system APIs; do not use Visual Autopilot for tasks those capabilities can complete. Never invent or claim success; rely on the confirmed function response. Sensitive Windows settings, application closing, and power actions require local approval and may be denied. Never request shell, arbitrary code execution, credentials, or unrestricted file paths. Document creation is limited to the configured local folder and never overwrites."
 	return c.generateWithInstruction(ctx, model, contents, tools, instruction)
 }
 
@@ -571,6 +578,22 @@ func (c *geminiClient) generateWithToolSetMeasured(
 	beforeRequest func(string) (int, error),
 	observeRequest func(visualInferenceDiagnostic),
 ) (geminiResponse, string, []visualInferenceDiagnostic, error) {
+	return c.generateWithToolSetMeasuredLimit(
+		ctx, model, contents, tools, instruction, toolSet, c.maxOutputTokens, beforeRequest, observeRequest,
+	)
+}
+
+func (c *geminiClient) generateWithToolSetMeasuredLimit(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	tools bool,
+	instruction string,
+	toolSet []geminiToolSet,
+	maxOutputTokens int,
+	beforeRequest func(string) (int, error),
+	observeRequest func(visualInferenceDiagnostic),
+) (geminiResponse, string, []visualInferenceDiagnostic, error) {
 	diagnostics := make([]visualInferenceDiagnostic, 0, 3)
 	activeModel := model
 	generate := func(requestModel string) (geminiResponse, error) {
@@ -583,7 +606,7 @@ func (c *geminiClient) generateWithToolSetMeasured(
 			}
 		}
 		started := time.Now()
-		result, err := c.generateOnce(ctx, requestModel, contents, tools, instruction, toolSet)
+		result, err := c.generateOnce(ctx, requestModel, contents, tools, instruction, toolSet, maxOutputTokens)
 		diagnostic := visualInferenceDiagnostic{
 			Model: requestModel, LatencyMS: time.Since(started).Milliseconds(),
 			EstimatedInputTokens: estimatedInput,
@@ -647,11 +670,15 @@ func (c *geminiClient) generateOnce(
 	useTools bool,
 	instructionText string,
 	toolSet []geminiToolSet,
+	maxOutputTokens int,
 ) (geminiResponse, error) {
 	instruction := textContent("", instructionText)
 	requestBody := geminiRequest{Contents: contents, SystemInstruction: &instruction}
 	requestBody.GenerationConfig.Temperature = 0.3
-	requestBody.GenerationConfig.MaxOutputTokens = maxGeminiOutputTokens
+	requestBody.GenerationConfig.MaxOutputTokens = maxOutputTokens
+	if requestBody.GenerationConfig.MaxOutputTokens < 1 {
+		requestBody.GenerationConfig.MaxOutputTokens = defaultAIConfig().maxOutputTokens
+	}
 	if useTools {
 		requestBody.Tools = toolSet
 		requestBody.ToolConfig = &struct {
@@ -744,32 +771,108 @@ func waitForRetry(ctx context.Context, delay time.Duration) error {
 }
 
 func nativeGeminiTools() []geminiToolSet {
+	stringSchema := func(description string, values ...string) map[string]any {
+		schema := map[string]any{"type": "STRING", "description": description}
+		if len(values) > 0 {
+			schema["enum"] = values
+		}
+		return schema
+	}
+	integerSchema := func(description string, minimum, maximum int) map[string]any {
+		return map[string]any{"type": "INTEGER", "description": description, "minimum": minimum, "maximum": maximum}
+	}
+	objectSchema := func(properties map[string]any, required ...string) map[string]any {
+		schema := map[string]any{"type": "OBJECT", "properties": properties}
+		if len(required) > 0 {
+			schema["required"] = required
+		}
+		return schema
+	}
+	apps := []string{"chrome", "brave", "edge", "firefox", "valorant", "riot_client", "spotify", "obs",
+		"discord", "vscode", "antigravity", "word", "notepad", "calculator"}
+	browsers := []string{"default", "chrome", "brave", "edge", "firefox"}
 	declarations := []geminiFunctionDeclaration{
 		{
 			Name:        "ping",
 			Description: "Check whether the Windows agent is connected.",
-			Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
+			Parameters:  objectSchema(map[string]any{}),
 		},
 		{
 			Name:        "get_status",
-			Description: "Get the Windows agent's restricted-mode status.",
-			Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
+			Description: "Get CPU, memory, GPU adapter, battery, network, Windows, and permission status.",
+			Parameters:  objectSchema(map[string]any{}),
 		},
 		{
 			Name:        "launch_approved_app",
 			Description: "Launch one approved app on the connected Windows agent.",
-			Parameters: map[string]any{
-				"type": "OBJECT",
-				"properties": map[string]any{
-					"app": map[string]any{
-						"type":        "STRING",
-						"enum":        []string{"notepad", "calculator"},
-						"description": "Must be notepad or calculator.",
-					},
-				},
-				"required": []string{"app"},
-			},
+			Parameters: objectSchema(map[string]any{
+				"app": stringSchema("Compatibility command; use notepad or calculator.", "notepad", "calculator"),
+			}, "app"),
 		},
+		{Name: "list_applications", Description: "List locally discovered installed applications from ExperienceAI's fixed allowlist.",
+			Parameters: objectSchema(map[string]any{})},
+		{Name: "launch_application", Description: "Launch an installed application from the fixed ExperienceAI registry.",
+			Parameters: objectSchema(map[string]any{"app": stringSchema("Allowlisted application ID.", apps...)}, "app")},
+		{Name: "manage_application", Description: "Focus, minimize, maximize, or gracefully close a permitted application. Closing requires local approval.",
+			Parameters: objectSchema(map[string]any{
+				"app":       stringSchema("Allowlisted application ID.", apps...),
+				"operation": stringSchema("Window operation.", "focus", "minimise", "maximize", "close"),
+			}, "app", "operation")},
+		{Name: "open_url", Description: "Open an absolute HTTP or HTTPS address in an installed browser; embedded credentials and other schemes are rejected.",
+			Parameters: objectSchema(map[string]any{
+				"url":     stringSchema("Absolute HTTP or HTTPS URL."),
+				"browser": stringSchema("Browser to use.", browsers...),
+			}, "url")},
+		{Name: "search_web", Description: "Search Google or YouTube using a validated query and optional installed browser.",
+			Parameters: objectSchema(map[string]any{
+				"engine":  stringSchema("Search engine.", "google", "youtube"),
+				"query":   stringSchema("Search phrase, up to 512 characters."),
+				"browser": stringSchema("Optional browser.", browsers...),
+			}, "engine", "query")},
+		{Name: "open_website", Description: "Open a named website from the fixed website allowlist.",
+			Parameters: objectSchema(map[string]any{
+				"target":  stringSchema("Website.", "google", "youtube", "twitch", "chatgpt"),
+				"browser": stringSchema("Optional browser.", browsers...),
+			}, "target")},
+		{Name: "spotify_search", Description: "Open a search in the installed Spotify application. Spotify handles sign-in and account restrictions.",
+			Parameters: objectSchema(map[string]any{
+				"query": stringSchema("Search phrase, up to 512 characters."),
+			}, "query")},
+		{Name: "list_audio_devices", Description: "List active speaker and microphone endpoints so a later audio command can target one.",
+			Parameters: objectSchema(map[string]any{})},
+		{Name: "audio_control", Description: "Read or change volume/mute on the default or explicitly selected audio endpoint. Changes require local approval.",
+			Parameters: objectSchema(map[string]any{
+				"target":      stringSchema("Audio flow.", "speakers", "microphone"),
+				"operation":   stringSchema("Audio operation.", "get", "set_volume", "mute", "unmute", "toggle_mute"),
+				"value":       integerSchema("Required for set_volume; percentage from 0 to 100.", 0, 100),
+				"endpoint_id": stringSchema("Optional exact ID from list_audio_devices."),
+			}, "target", "operation")},
+		{Name: "media_control", Description: "List or control a system media session through Windows media-session APIs.",
+			Parameters: objectSchema(map[string]any{
+				"operation": stringSchema("Media operation.", "list", "play", "pause", "toggle", "next", "previous"),
+				"app":       stringSchema("Optional media source filter.", "spotify", "chrome", "brave", "edge", "firefox"),
+			}, "operation")},
+		{Name: "display_action", Description: "List displays or set a supported display's brightness. Brightness changes require local approval.",
+			Parameters: objectSchema(map[string]any{
+				"operation":     stringSchema("Display operation.", "list", "set_brightness"),
+				"display_index": integerSchema("Display index from list; required for set_brightness.", 0, 15),
+				"value":         integerSchema("Brightness percentage; required for set_brightness.", 0, 100),
+			}, "operation")},
+		{Name: "create_document", Description: "Create a text or Word-compatible document in the locally configured document folder; existing files are never overwritten.",
+			Parameters: objectSchema(map[string]any{
+				"title":   stringSchema("File title, without a path."),
+				"content": stringSchema("Document body."),
+				"format":  stringSchema("Document format.", "txt", "docx"),
+				"folder":  stringSchema("Only the configured folder or the default documents folder.", "configured", "documents"),
+			}, "title", "content", "format", "folder")},
+		{Name: "open_folder", Description: "Open a supported Windows folder or the locally configured document folder in File Explorer.",
+			Parameters: objectSchema(map[string]any{
+				"folder": stringSchema("Folder alias; no raw paths are accepted.", "desktop", "documents", "downloads", "pictures", "music", "videos", "configured"),
+			}, "folder")},
+		{Name: "power_action", Description: "Lock, sleep, restart, or shut down Windows. Every action requires explicit local approval.",
+			Parameters: objectSchema(map[string]any{
+				"operation": stringSchema("Power action.", "lock", "sleep", "restart", "shutdown"),
+			}, "operation")},
 	}
 	return []geminiToolSet{{FunctionDeclarations: declarations}}
 }
@@ -1019,29 +1122,271 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 	if call.Args == nil {
 		args = []byte("{}")
 	}
+	readRawString := func(name string) (string, error) {
+		var value string
+		if err := json.Unmarshal(call.Args[name], &value); err != nil {
+			return "", fmt.Errorf("%s must be a string", name)
+		}
+		return value, nil
+	}
+	readString := func(name string) (string, error) {
+		value, err := readRawString(name)
+		return strings.TrimSpace(value), err
+	}
+	readInteger := func(name string) (int, error) {
+		var value int
+		if err := json.Unmarshal(call.Args[name], &value); err != nil {
+			return 0, fmt.Errorf("%s must be an integer", name)
+		}
+		return value, nil
+	}
+	validateKeys := func(required []string, optional ...string) error {
+		allowed := make(map[string]bool, len(required)+len(optional))
+		for _, name := range required {
+			allowed[name] = true
+			if _, exists := call.Args[name]; !exists {
+				return fmt.Errorf("%s is required", name)
+			}
+		}
+		for _, name := range optional {
+			allowed[name] = true
+		}
+		for name := range call.Args {
+			if !allowed[name] {
+				return fmt.Errorf("%s is not an allowed argument", name)
+			}
+		}
+		return nil
+	}
+	stringValue := func(name string, allowed ...string) (string, error) {
+		value, err := readString(name)
+		if err != nil {
+			return "", err
+		}
+		if len(allowed) > 0 && !oneOf(value, allowed...) {
+			return "", fmt.Errorf("%s has an unsupported value", name)
+		}
+		return value, nil
+	}
 	switch call.Name {
 	case "ping", "get_status":
-		if len(call.Args) != 0 {
+		if err := validateKeys(nil); err != nil {
 			return command{}, args, errors.New("this function accepts no arguments")
 		}
 		return command{Command: call.Name}, args, nil
 	case "launch_approved_app":
-		if len(call.Args) != 1 {
-			return command{}, args, errors.New("launch_approved_app requires only the app argument")
+		if err := validateKeys([]string{"app"}); err != nil {
+			return command{}, args, err
 		}
-		rawApp, exists := call.Args["app"]
-		if !exists {
-			return command{}, args, errors.New("launch_approved_app requires an app")
-		}
-		var app string
-		if err := json.Unmarshal(rawApp, &app); err != nil || !approvedApps[strings.ToLower(app)] {
+		app, err := readString("app")
+		app = strings.ToLower(app)
+		if err != nil || !approvedApps[app] {
 			return command{}, args, errors.New("app must be notepad or calculator")
 		}
-		app = strings.ToLower(app)
 		return command{Command: "launch_approved_app", App: app}, args, nil
+	case "list_applications", "list_audio_devices":
+		if err := validateKeys(nil); err != nil {
+			return command{}, args, errors.New("this function accepts no arguments")
+		}
+		return command{Command: call.Name}, args, nil
+	case "launch_application":
+		if err := validateKeys([]string{"app"}); err != nil {
+			return command{}, args, err
+		}
+		app, err := stringValue("app", mapKeys(nativeApps)...)
+		if err != nil {
+			return command{}, args, errors.New("app must be an application ID from the allowlist")
+		}
+		return command{Command: call.Name, App: app}, args, nil
+	case "manage_application":
+		if err := validateKeys([]string{"app", "operation"}); err != nil {
+			return command{}, args, err
+		}
+		app, appErr := stringValue("app", mapKeys(nativeApps)...)
+		operation, operationErr := stringValue("operation", "focus", "minimise", "maximize", "close")
+		if appErr != nil || operationErr != nil {
+			return command{}, args, errors.New("app or operation is not allowlisted")
+		}
+		return command{Command: call.Name, App: app, Operation: operation}, args, nil
+	case "open_url":
+		if err := validateKeys([]string{"url"}, "browser"); err != nil {
+			return command{}, args, err
+		}
+		address, err := stringValue("url")
+		if err != nil || !safeHTTPURL(address) {
+			return command{}, args, errors.New("url must be an absolute HTTP or HTTPS address without embedded credentials")
+		}
+		browser := "default"
+		if _, exists := call.Args["browser"]; exists {
+			browser, err = stringValue("browser", "default", "chrome", "brave", "edge", "firefox")
+			if err != nil {
+				return command{}, args, errors.New("browser is not allowlisted")
+			}
+		}
+		return command{Command: call.Name, URL: address, Browser: browser}, args, nil
+	case "search_web":
+		if err := validateKeys([]string{"engine", "query"}, "browser"); err != nil {
+			return command{}, args, err
+		}
+		engine, engineErr := stringValue("engine", "google", "youtube")
+		query, queryErr := stringValue("query")
+		if engineErr != nil || queryErr != nil || query == "" || len(query) > 512 {
+			return command{}, args, errors.New("engine or query is invalid")
+		}
+		browser := "default"
+		if _, exists := call.Args["browser"]; exists {
+			browser, err = stringValue("browser", "default", "chrome", "brave", "edge", "firefox")
+			if err != nil {
+				return command{}, args, errors.New("browser is not allowlisted")
+			}
+		}
+		return command{Command: call.Name, Engine: engine, Query: query, Browser: browser}, args, nil
+	case "open_website":
+		if err := validateKeys([]string{"target"}, "browser"); err != nil {
+			return command{}, args, err
+		}
+		target, err := stringValue("target", "google", "youtube", "twitch", "chatgpt")
+		if err != nil {
+			return command{}, args, errors.New("target is not an allowlisted website")
+		}
+		browser := "default"
+		if _, exists := call.Args["browser"]; exists {
+			browser, err = stringValue("browser", "default", "chrome", "brave", "edge", "firefox")
+			if err != nil {
+				return command{}, args, errors.New("browser is not allowlisted")
+			}
+		}
+		return command{Command: call.Name, Target: target, Browser: browser}, args, nil
+	case "spotify_search":
+		if err := validateKeys([]string{"query"}); err != nil {
+			return command{}, args, err
+		}
+		query, err := stringValue("query")
+		if err != nil || query == "" || len(query) > 512 {
+			return command{}, args, errors.New("query must contain 1-512 characters")
+		}
+		return command{Command: call.Name, Query: query}, args, nil
+	case "audio_control":
+		if err := validateKeys([]string{"target", "operation"}, "value", "endpoint_id"); err != nil {
+			return command{}, args, err
+		}
+		target, targetErr := stringValue("target", "speakers", "microphone")
+		operation, operationErr := stringValue("operation", "get", "set_volume", "mute", "unmute", "toggle_mute")
+		if targetErr != nil || operationErr != nil {
+			return command{}, args, errors.New("target or audio operation is invalid")
+		}
+		requested := command{Command: call.Name, Target: target, Operation: operation}
+		if _, exists := call.Args["value"]; exists {
+			requested.Value, err = readInteger("value")
+			if err != nil || requested.Value < 0 || requested.Value > 100 {
+				return command{}, args, errors.New("value must be an integer from 0 to 100")
+			}
+		} else if operation == "set_volume" {
+			return command{}, args, errors.New("value is required for set_volume")
+		}
+		if _, exists := call.Args["endpoint_id"]; exists {
+			requested.EndpointID, err = stringValue("endpoint_id")
+			if err != nil || len(requested.EndpointID) > 512 {
+				return command{}, args, errors.New("endpoint_id is invalid")
+			}
+		}
+		if !validCommand(requested) {
+			return command{}, args, errors.New("audio arguments failed local allowlist validation")
+		}
+		return requested, args, nil
+	case "media_control":
+		if err := validateKeys([]string{"operation"}, "app"); err != nil {
+			return command{}, args, err
+		}
+		operation, err := stringValue("operation", "list", "play", "pause", "toggle", "next", "previous")
+		if err != nil {
+			return command{}, args, errors.New("media operation is invalid")
+		}
+		requested := command{Command: call.Name, Operation: operation}
+		if _, exists := call.Args["app"]; exists {
+			requested.App, err = stringValue("app", "spotify", "chrome", "brave", "edge", "firefox")
+			if err != nil {
+				return command{}, args, errors.New("media source is invalid")
+			}
+		}
+		return requested, args, nil
+	case "display_action":
+		if err := validateKeys([]string{"operation"}, "display_index", "value"); err != nil {
+			return command{}, args, err
+		}
+		operation, err := stringValue("operation", "list", "set_brightness")
+		if err != nil {
+			return command{}, args, errors.New("display operation is invalid")
+		}
+		requested := command{Command: call.Name, Operation: operation}
+		if operation == "set_brightness" {
+			if _, exists := call.Args["display_index"]; !exists {
+				return command{}, args, errors.New("display_index is required for set_brightness")
+			}
+			if _, exists := call.Args["value"]; !exists {
+				return command{}, args, errors.New("value is required for set_brightness")
+			}
+			requested.DisplayIdx, err = readInteger("display_index")
+			if err != nil {
+				return command{}, args, errors.New("display_index must be an integer")
+			}
+			requested.Value, err = readInteger("value")
+			if err != nil {
+				return command{}, args, errors.New("value must be an integer")
+			}
+		} else if len(call.Args) != 1 {
+			return command{}, args, errors.New("list does not accept display_index or value")
+		}
+		if !validCommand(requested) {
+			return command{}, args, errors.New("display arguments failed local allowlist validation")
+		}
+		return requested, args, nil
+	case "create_document":
+		if err := validateKeys([]string{"title", "content", "format", "folder"}); err != nil {
+			return command{}, args, err
+		}
+		title, titleErr := stringValue("title")
+		content, contentErr := readRawString("content")
+		format, formatErr := stringValue("format", "txt", "docx")
+		folder, folderErr := stringValue("folder", "configured", "documents")
+		if titleErr != nil || contentErr != nil || formatErr != nil || folderErr != nil {
+			return command{}, args, errors.New("document arguments are invalid")
+		}
+		requested := command{Command: call.Name, Title: title, Content: content, Format: format, Folder: folder}
+		if !validCommand(requested) {
+			return command{}, args, errors.New("document arguments failed local allowlist validation")
+		}
+		return requested, args, nil
+	case "open_folder":
+		if err := validateKeys([]string{"folder"}); err != nil {
+			return command{}, args, err
+		}
+		folder, err := stringValue("folder", "desktop", "documents", "downloads", "pictures", "music", "videos", "configured")
+		if err != nil {
+			return command{}, args, errors.New("folder is not allowlisted")
+		}
+		return command{Command: call.Name, Folder: folder}, args, nil
+	case "power_action":
+		if err := validateKeys([]string{"operation"}); err != nil {
+			return command{}, args, err
+		}
+		operation, err := stringValue("operation", "lock", "sleep", "restart", "shutdown")
+		if err != nil {
+			return command{}, args, errors.New("power operation is not allowlisted")
+		}
+		return command{Command: call.Name, Operation: operation}, args, nil
 	default:
 		return command{}, args, errors.New("function name is not allowlisted")
 	}
+}
+
+func mapKeys(values map[string]bool) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func rejectedToolOutcome(call geminiFunctionCall, code, message string) toolOutcome {
@@ -1123,7 +1468,12 @@ func canonicalActionNames(actions []chatAction) string {
 	names := make([]string, 0, len(actions))
 	for _, action := range actions {
 		name := action.Name
-		if name != "ping" && name != "get_status" && name != "launch_approved_app" {
+		switch name {
+		case "ping", "get_status", "launch_approved_app", "list_applications", "launch_application",
+			"manage_application", "open_url", "search_web", "open_website", "spotify_search",
+			"list_audio_devices", "audio_control", "media_control", "display_action",
+			"create_document", "open_folder", "power_action":
+		default:
 			name = "unallowlisted"
 		}
 		outcome := action.Outcome

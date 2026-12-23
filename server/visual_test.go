@@ -79,6 +79,10 @@ func TestVisualTaskPassesScreenshotToGeminiAndExecutesValidatedAction(t *testing
 			t.Errorf("decode provider request: %v", err)
 			return
 		}
+		if payload.GenerationConfig.MaxOutputTokens != maxGeminiOutputTokens {
+			t.Errorf("visual output limit=%d, want %d",
+				payload.GenerationConfig.MaxOutputTokens, maxGeminiOutputTokens)
+		}
 		if payload.SystemInstruction == nil ||
 			!strings.Contains(rawPartText(payload.SystemInstruction.Parts[0]), "untrusted") {
 			t.Error("visual safety instruction was not supplied")

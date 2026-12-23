@@ -2,7 +2,7 @@
 
 This VPS-ready bridge serves `GET /healthz`, an authenticated WebSocket at `/ws`, and authenticated HTTP command endpoints. The desktop initiates an outbound WSS connection, authenticates with its bearer token, then sends a bounded JSON registration frame containing its UUID. The bridge keeps the connection open to relay allowlisted commands and Visual Autopilot tasks. It writes connection, command, AI, and task metrics to rotating JSON Lines logs.
 
-Restricted commands remain `ping`, `get_status`, and `launch_approved_app` for Notepad or Calculator only. Visual Autopilot is a separate, locally enabled mode with bounded screenshots and typed desktop actions; it has no shell or arbitrary process execution. The Windows agent independently enforces local mode, a sensitive-action approval gate, and an emergency stop. The authenticated AI chat endpoint and deterministic voice endpoint remain available.
+The direct device-command and voice endpoints retain their narrow legacy actions (`ping`, `get_status`, and Notepad/Calculator launch). Authenticated AI chat can additionally invoke the locally allowlisted native capabilities documented below. Visual Autopilot is a separate, locally enabled mode with bounded screenshots and typed desktop actions; it has no shell or arbitrary process execution. The Windows agent independently validates native commands and enforces local approval gates and emergency stop.
 
 ## Configuration
 
@@ -27,12 +27,13 @@ Use the first value for `BRIDGE_TOKEN` and enter it in the Windows app. Use the 
 | `GOOGLE_AI_MODEL` | `gemini-3.1-flash-lite` | Primary model name |
 | `GOOGLE_AI_FALLBACK_MODEL` | unset | Optional fallback; disabled by default and used only after primary 429/503 retries fail |
 | `AI_REQUEST_TIMEOUT_SECONDS` | `35` | Overall chat/provider timeout, from 5 to 120 seconds |
+| `AI_MAX_OUTPUT_TOKENS` | `4096` | Maximum Gemini response size, from 256 to 8192 tokens |
 | `AI_MAX_CONCURRENT_REQUESTS` | `2` | Concurrent AI requests, from 1 to 32 |
 | `AI_HISTORY_TURNS` | `8` | Maximum retained turns per conversation, from 1 to 100 |
 | `AI_SESSION_TTL_MINUTES` | `60` | Idle session expiration, from 1 to 1440 minutes |
 | `AI_MAX_SESSIONS` | `64` | Maximum in-memory conversations, from 1 to 256 |
 | `AI_RATE_LIMIT_PER_MINUTE` | `20` | Requests per minute per authenticated API token |
-| `AI_MAX_TOOL_CALLS` | `3` | Maximum tool calls per chat request, from 1 to 10 |
+| `AI_MAX_TOOL_CALLS` | `8` | Maximum tool calls per chat request, from 1 to 20 |
 | `VISUAL_MAX_ACTIVE_TASKS` | `2` | Concurrent visual tasks across devices, from 1 to 8 |
 | `VISUAL_MAX_QUEUED_PER_DEVICE` | `4` | Waiting tasks per device, from 1 to 32 |
 | `VISUAL_MAX_TOOL_CALLS` | `25` | Maximum visual tool calls per task, from 1 to 100 |
@@ -58,7 +59,7 @@ curl -X POST https://your-domain.example/api/v1/devices/DEVICE-UUID/commands \
   -d '{"command":"launch_approved_app","app":"notepad"}'
 ```
 
-For voice integrations, send speech-to-text output to the transcript endpoint. Only these exact phrases (case-insensitive) are recognized: `ping`, `check connection`, `status`, `check status`, `open notepad`, and `open calculator`. Other text is rejected; it is never interpreted as a shell command.
+For voice integrations, send speech-to-text output to the transcript endpoint. Only these exact phrases (case-insensitive) are recognized: `ping`, `check connection`, `status`, `check status`, `open notepad`, and `open calculator`. Other text is rejected; it is never interpreted as a shell command. Native actions are available through the authenticated chat API and typed Gemini functions, not through this narrow transcript endpoint.
 
 ```sh
 curl -X POST https://your-domain.example/api/v1/devices/DEVICE-UUID/voice \
@@ -102,7 +103,11 @@ curl --silent --show-error --fail-with-body \
 
 The JSON response includes `reply`, `actions`, `session_id`, `request_id`, actual `model`, `latency_ms`, and `token_usage`. Action outcomes are `executed`, `failed`, `unknown`, `not_executed`, `rejected`, or `deduplicated`. A tool action is reported as successful only when the Windows agent replies with `ok: true`. If delivery may have occurred but the reply is lost, the action is reported as `unknown` and is not automatically retried. The AI receives this actual result as a Gemini `functionResponse` before composing its final reply.
 
-Only native `ping`, `get_status`, and `launch_approved_app` declarations are supplied. The bridge independently validates every function and argument against the same server-side command allowlist; Notepad and Calculator are the only launch targets. Arbitrary model output is never executed as code. General conversation does not require a connected device; if the model requests a tool while the device is offline, the model receives a not-executed result.
+Gemini receives typed declarations for application discovery/launch/window management, validated HTTP(S) navigation, Google/YouTube search, named websites, Spotify search, audio endpoint queries and controls, media sessions, display listing/brightness, bounded document creation, supported folders, system status, and approved power actions. Simple supported requests such as launching an allowlisted app, opening a named website, searching Google/YouTube, and setting volume are routed deterministically without an inference. The bridge strictly checks argument names, types, enum values, URL schemes, size limits, and required fields before forwarding; the Windows agent validates them again.
+
+The application registry contains Chrome, Brave, Edge, Firefox, VALORANT/Riot Client, Spotify, OBS, Discord, VS Code, Antigravity, Word, Notepad, and Calculator. App paths and the document destination are configured locally in the WPF app. Documents are limited to that folder or the default ExperienceAI documents folder and are created with no-overwrite semantics. Audio endpoint IDs select a device for an individual operation; the bridge does not change Windows' system-wide default audio endpoint. Spotify features depend on its installed app, signed-in account, and active Windows media session. Brightness changes return an explicit unsupported result when the monitor lacks a supported control.
+
+The Windows app requires local approval for volume/mute changes, brightness changes, application closing, and power actions. The owner can deny the approval or use emergency stop. No unrestricted shell, arbitrary code execution, or raw file path tool is supplied. Visual Autopilot remains a separate, locally enabled experimental capability and is not used for ordinary native actions. General conversation does not require a connected device; if the model requests a tool while the device is offline, the model receives a not-executed result.
 
 ## Visual Autopilot tasks
 

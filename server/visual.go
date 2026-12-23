@@ -984,8 +984,8 @@ func (c *geminiClient) runVisualTask(
 			}
 			requestDiagnostics = append(requestDiagnostics, diagnostic)
 		}
-		providerResponse, usedModel, _, err := c.generateWithToolSetMeasured(
-			ctx, activeModel, contents, useTools, visualSystemInstruction, visualTools,
+		providerResponse, usedModel, _, err := c.generateWithToolSetMeasuredLimit(
+			ctx, activeModel, contents, useTools, visualSystemInstruction, visualTools, maxGeminiOutputTokens,
 			beforeRequest, observeRequest,
 		)
 		run.model = usedModel

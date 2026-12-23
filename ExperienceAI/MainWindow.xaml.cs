@@ -16,6 +16,7 @@ public partial class MainWindow : Window
 {
     private readonly ConnectionStore _store = new(Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExperienceAI"));
+    private readonly NativeSettingsStore _nativeSettings;
     private string? _savedEndpoint;
     private readonly ActivityLogger _activityLogger = new();
     private readonly TaskBorder _taskBorder = new();
@@ -35,14 +36,27 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        _nativeSettings = new NativeSettingsStore(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExperienceAI"));
         _deviceId = DeviceIdentity.GetOrCreate();
         EndpointTextBox.TextChanged += (_, _) => UpdateSavedHint();
         TokenBox.PasswordChanged += (_, _) => UpdateSavedHint();
         RestoreConnection();
+        try
+        {
+            _ = _nativeSettings.Current;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
+                                   System.Text.Json.JsonException or ArgumentException)
+        {
+            ShowFeedback("Native capability settings could not be loaded. Open Native settings to repair them.");
+            LogActivity("Native capability settings could not be loaded: " + ex.Message);
+        }
         _manualInputMonitor = new ManualInputMonitor(_visualGate, () => IsActive, LogActivity);
         DeviceNameText.Text = $"{Environment.MachineName} · {_deviceId[..8]}";
         DeviceNameText.ToolTip = _deviceId;
-        var dispatcher = new RestrictedCommandDispatcher(_visualGate, RequestSensitiveApprovalAsync, LogActivity);
+        var dispatcher = new RestrictedCommandDispatcher(
+            _visualGate, RequestSensitiveApprovalAsync, LogActivity, _nativeSettings);
         _desktop = dispatcher.Desktop;
         _connection = new WebSocketConnection(
             dispatcher,
@@ -387,6 +401,22 @@ public partial class MainWindow : Window
         _diagnostics.Activate();
     }
 
+    private void ConfigureNative_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var settings = new NativeSettingsWindow(_nativeSettings) { Owner = this };
+            if (settings.ShowDialog() == true)
+                LogActivity("Native capability settings saved.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
+                                   System.Text.Json.JsonException or ArgumentException)
+        {
+            ShowFeedback("Native capability settings could not be opened: " + ex.Message);
+            LogActivity("Native capability settings could not be opened: " + ex.Message);
+        }
+    }
+
     private async Task<bool> RequestSensitiveApprovalAsync(string description, CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
@@ -405,7 +435,7 @@ public partial class MainWindow : Window
             UpdateTaskBorder();
             ApprovalDescription.Text = description;
             SensitiveApprovalPanel.Visibility = Visibility.Visible;
-            LogActivity("A sensitive desktop action is awaiting local approval.");
+            LogActivity("A native or desktop action is awaiting local approval.");
         });
         if (completion.Task.IsCompleted) return await completion.Task;
         using var registration = cancellationToken.Register(() =>
@@ -415,13 +445,13 @@ public partial class MainWindow : Window
 
     private void ApproveSensitiveAction_Click(object sender, RoutedEventArgs e)
     {
-        LogActivity("Sensitive desktop action approved locally.");
+        LogActivity("A local action was approved.");
         ResolveSensitiveApproval(true);
     }
 
     private void DenySensitiveAction_Click(object sender, RoutedEventArgs e)
     {
-        LogActivity("Sensitive desktop action denied locally.");
+        LogActivity("A local action was denied.");
         ResolveSensitiveApproval(false);
     }
 

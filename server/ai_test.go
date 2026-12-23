@@ -26,6 +26,10 @@ func TestChatConversationRetainsSessionHistory(t *testing.T) {
 			http.Error(response, "bad request", http.StatusBadRequest)
 			return
 		}
+		if payload.GenerationConfig.MaxOutputTokens != defaultAIConfig().maxOutputTokens {
+			t.Errorf("chat output limit=%d, want %d",
+				payload.GenerationConfig.MaxOutputTokens, defaultAIConfig().maxOutputTokens)
+		}
 		if request.URL.Path != "/v1beta/models/gemini-3.1-flash-lite:generateContent" {
 			t.Errorf("unexpected provider path %q", request.URL.Path)
 		}
@@ -84,6 +88,7 @@ func TestChatFunctionCallingPreservesSignatureAndCallID(t *testing.T) {
 			t.Errorf("decode provider request: %v", err)
 			return
 		}
+
 		if calls.Add(1) == 1 {
 			writeGeminiParts(response,
 				json.RawMessage(`{"functionCall":{"id":"call-123","name":"launch_approved_app","args":{"app":"notepad"}},"thoughtSignature":"internal-signature-must-stay-private"}`))
@@ -139,7 +144,7 @@ func TestChatFunctionCallingPreservesSignatureAndCallID(t *testing.T) {
 	}
 
 	response := harness.post(chatRequest{
-		Message: "Open Notepad.", SessionID: "signature-session", RequestID: "signature-request", DeviceID: testDeviceID,
+		Message: "Could you open Notepad for me?", SessionID: "signature-session", RequestID: "signature-request", DeviceID: testDeviceID,
 	}, testAPIToken)
 	if response.Code != http.StatusOK {
 		t.Fatalf("chat status=%d body=%s", response.Code, response.Body)
@@ -368,7 +373,7 @@ func TestChatDuplicateFunctionCallAndRequestRetryExecuteOnce(t *testing.T) {
 		return commandReply{OK: true, Message: "Started approved app: calculator."}, true, nil
 	}
 	body := chatRequest{
-		Message: "Start calculator.", SessionID: "dedupe-session", RequestID: "dedupe-request", DeviceID: testDeviceID,
+		Message: "Could you start Calculator for me?", SessionID: "dedupe-session", RequestID: "dedupe-request", DeviceID: testDeviceID,
 	}
 	first := harness.post(body, testAPIToken)
 	second := harness.post(body, testAPIToken)
@@ -621,5 +626,153 @@ func TestToolFailureIsNotRetriedAfterAmbiguousExecution(t *testing.T) {
 	})
 	if executions.Load() != 1 || result.action.Outcome != "unknown" || result.result["error"] != "execution_unknown" {
 		t.Fatalf("ambiguous action result was retried or misreported: %#v", result)
+	}
+}
+
+func TestNativeFunctionArgumentsAreStrictlyTypedAndAllowlisted(t *testing.T) {
+	tests := []struct {
+		name        string
+		function    string
+		arguments   string
+		wantCommand string
+		wantContent string
+		wantError   bool
+	}{
+		{name: "list apps", function: "list_applications", arguments: `{}`, wantCommand: "list_applications"},
+		{name: "launch application", function: "launch_application", arguments: `{"app":"calculator"}`, wantCommand: "launch_application"},
+		{name: "manage application", function: "manage_application", arguments: `{"app":"notepad","operation":"focus"}`, wantCommand: "manage_application"},
+		{name: "validated URL", function: "open_url", arguments: `{"url":"https://example.com","browser":"default"}`, wantCommand: "open_url"},
+		{name: "reject file URL", function: "open_url", arguments: `{"url":"file:///C:/Windows/win.ini"}`, wantError: true},
+		{name: "reject arbitrary argument", function: "launch_application", arguments: `{"app":"notepad","path":"C:/secret"}`, wantError: true},
+		{name: "web search", function: "search_web", arguments: `{"engine":"google","query":"weather"}`, wantCommand: "search_web"},
+		{name: "named website", function: "open_website", arguments: `{"target":"twitch"}`, wantCommand: "open_website"},
+		{name: "Spotify search", function: "spotify_search", arguments: `{"query":"jazz"}`, wantCommand: "spotify_search"},
+		{name: "list audio endpoints", function: "list_audio_devices", arguments: `{}`, wantCommand: "list_audio_devices"},
+		{name: "reject missing volume", function: "audio_control", arguments: `{"target":"speakers","operation":"set_volume"}`, wantError: true},
+		{name: "allow zero volume", function: "audio_control", arguments: `{"target":"speakers","operation":"set_volume","value":0}`, wantCommand: "audio_control"},
+		{name: "media playback", function: "media_control", arguments: `{"operation":"pause"}`, wantCommand: "media_control"},
+		{name: "reject missing brightness fields", function: "display_action", arguments: `{"operation":"set_brightness"}`, wantError: true},
+		{name: "allow brightness list", function: "display_action", arguments: `{"operation":"list"}`, wantCommand: "display_action"},
+		{name: "allow supported folder", function: "open_folder", arguments: `{"folder":"documents"}`, wantCommand: "open_folder"},
+		{name: "allow bounded document", function: "create_document", arguments: `{"title":"Notes","content":"hello","format":"txt","folder":"configured"}`, wantCommand: "create_document"},
+		{name: "preserve document whitespace", function: "create_document", arguments: `{"title":"Notes","content":" \nhello\n ","format":"txt","folder":"configured"}`, wantCommand: "create_document", wantContent: " \nhello\n "},
+		{name: "reject raw document path", function: "create_document", arguments: `{"title":"Notes","content":"hello","format":"txt","folder":"C:/Users"}`, wantError: true},
+		{name: "allow locally approved power request", function: "power_action", arguments: `{"operation":"shutdown"}`, wantCommand: "power_action"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			args := make(map[string]json.RawMessage)
+			if err := json.Unmarshal([]byte(test.arguments), &args); err != nil {
+				t.Fatal(err)
+			}
+			requested, _, err := commandForFunction(geminiFunctionCall{Name: test.function, Args: args})
+			if test.wantError {
+				if err == nil {
+					t.Fatal("expected invalid function arguments to be rejected")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("valid function arguments were rejected: %v", err)
+			}
+			if requested.Command != test.wantCommand {
+				t.Fatalf("command=%q, want %q", requested.Command, test.wantCommand)
+			}
+			if test.wantContent != "" && requested.Content != test.wantContent {
+				t.Fatalf("document content=%q, want %q", requested.Content, test.wantContent)
+			}
+		})
+	}
+}
+
+func TestNativeGeminiToolDeclarationsExposeTypedCapabilities(t *testing.T) {
+	tools := nativeGeminiTools()
+	if len(tools) != 1 {
+		t.Fatalf("got %d tool sets, want one", len(tools))
+	}
+	got := make(map[string]bool)
+	for _, declaration := range tools[0].FunctionDeclarations {
+		got[declaration.Name] = true
+		if declaration.Parameters["type"] != "OBJECT" {
+			t.Errorf("%s has no object parameter schema", declaration.Name)
+		}
+	}
+	for _, name := range []string{
+		"ping", "get_status", "launch_approved_app", "list_applications", "launch_application",
+		"manage_application", "open_url", "search_web", "open_website", "spotify_search",
+		"list_audio_devices", "audio_control", "media_control", "display_action", "create_document",
+		"open_folder", "power_action",
+	} {
+		if !got[name] {
+			t.Errorf("missing native tool declaration %q", name)
+		}
+	}
+}
+
+func TestNativeIntentRouterHandlesSimpleRequestsWithoutGemini(t *testing.T) {
+	tests := []struct {
+		message string
+		name    string
+		args    map[string]string
+	}{
+		{message: "ping", name: "ping", args: map[string]string{}},
+		{message: "check status", name: "get_status", args: map[string]string{}},
+		{message: "open Calculator", name: "launch_application", args: map[string]string{"app": "calculator"}},
+		{message: "open Twitch", name: "open_website", args: map[string]string{"target": "twitch", "browser": "default"}},
+		{message: "search Google for Go testing", name: "search_web", args: map[string]string{"engine": "google", "query": "Go testing", "browser": "default"}},
+		{message: "set volume to 0%", name: "audio_control", args: map[string]string{"target": "speakers", "operation": "set_volume"}},
+		{message: "mute microphone", name: "audio_control", args: map[string]string{"target": "microphone", "operation": "mute"}},
+		{message: "pause music", name: "media_control", args: map[string]string{"operation": "pause"}},
+	}
+	for _, test := range tests {
+		t.Run(test.message, func(t *testing.T) {
+			call, matched := deterministicNativeIntent(test.message)
+			if !matched || call.Name != test.name {
+				t.Fatalf("call=%#v matched=%t, want %q", call, matched, test.name)
+			}
+			for key, expected := range test.args {
+				var actual string
+				if err := json.Unmarshal(call.Args[key], &actual); err != nil {
+					t.Fatalf("argument %q has unexpected type: %s", key, call.Args[key])
+				}
+				if actual != expected {
+					t.Errorf("%s=%q, want %q", key, actual, expected)
+				}
+			}
+		})
+	}
+}
+
+func TestNativeActionAuditNamesAreNotMarkedUnallowlisted(t *testing.T) {
+	actions := []chatAction{
+		{Name: "launch_application", Outcome: "executed"},
+		{Name: "audio_control", Outcome: "failed"},
+		{Name: "power_action", Outcome: "rejected"},
+	}
+	got := canonicalActionNames(actions)
+	if strings.Contains(got, "unallowlisted") {
+		t.Fatalf("supported native capability was logged as unallowlisted: %s", got)
+	}
+}
+
+func TestAIOutputAndToolBudgetsAreConfigurableAndBounded(t *testing.T) {
+	t.Setenv("AI_MAX_OUTPUT_TOKENS", "2048")
+	t.Setenv("AI_MAX_TOOL_CALLS", "12")
+	config, err := loadAIConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.maxOutputTokens != 2048 || config.maxToolCalls != 12 {
+		t.Fatalf("unexpected AI limits: output=%d tools=%d", config.maxOutputTokens, config.maxToolCalls)
+	}
+
+	t.Setenv("AI_MAX_OUTPUT_TOKENS", "255")
+	if _, err := loadAIConfig(); err == nil {
+		t.Fatal("out-of-range output-token limit was accepted")
+	}
+	t.Setenv("AI_MAX_OUTPUT_TOKENS", "4096")
+	t.Setenv("AI_MAX_TOOL_CALLS", "21")
+	if _, err := loadAIConfig(); err == nil {
+		t.Fatal("out-of-range tool-call limit was accepted")
 	}
 }

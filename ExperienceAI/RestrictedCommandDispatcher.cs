@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.ComponentModel;
+using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -15,6 +16,45 @@ public sealed class RemoteCommand
 
     [JsonPropertyName("app")]
     public string? App { get; set; }
+
+    [JsonPropertyName("operation")]
+    public string? Operation { get; set; }
+
+    [JsonPropertyName("browser")]
+    public string? Browser { get; set; }
+
+    [JsonPropertyName("url")]
+    public string? Url { get; set; }
+
+    [JsonPropertyName("engine")]
+    public string? Engine { get; set; }
+
+    [JsonPropertyName("query")]
+    public string? Query { get; set; }
+
+    [JsonPropertyName("target")]
+    public string? Target { get; set; }
+
+    [JsonPropertyName("value")]
+    public int? Value { get; set; }
+
+    [JsonPropertyName("endpoint_id")]
+    public string? EndpointId { get; set; }
+
+    [JsonPropertyName("display_index")]
+    public int? DisplayIndex { get; set; }
+
+    [JsonPropertyName("folder")]
+    public string? Folder { get; set; }
+
+    [JsonPropertyName("title")]
+    public string? Title { get; set; }
+
+    [JsonPropertyName("content")]
+    public string? Content { get; set; }
+
+    [JsonPropertyName("format")]
+    public string? Format { get; set; }
 
     [JsonPropertyName("task_id")]
     public string? TaskId { get; set; }
@@ -79,6 +119,7 @@ public sealed class RestrictedCommandDispatcher
         };
     private readonly VisualAutopilotGate _visualGate;
     private readonly VisualDesktopController _visualDesktop;
+    private readonly NativeCapabilityRegistry _nativeCapabilities;
     private readonly Action<string> _log;
 
     internal VisualDesktopController Desktop => _visualDesktop;
@@ -87,12 +128,28 @@ public sealed class RestrictedCommandDispatcher
         VisualAutopilotGate? visualGate = null,
         Func<string, CancellationToken, Task<bool>>? approve = null,
         Action<string>? log = null)
+        : this(visualGate, approve, log, null, null)
+    {
+    }
+
+    internal RestrictedCommandDispatcher(
+        VisualAutopilotGate? visualGate,
+        Func<string, CancellationToken, Task<bool>>? approve,
+        Action<string>? log,
+        NativeSettingsStore? nativeSettings,
+        IProcessStarter? processStarter = null)
     {
         _visualGate = visualGate ?? new VisualAutopilotGate();
         _log = log ?? (_ => { });
+        var localApproval = approve ?? ((_, _) => Task.FromResult(false));
         _visualDesktop = new VisualDesktopController(
             _visualGate,
-            approve ?? ((_, _) => Task.FromResult(false)));
+            localApproval);
+        _nativeCapabilities = new NativeCapabilityRegistry(
+            nativeSettings ?? new NativeSettingsStore(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExperienceAI")),
+            localApproval,
+            processStarter);
     }
 
     public async Task<CommandReply> DispatchAsync(RemoteCommand command, CancellationToken cancellationToken)
@@ -107,12 +164,7 @@ public sealed class RestrictedCommandDispatcher
             case "ping":
                 return new CommandReply(command.Id, true, "pong");
             case "get_status":
-                return new CommandReply(
-                    command.Id,
-                    true,
-                    _visualGate.IsEnabled
-                        ? $"Visual Autopilot enabled; Windows {Environment.OSVersion.Version}."
-                        : $"Restricted mode; Windows {Environment.OSVersion.Version}.");
+                return await DispatchNativeAsync(command, cancellationToken);
             case "launch_approved_app":
                 return LaunchApprovedApp(command);
             case "visual_task_start":
@@ -145,8 +197,32 @@ public sealed class RestrictedCommandDispatcher
                     return new CommandReply(command.Id, false, "Visual action cancelled.");
                 }
             default:
+                var nativeReply = await DispatchNativeAsync(command, cancellationToken);
+                if (nativeReply.ErrorCode != "command_not_allowlisted")
+                    return nativeReply;
                 _log($"Rejected command '{command.Command ?? "(missing)"}'.");
-                return new CommandReply(command.Id, false, "Command is not allowlisted.");
+                return nativeReply;
+        }
+    }
+
+    private async Task<CommandReply> DispatchNativeAsync(RemoteCommand command, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var result = await _nativeCapabilities.DispatchAsync(command, cancellationToken);
+            return result ?? new CommandReply(command.Id, false, "Command is not allowlisted.",
+                ErrorCode: "command_not_allowlisted");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new CommandReply(command.Id, false, "Native capability was cancelled.", ErrorCode: "cancelled");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
+                                   System.Text.Json.JsonException or System.Security.SecurityException)
+        {
+            _log($"Native capability '{command.Command}' failed: {ex.Message}");
+            return new CommandReply(command.Id, false, "Native settings could not be loaded or saved.",
+                ErrorCode: "native_settings_error");
         }
     }
 

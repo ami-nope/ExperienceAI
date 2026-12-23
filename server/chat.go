@@ -95,6 +95,31 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
+	if call, matched := deterministicNativeIntent(body.Message); matched {
+		started := time.Now()
+		outcome := executeFunctionCall(request.Context(), body.DeviceID, call, b.aiExecutor)
+		replyText := summarizeActions([]chatAction{outcome.action})
+		if replyText == "" {
+			replyText = "The native action returned no confirmed result."
+		}
+		result := chatResponse{
+			Reply: replyText,
+			Actions: []chatAction{outcome.action},
+			SessionID: body.SessionID,
+			RequestID: requestID,
+			Model: "native-router",
+			LatencyMS: time.Since(started).Milliseconds(),
+			Usage: tokenUsage{ToolCallCount: 1},
+		}
+		b.aiSessions.appendTurn(entry, chatTurn{Contents: []geminiContent{
+			textContent("user", body.Message), textContent("model", replyText),
+		}})
+		b.aiSessions.cacheReply(entry, idempotencyKey, fingerprint, result, time.Now())
+		b.logAIRequest(body.DeviceID, result, "native")
+		writeChatResponse(response, result)
+		return
+	}
+
 	select {
 	case b.aiSemaphore <- struct{}{}:
 		defer func() { <-b.aiSemaphore }()

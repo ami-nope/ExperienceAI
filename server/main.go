@@ -11,6 +11,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,6 +30,11 @@ const visualCommandTimeout = 2 * time.Minute
 
 var deviceIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 var approvedApps = map[string]bool{"notepad": true, "calculator": true}
+var nativeApps = map[string]bool{
+	"chrome": true, "brave": true, "edge": true, "firefox": true, "valorant": true,
+	"riot_client": true, "spotify": true, "obs": true, "discord": true, "vscode": true,
+	"antigravity": true, "word": true, "notepad": true, "calculator": true,
+}
 
 type agentRegistration struct {
 	Type     string `json:"type"`
@@ -122,6 +128,19 @@ type command struct {
 	ID          string `json:"id"`
 	Command     string `json:"command"`
 	App         string `json:"app,omitempty"`
+	Operation   string `json:"operation,omitempty"`
+	Browser     string `json:"browser,omitempty"`
+	URL         string `json:"url,omitempty"`
+	Engine      string `json:"engine,omitempty"`
+	Query       string `json:"query,omitempty"`
+	Target      string `json:"target,omitempty"`
+	Value       int    `json:"value"`
+	EndpointID  string `json:"endpoint_id,omitempty"`
+	DisplayIdx  int    `json:"display_index"`
+	Folder      string `json:"folder,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Content     string `json:"content,omitempty"`
+	Format      string `json:"format,omitempty"`
 	TaskID      string `json:"task_id,omitempty"`
 	Objective   string `json:"objective,omitempty"`
 	Progress    string `json:"progress,omitempty"`
@@ -584,12 +603,77 @@ func decodeJSONRequestLimit(response http.ResponseWriter, request *http.Request,
 func validCommand(requested command) bool {
 	switch strings.ToLower(requested.Command) {
 	case "ping", "get_status":
-		return requested.App == ""
+		return requested.App == "" && requested.Operation == "" && requested.URL == "" &&
+			requested.Query == "" && requested.Title == "" && requested.Content == ""
 	case "launch_approved_app":
 		return approvedApps[strings.ToLower(requested.App)]
+	case "list_applications", "list_audio_devices":
+		return requested.App == "" && requested.Operation == "" && requested.URL == "" &&
+			requested.Query == "" && requested.Title == "" && requested.Content == ""
+	case "launch_application":
+		return nativeApps[strings.ToLower(requested.App)]
+	case "manage_application":
+		return nativeApps[strings.ToLower(requested.App)] &&
+			oneOf(strings.ToLower(requested.Operation), "focus", "minimise", "maximize", "close")
+	case "open_url":
+		return safeHTTPURL(requested.URL) &&
+			oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox")
+	case "search_web":
+		return oneOf(strings.ToLower(requested.Engine), "google", "youtube") &&
+			strings.TrimSpace(requested.Query) != "" && len(requested.Query) <= 512 &&
+			oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox")
+	case "open_website":
+		return oneOf(strings.ToLower(requested.Target), "google", "youtube", "twitch", "chatgpt") &&
+			oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox")
+	case "spotify_search":
+		return strings.TrimSpace(requested.Query) != "" && len(requested.Query) <= 512
+	case "audio_control":
+		if !oneOf(strings.ToLower(requested.Target), "speakers", "microphone") ||
+			!oneOf(strings.ToLower(requested.Operation), "get", "set_volume", "mute", "unmute", "toggle_mute") ||
+			len(requested.EndpointID) > 512 {
+			return false
+		}
+		return strings.ToLower(requested.Operation) != "set_volume" || requested.Value >= 0 && requested.Value <= 100
+	case "media_control":
+		return oneOf(strings.ToLower(requested.Operation), "list", "play", "pause", "toggle", "next", "previous") &&
+			oneOf(strings.ToLower(requested.App), "", "spotify", "chrome", "brave", "edge", "firefox")
+	case "display_action":
+		if strings.ToLower(requested.Operation) == "list" {
+			return true
+		}
+		return strings.ToLower(requested.Operation) == "set_brightness" &&
+			requested.DisplayIdx >= 0 && requested.DisplayIdx < 16 && requested.Value >= 0 && requested.Value <= 100
+	case "create_document":
+		return strings.TrimSpace(requested.Title) != "" && len(requested.Title) <= 120 &&
+			strings.TrimSpace(requested.Content) != "" && len(requested.Content) <= 30_000 &&
+			oneOf(strings.ToLower(requested.Format), "txt", "docx") &&
+			oneOf(strings.ToLower(requested.Folder), "configured", "documents")
+	case "open_folder":
+		return oneOf(strings.ToLower(requested.Folder), "desktop", "documents", "downloads",
+			"pictures", "music", "videos", "configured")
+	case "power_action":
+		return oneOf(strings.ToLower(requested.Operation), "lock", "sleep", "restart", "shutdown")
 	default:
 		return false
 	}
+}
+
+func oneOf(value string, allowed ...string) bool {
+	for _, candidate := range allowed {
+		if value == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+func safeHTTPURL(value string) bool {
+	if len(value) == 0 || len(value) > 2048 {
+		return false
+	}
+	parsed, err := url.ParseRequestURI(value)
+	return err == nil && parsed.IsAbs() && parsed.Host != "" &&
+		(parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.User == nil
 }
 
 func commandFromTranscript(text string) (command, bool) {
