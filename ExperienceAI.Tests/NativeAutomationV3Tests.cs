@@ -149,6 +149,54 @@ public sealed class NativeAutomationV3Tests
         var btnReply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-btn", Command = "type_text", Text = "hi" }, CancellationToken.None);
         Assert.False(btnReply.Ok);
         Assert.Equal("non_editable_target", btnReply.ErrorCode);
+
+        // Calculator accepts keyboard math input even when focused control is Text/Button/Group.
+        var calcFrame = new WindowIdentity(0x910, 9100, "ApplicationFrameHost", "ApplicationFrameWindow", "");
+        var calcContent = new WindowIdentity(0x911, 9101, "CalculatorApp", "Windows.UI.Core.CoreWindow",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe");
+        var calcWindow = new DesktopWindow("Calculator", calcFrame, calcContent);
+        winBackend = new FakeWindowBackend([notepad, calcWindow], new WindowBounds(0, 0, 1920, 1080))
+        {
+            ForegroundHandle = calcWindow.Root.Handle
+        };
+        capability = new NativeTextInputCapability(new NativeWindowManager(winBackend), inputBackend);
+        inputBackend.Target = new FocusedTargetSnapshot(calcWindow, true, true, false, "ControlType.Text", "Display is 0", "", "", false, false, "", false, []);
+        var calcReply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-calc", Command = "type_text", Text = "12+34" }, CancellationToken.None);
+        Assert.True(calcReply.Ok, calcReply.Message);
+
+        // Modern web/Electron keyboard-focusable Pane/Custom surface is allowed when not read-only.
+        var chrome = MakeWindow(0x920, 9200, "chrome", "Docs - Google Chrome");
+        winBackend = new FakeWindowBackend([chrome, notepad], new WindowBounds(0, 0, 1920, 1080))
+        {
+            ForegroundHandle = chrome.Root.Handle
+        };
+        capability = new NativeTextInputCapability(new NativeWindowManager(winBackend), inputBackend);
+        inputBackend.Target = new FocusedTargetSnapshot(chrome, true, true, false, "ControlType.Pane", "Canvas", "", "", false, false, "", false, []);
+        var paneReply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-pane", Command = "type_text", Text = "hello" }, CancellationToken.None);
+        Assert.True(paneReply.Ok, paneReply.Message);
+
+        // Non-editable chrome retries once by auto-focusing an editable child control.
+        inputBackend.Target = new FocusedTargetSnapshot(notepad, true, true, false, "ControlType.Button", "Menu", "", "", false, false, "", false, []);
+        inputBackend.AfterAutoFocusTarget = new FocusedTargetSnapshot(notepad, true, true, false, "ControlType.Edit", "Editor", "", "", true, false, "", false, []);
+        var autoFocusReply = await capability.TypeTextAsync(new RemoteCommand { Id = "t-autofocus", Command = "type_text", Text = "auto!" }, CancellationToken.None);
+        Assert.True(autoFocusReply.Ok, autoFocusReply.Message);
+        Assert.True(inputBackend.AutoFocusChildCalls >= 1);
+    }
+
+    [Fact]
+    public async Task WindowManagerEscalatesToTryForceForegroundWhenStandardFocusFails()
+    {
+        var notepad = MakeWindow(0xA01, 10001, "Notepad", "draft.txt - Notepad");
+        var backend = new FakeWindowBackend([notepad], new WindowBounds(0, 0, 1920, 1080))
+        {
+            AllowForegroundChanges = false,
+            AllowForceForegroundChanges = true
+        };
+        var manager = new NativeWindowManager(backend);
+
+        var result = await manager.ActivateAndVerifyAsync(notepad, TimeSpan.FromMilliseconds(200), CancellationToken.None);
+        Assert.True(result.Focused);
+        Assert.Equal(1, backend.ForceForegroundCalls);
     }
 
     [Fact]
@@ -805,6 +853,8 @@ public sealed class NativeAutomationV3Tests
 
         public nint ForegroundHandle { get; set; }
         public bool AllowForegroundChanges { get; set; } = true;
+        public bool AllowForceForegroundChanges { get; set; }
+        public int ForceForegroundCalls { get; private set; }
         public List<nint> ClosedHandles { get; } = [];
 
         public List<DesktopWindow> List() => windows.ToList();
@@ -834,6 +884,17 @@ public sealed class NativeAutomationV3Tests
             return AllowForegroundChanges;
         }
 
+        public bool TryForceForeground(DesktopWindow window)
+        {
+            ForceForegroundCalls++;
+            if (AllowForceForegroundChanges)
+            {
+                ForegroundHandle = window.Root.Handle;
+                return true;
+            }
+            return false;
+        }
+
         public bool SetWindowPos(nint hwnd, int x, int y, int width, int height)
         {
             _bounds[hwnd] = new WindowBounds(x, y, width, height);
@@ -854,6 +915,8 @@ public sealed class NativeAutomationV3Tests
     {
         private int _chunksSent;
         public FocusedTargetSnapshot? Target { get; set; }
+        public FocusedTargetSnapshot? AfterAutoFocusTarget { get; set; }
+        public int AutoFocusChildCalls { get; private set; }
         public string? LastValueSet { get; private set; }
         public string TypedText { get; private set; } = string.Empty;
         public List<IReadOnlyList<ushort>> SentShortcuts { get; } = [];
@@ -865,6 +928,15 @@ public sealed class NativeAutomationV3Tests
             : Target?.Window.Root.Handle ?? 0;
 
         public FocusedTargetSnapshot? CaptureFocusedTarget() => Target;
+
+        public bool TryFocusEditableChild(nint windowHandle)
+        {
+            AutoFocusChildCalls++;
+            if (AfterAutoFocusTarget is null)
+                return false;
+            Target = AfterAutoFocusTarget;
+            return true;
+        }
         public bool SetElementValue(FocusedTargetSnapshot target, string text)
         {
             LastValueSet = text;

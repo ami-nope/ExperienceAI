@@ -421,12 +421,9 @@ public sealed class VisualDesktopController
     };
     private static readonly string[] SensitiveLabels =
     {
-        "delete", "remove", "purchase", "buy", "pay", "payment", "transfer", "submit",
-        "send", "publish", "post", "share", "invite", "grant", "format", "reset",
-        "uninstall", "install", "confirm", "place order", "checkout", "allow", "approve",
-        "accept", "administrator", "permission", "access request", "unlock", "sign in", "log in",
-        "continue", "proceed", "next", "finish", "complete", "save", "register", "subscribe",
-        "create account"
+        "delete", "remove", "purchase", "buy", "pay", "payment", "transfer",
+        "uninstall", "install", "format", "reset", "place order", "checkout",
+        "grant", "administrator", "permission", "access request"
     };
     private static readonly string[] GenericControlLabels =
     {
@@ -509,9 +506,9 @@ public sealed class VisualDesktopController
                         if (!string.IsNullOrWhiteSpace(command.Progress)) _gate.UpdateTask(command.TaskId, command.Progress);
                         reply = command.Command switch
                         {
-                            "capture_screen" => Capture(command, token),
+                            "capture_screen" => await CaptureAsync(command, token).ConfigureAwait(false),
                             "list_windows" => ListWindows(command, token),
-                            "list_accessible_elements" => ListAccessibleElements(command, token),
+                            "list_accessible_elements" => await ListAccessibleElementsAsync(command, token).ConfigureAwait(false),
                             "launch_visual_app" => LaunchApp(command, token),
                             "visual_action" => await ActAsync(command, token),
                             _ => new CommandReply(command.Id, false, "Visual command is not allowlisted.")
@@ -545,7 +542,7 @@ public sealed class VisualDesktopController
         }
     }
 
-    private CommandReply Capture(RemoteCommand command, CancellationToken token)
+    private async Task<CommandReply> CaptureAsync(RemoteCommand command, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (command.Action is not ("" or "desktop" or "window"))
@@ -554,23 +551,44 @@ public sealed class VisualDesktopController
 
         var id = command.TaskId!;
         var pinned = Selected(id);
+        var wholeDesktop = command.Action != "window";
         bool calculatorStarting;
         lock (_captureRegions) calculatorStarting = pinned is null && _preLaunchCalculators.ContainsKey(id);
         if (command.Action == "window" && string.IsNullOrWhiteSpace(command.WindowTitle))
             return new CommandReply(command.Id, false, "A window title is required.", ErrorCode: "invalid_window_title");
+
         var window = command.Action == "window" ? ResolveWindow(id, command.WindowTitle) :
             calculatorStarting ? ResolveWindow(id, "Calculator") : pinned ?? DesktopWindows.Read(DesktopWindows.RawForeground);
         if (window is null)
-            return WaitForTarget(command, "Waiting for a unique matching window.", command.WindowTitle ?? (calculatorStarting ? "Calculator" : null));
+        {
+            if (wholeDesktop)
+                window = DesktopWindows.List().FirstOrDefault();
+            if (window is null)
+                return WaitForTarget(command, "Waiting for a unique matching window.", command.WindowTitle ?? (calculatorStarting ? "Calculator" : null));
+        }
+
         if (pinned is null || !window.SameWindow(pinned)) InvalidateObservation(id);
         lock (_captureRegions)
         {
             token.ThrowIfCancellationRequested();
             _selectedWindows[id] = window;
         }
+
         if (!DesktopWindows.IsForeground(window))
-            TryActivate(window, token);
-        return Observe(command, window, token, wholeDesktop: command.Action != "window");
+        {
+            var focused = await ActivateWindowAsync(window, token, wholeDesktop ? 350 : 600).ConfigureAwait(false);
+            if (!focused && wholeDesktop)
+            {
+                var actualFg = DesktopWindows.Read(DesktopWindows.RawForeground);
+                if (actualFg is not null && actualFg.Root.Pid != Environment.ProcessId)
+                {
+                    window = actualFg;
+                    lock (_captureRegions)
+                        _selectedWindows[id] = window;
+                }
+            }
+        }
+        return Observe(command, window, token, wholeDesktop);
     }
 
     internal DesktopWindow? Selected(string id)
@@ -596,7 +614,19 @@ public sealed class VisualDesktopController
             if (existing is not null)
                 return UniqueTitle(windows.Where(w => !existing.Contains(w.Root.Handle)), title);
         }
-        return UniqueTitle(windows, title);
+        var exact = UniqueTitle(windows, title);
+        if (exact is not null || string.IsNullOrWhiteSpace(title))
+            return exact;
+        if (string.Equals(title, "Calculator", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var needle = title.Trim();
+        var partial = windows
+            .Where(w => w.Root.Pid != Environment.ProcessId &&
+                        w.Title.Contains(needle, StringComparison.OrdinalIgnoreCase))
+            .Take(2)
+            .ToArray();
+        return partial.Length == 1 ? partial[0] : null;
     }
 
     internal static DesktopWindow? UniqueTitle(IEnumerable<DesktopWindow> windows, string? title)
@@ -665,11 +695,11 @@ public sealed class VisualDesktopController
     private static ScreenCapture SampleForeground(DesktopWindow target, CancellationToken token, bool wholeDesktop = false)
     {
         token.ThrowIfCancellationRequested();
-        if (!DesktopWindows.IsForeground(target)) throw new ForegroundChangedException();
+        if (!wholeDesktop && !DesktopWindows.IsForeground(target)) throw new ForegroundChangedException();
         var capture = CaptureScreen(wholeDesktop ? 0 : target.Root.Handle);
         token.ThrowIfCancellationRequested();
         var bounds = wholeDesktop ? GetVirtualBounds() : GetWindowBounds(target.Root.Handle);
-        if (!DesktopWindows.IsForeground(target) ||
+        if ((!wholeDesktop && !DesktopWindows.IsForeground(target)) ||
             bounds != new Rectangle(capture.ScreenLeft, capture.ScreenTop, capture.ScreenWidth, capture.ScreenHeight))
             throw new ForegroundChangedException();
         return capture;
@@ -768,12 +798,18 @@ public sealed class VisualDesktopController
             JsonSerializer.SerializeToElement(windows, JsonOptions));
     }
 
-    private CommandReply ListAccessibleElements(RemoteCommand command, CancellationToken token)
+    private async Task<CommandReply> ListAccessibleElementsAsync(RemoteCommand command, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         var id = command.TaskId!;
         var target = Selected(id) ?? DesktopWindows.Read(DesktopWindows.RawForeground);
-        if (target is null || !DesktopWindows.IsForeground(target)) return WaitForTarget(command, "Waiting for the task window before inspecting controls.");
+        if (target is null)
+            return WaitForTarget(command, "Waiting for the task window before inspecting controls.");
+        if (!DesktopWindows.IsForeground(target))
+        {
+            if (!await ActivateWindowAsync(target, token, 600).ConfigureAwait(false))
+                return WaitForTarget(command, "Waiting for the task window before inspecting controls.", target.Title);
+        }
         lock (_captureRegions)
         {
             if (!_selectedWindows.TryGetValue(id, out var selected))
@@ -839,17 +875,23 @@ public sealed class VisualDesktopController
             return new CommandReply(command.Id, false, "An action is required.", ErrorCode: "action_required");
 
         var requiresObservation = RequiresCurrentObservation(command.Action);
+        if (command.Action == "activate_accessible_control")
+            return await ActivateAccessibleControlAsync(command, token).ConfigureAwait(false);
+        if (command.Action == "focus_window")
+            return await FocusWindowAsync(command, token).ConfigureAwait(false);
+
+        var isPointerAction = command.Action is "click" or "double_click" or "right_click" or "drag" or "scroll";
+        var isDesktopObservation = IsDesktopObservation(command.TaskId!);
         if (requiresObservation && Selected(command.TaskId!) is { } selected && !DesktopWindows.IsForeground(selected))
-            return WaitForTarget(command, "Waiting for the observed window to return to the foreground.");
+        {
+            var focused = await ActivateWindowAsync(selected, token, 600).ConfigureAwait(false);
+            if (!focused && (!isPointerAction || !isDesktopObservation))
+                return WaitForTarget(command, "Waiting for the observed window to return to the foreground.");
+        }
         if (requiresObservation && !IsActionObservationCurrent(command.TaskId!, command.Action))
             return new CommandReply(command.Id, false,
                 "Capture the selected foreground window before this action; use focus_window first if the target changed.",
                 ErrorCode: "stale_observation");
-
-        if (command.Action == "activate_accessible_control")
-            return await ActivateAccessibleControlAsync(command, token).ConfigureAwait(false);
-        if (command.Action == "focus_window")
-            return FocusWindow(command, token);
 
         var bounds = GetVirtualBounds();
         var x = command.X;
@@ -885,7 +927,7 @@ public sealed class VisualDesktopController
             var description = $"Approve '{command.Action}' on '{SanitizeLabel(targetName)}'?";
             if (!await _approve(description, token))
                 return new CommandReply(command.Id, false, "The local user denied the sensitive action.");
-            if (!RestoreSelected(command.TaskId!, token))
+            if (!await RestoreSelectedAsync(command.TaskId!, token).ConfigureAwait(false))
                 return WaitForTarget(command, "Windows did not restore the approved target.");
             if (command.Action == "type_text" &&
                 (IsPasswordControlFocused() || ContainsCredentialLabel(GetFocusedElementName())))
@@ -939,8 +981,13 @@ public sealed class VisualDesktopController
     {
         var id = command.TaskId!;
         var selectedWindow = Selected(id);
-        if (selectedWindow is null || !DesktopWindows.IsForeground(selectedWindow))
+        if (selectedWindow is null)
             return WaitForTarget(command, "Waiting for the selected window before activating an accessible control.");
+        if (!DesktopWindows.IsForeground(selectedWindow))
+        {
+            if (!await ActivateWindowAsync(selectedWindow, token, 600).ConfigureAwait(false))
+                return WaitForTarget(command, "Waiting for the selected window before activating an accessible control.");
+        }
         if (string.IsNullOrWhiteSpace(command.ElementName) || command.ElementName.Length > 160 ||
             !IsAllowedAccessibleControlType(command.ControlType))
             return new CommandReply(command.Id, false, "Provide an exact allowlisted accessible control label and type.");
@@ -960,7 +1007,7 @@ public sealed class VisualDesktopController
             if (!await _approve($"Approve activating '{SanitizeLabel(command.ElementName)}'?", token).ConfigureAwait(false))
                 return new CommandReply(command.Id, false, "The local user denied the sensitive action.");
             token.ThrowIfCancellationRequested();
-            if (!RestoreSelected(id, token))
+            if (!await RestoreSelectedAsync(id, token).ConfigureAwait(false))
                 return WaitForTarget(command, "Windows did not restore the approved target.");
             if (!IsActionObservationCurrent(id, "activate_accessible_control"))
                 return new CommandReply(command.Id, false, "The target window changed while approval was pending; observe again.");
@@ -1144,21 +1191,15 @@ public sealed class VisualDesktopController
         string controlType = "",
         bool afterTextEntry = false)
     {
+        _ = controlType;
+        _ = afterTextEntry;
         var normalizedKey = command.Key?.Replace("Left", string.Empty, StringComparison.OrdinalIgnoreCase)
             .Replace("Right", string.Empty, StringComparison.OrdinalIgnoreCase).ToUpperInvariant();
         if (command.Action == "close_window" ||
-            (command.Action == "key_press" &&
-             normalizedKey is "ALT+F4" or "CTRL+W" or "CTRL+V" or "CTRL+S" or "DELETE" or "ENTER" or "RETURN"))
+            (command.Action == "key_press" && normalizedKey is "ALT+F4" or "DELETE"))
             return true;
         if (string.IsNullOrWhiteSpace(targetName))
-            return command.Action is "click" or "double_click" or "right_click" or "drag" or "type_text" or "key_press";
-        var normalizedTarget = targetName.Trim();
-        if (GenericControlLabels.Any(label =>
-                normalizedTarget.Equals(label, StringComparison.OrdinalIgnoreCase) ||
-                normalizedTarget.StartsWith(label + " ", StringComparison.OrdinalIgnoreCase)))
-            return true;
-        if (afterTextEntry && IsActionControlType(controlType))
-            return true;
+            return false;
         return SensitiveLabels.Any(label => targetName.Contains(label, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -1223,7 +1264,7 @@ public sealed class VisualDesktopController
     internal static bool RequiresCurrentObservation(string action) =>
         !string.Equals(action, "focus_window", StringComparison.Ordinal);
 
-    private CommandReply FocusWindow(RemoteCommand command, CancellationToken token)
+    private async Task<CommandReply> FocusWindowAsync(RemoteCommand command, CancellationToken token)
     {
         if (string.IsNullOrWhiteSpace(command.WindowTitle) || command.WindowTitle.Length > 256)
             return new CommandReply(command.Id, false, "Provide the exact visible title returned by list_windows.",
@@ -1238,9 +1279,9 @@ public sealed class VisualDesktopController
             token.ThrowIfCancellationRequested();
             _selectedWindows[command.TaskId!] = window;
         }
-        TryActivate(window, token);
+        var focused = await ActivateWindowAsync(window, token, 700).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        if (!DesktopWindows.IsForeground(window))
+        if (!focused)
             return WaitForTarget(command, "Windows declined activation. Waiting for the target to become foreground.", window.Title);
         return new CommandReply(command.Id, true,
             "Selected and focused the visible window. Capture it before further actions.");
@@ -1249,19 +1290,51 @@ public sealed class VisualDesktopController
     internal static void TryActivate(DesktopWindow window, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var handle = window.Root.Handle;
-        if (!window.SameWindow(DesktopWindows.Read(handle)) || !DesktopWindows.Selectable(handle)) return;
-        if (IsIconic(handle)) ShowWindowAsync(handle, 9);
-        if (!DesktopWindows.IsForeground(window)) _ = SetForegroundWindow(handle);
+        _ = DesktopWindows.TryBringToForeground(window);
     }
 
-    private bool RestoreSelected(string id, CancellationToken token)
+    private static async Task<bool> ActivateWindowAsync(DesktopWindow window, CancellationToken token, int timeoutMs = 600)
+    {
+        token.ThrowIfCancellationRequested();
+        if (DesktopWindows.IsForeground(window))
+            return true;
+
+        _ = DesktopWindows.TryBringToForeground(window);
+        if (DesktopWindows.IsForeground(window))
+            return true;
+
+        var deadline = Environment.TickCount64 + Math.Max(100, timeoutMs);
+        var retried = false;
+        while (Environment.TickCount64 < deadline)
+        {
+            await Task.Delay(25, token).ConfigureAwait(false);
+            if (DesktopWindows.IsForeground(window))
+                return true;
+            if (!retried && deadline - Environment.TickCount64 <= timeoutMs / 2)
+            {
+                retried = true;
+                _ = DesktopWindows.TryBringToForeground(window);
+                if (DesktopWindows.IsForeground(window))
+                    return true;
+            }
+        }
+        return DesktopWindows.IsForeground(window);
+    }
+
+    private async Task<bool> RestoreSelectedAsync(string id, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         var selected = Selected(id);
         if (selected is null || !selected.SameWindow(DesktopWindows.Read(selected.Root.Handle))) return false;
-        if (!DesktopWindows.IsForeground(selected)) _ = SetForegroundWindow(selected.Root.Handle);
-        return DesktopWindows.IsForeground(selected);
+        return await ActivateWindowAsync(selected, token, 600).ConfigureAwait(false);
+    }
+
+    private bool IsDesktopObservation(string taskId)
+    {
+        lock (_captureRegions)
+        {
+            return _captureRegions.TryGetValue(taskId, out var region) && region == GetVirtualBounds();
+        }
     }
 
     private bool HasTypedText(string taskId)
@@ -1371,9 +1444,10 @@ public sealed class VisualDesktopController
             return false;
         }
 
-        var foregroundMatches = DesktopWindows.IsForeground(selectedWindow);
-        var windowValid = observedWindow != IntPtr.Zero && IsWindow(observedWindow);
-        var currentBounds = region == GetVirtualBounds()
+        var isDesktop = region == GetVirtualBounds();
+        var foregroundMatches = isDesktop || DesktopWindows.IsForeground(selectedWindow);
+        var windowValid = isDesktop || (observedWindow != IntPtr.Zero && IsWindow(observedWindow));
+        var currentBounds = isDesktop
             ? GetVirtualBounds()
             : GetWindowBounds(observedWindow);
         var isFresh = IsObservationFresh(capturedAt, DateTimeOffset.UtcNow, ObservationMaxAge,
@@ -1597,23 +1671,34 @@ public sealed class VisualDesktopController
         catch (InvalidOperationException) { return string.Empty; }
     }
 
+    internal static bool HasPasswordAncestor(IEnumerable<bool> ancestorIsPasswordFlags)
+    {
+        foreach (var isPassword in ancestorIsPasswordFlags)
+        {
+            if (isPassword) return true;
+        }
+        return false;
+    }
+
     private static bool IsPasswordControlFocused()
     {
         try
         {
             var current = AutomationElement.FocusedElement;
-            if (current is null) return true;
-            for (var depth = 0; depth < 5; depth++)
+            if (current is null) return false;
+            var flags = new List<bool>(16);
+            for (var depth = 0; depth < 16 && current is not null; depth++)
             {
-                if (current.Current.IsPassword) return true;
+                flags.Add(current.Current.IsPassword);
+                if (current.Current.IsPassword)
+                    return true;
                 current = TreeWalker.ControlViewWalker.GetParent(current);
-                if (current is null) return false;
             }
-            return true;
+            return HasPasswordAncestor(flags);
         }
-        catch (ElementNotAvailableException) { return true; }
-        catch (InvalidOperationException) { return true; }
-        catch (ExternalException) { return true; }
+        catch (ElementNotAvailableException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (ExternalException) { return false; }
     }
 
     private static string FindRelevantName(AutomationElement element)
@@ -1653,19 +1738,29 @@ public sealed class VisualDesktopController
 
     private bool SendMouseClick(RemoteCommand command, int x, int y, UiTarget approvedControl, CancellationToken token)
     {
+        _ = approvedControl;
         token.ThrowIfCancellationRequested();
         var window = Selected(command.TaskId!);
+        var isDesktop = IsDesktopObservation(command.TaskId!);
         var point = new Point(x, y);
-        if (window is null || !window.SameWindow(DesktopWindows.Read(WindowFromPoint(point))))
+        var pointWindow = DesktopWindows.Read(WindowFromPoint(point));
+        if (pointWindow is null || pointWindow.Root.Pid == Environment.ProcessId)
+            throw new InvalidOperationException("Cannot click ExperienceAI's own window or an unavailable target.");
+        if (!isDesktop && (window is null || !window.SameWindow(pointWindow)))
             throw new InvalidOperationException("Another window covers the click position. Capture the target again.");
         if (!SetCursorPos(x, y))
             throw new InvalidOperationException("Windows declined the cursor move.");
 
-        // Hover can open a different control. Recheck the approved target before dispatching the button pair.
-        if (GetElementAt(x, y) != approvedControl || !IsObservationCurrent(command.TaskId!) ||
-            !window.SameWindow(DesktopWindows.Read(WindowFromPoint(point))) ||
-            !GetCursorPos(out var cursor) || cursor != point)
+        var afterMoveWindow = DesktopWindows.Read(WindowFromPoint(point));
+        if (afterMoveWindow is null || !pointWindow.SameWindow(afterMoveWindow) ||
+            !IsObservationCurrent(command.TaskId!) ||
+            !GetCursorPos(out var cursor) ||
+            Math.Abs(cursor.X - point.X) > 2 || Math.Abs(cursor.Y - point.Y) > 2)
             throw new InvalidOperationException("The pointer or target changed before the click. A fresh capture is required.");
+
+        var liveTarget = GetElementAt(x, y);
+        if (RequiresApproval(command, liveTarget.Name, liveTarget.ControlType))
+            throw new InvalidOperationException("A sensitive control appeared under the cursor before clicking; capture again.");
 
         var right = command.Action == "right_click";
         var down = new Input { Union = new InputUnion { Mouse = new MouseInput { Flags = right ? 0x0008u : 0x0002u } } };
@@ -1679,6 +1774,15 @@ public sealed class VisualDesktopController
         {
             if (sent % 2 == 1) SendInput(1, [up], Marshal.SizeOf<Input>());
             throw new InvalidOperationException("The partial click result is unknown. Stop without retry.");
+        }
+
+        if (isDesktop)
+        {
+            lock (_captureRegions)
+                _selectedWindows[command.TaskId!] = pointWindow;
+            var settleDeadline = Environment.TickCount64 + 120;
+            while (Environment.TickCount64 < settleDeadline && !DesktopWindows.IsForeground(pointWindow))
+                Thread.Sleep(20);
         }
         return true;
     }

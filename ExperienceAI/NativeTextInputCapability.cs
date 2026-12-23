@@ -27,6 +27,7 @@ internal interface IFocusedInputBackend
     bool IsInputDesktopAccessible();
     nint GetForegroundHandle();
     FocusedTargetSnapshot? CaptureFocusedTarget();
+    bool TryFocusEditableChild(nint windowHandle);
     bool SetElementValue(FocusedTargetSnapshot target, string text);
     bool SendUnicodeChunk(string chunk, CancellationToken cancellationToken);
     bool SendShortcut(IReadOnlyList<ushort> virtualKeys, CancellationToken cancellationToken);
@@ -69,7 +70,7 @@ internal sealed class Win32FocusedInputBackend : IFocusedInputBackend
             var ancestorLabels = new List<string>();
             var isPassword = current.IsPassword;
             var walk = TreeWalker.ControlViewWalker.GetParent(focused);
-            for (var depth = 0; walk is not null && depth < 5; depth++)
+            for (var depth = 0; walk is not null && depth < 16; depth++)
             {
                 if (walk.Current.IsPassword)
                     isPassword = true;
@@ -98,6 +99,32 @@ internal sealed class Win32FocusedInputBackend : IFocusedInputBackend
         catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException or ExternalException)
         {
             return null;
+        }
+    }
+
+    public bool TryFocusEditableChild(nint windowHandle)
+    {
+        if (windowHandle == 0)
+            return false;
+        try
+        {
+            var root = AutomationElement.FromHandle(windowHandle);
+            var editableCondition = new AndCondition(
+                new OrCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document)),
+                new PropertyCondition(AutomationElement.IsEnabledProperty, true),
+                new PropertyCondition(AutomationElement.IsKeyboardFocusableProperty, true),
+                new PropertyCondition(AutomationElement.IsPasswordProperty, false));
+            var candidate = root.FindFirst(TreeScope.Descendants, editableCondition);
+            if (candidate is null)
+                return false;
+            candidate.SetFocus();
+            return true;
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException or ExternalException)
+        {
+            return false;
         }
     }
 
@@ -341,11 +368,20 @@ internal sealed class NativeTextInputCapability(
                 return new TargetValidationResult(false, "non_editable_target",
                     "The focused control is disabled.");
 
+            if (target.Window.IsCalculator)
+                return new TargetValidationResult(true);
+
             var isEditableType = target.ControlType is "ControlType.Edit" or "ControlType.Document" or "ControlType.ComboBox" or
                                  "Edit" or "Document" or "ComboBox";
+            var isFocusableSurface = target.IsKeyboardFocusable &&
+                                     !(target.SupportsValuePattern && target.IsReadOnly) &&
+                                     target.ControlType is "ControlType.Pane" or "ControlType.Custom" or "ControlType.Group" or
+                                         "ControlType.Window" or "ControlType.Text" or
+                                         "Pane" or "Custom" or "Group" or "Window" or "Text";
             var isEditable = (target.SupportsValuePattern && !target.IsReadOnly) ||
                              target.SupportsTextPattern ||
-                             isEditableType;
+                             isEditableType ||
+                             isFocusableSurface;
             if (!isEditable)
                 return new TargetValidationResult(false, "non_editable_target",
                     "The focused control does not accept editable text input.");
@@ -385,6 +421,14 @@ internal sealed class NativeTextInputCapability(
 
         var target = _backend.CaptureFocusedTarget();
         var validation = ValidateFocusedTarget(target, requireEditable: true);
+        if (!validation.Allowed && validation.ErrorCode == "non_editable_target" &&
+            target is not null && !target.Window.IsCalculator &&
+            _backend.TryFocusEditableChild(target.Window.Root.Handle))
+        {
+            await Task.Delay(40, cancellationToken).ConfigureAwait(false);
+            target = _backend.CaptureFocusedTarget();
+            validation = ValidateFocusedTarget(target, requireEditable: true);
+        }
         if (!validation.Allowed)
             return new CommandReply(command.Id, false, validation.Message!,
                 ErrorCode: validation.ErrorCode, WindowActivationMs: activationMs);

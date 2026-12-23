@@ -154,6 +154,73 @@ internal static class DesktopWindows
         !IsIconic(selected.Root.Handle) && Selectable(selected.Root.Handle) &&
         selected.SameWindow(Read(RawForeground));
 
+    /// <summary>
+    /// Three-stage Windows foreground activation mirroring desktop automation agents
+    /// (standard Win32 -> AttachThreadInput bridge -> neutral injected Alt key-up unlock).
+    /// </summary>
+    internal static bool TryBringToForeground(DesktopWindow window)
+    {
+        var hwnd = window.Root.Handle;
+        if (hwnd == 0 || !window.SameWindow(Read(hwnd)) || !Selectable(hwnd))
+            return false;
+
+        // Stage 1: Standard Win32 restore + foreground request.
+        if (IsIconic(hwnd))
+            _ = ShowWindow(hwnd, 9); // SW_RESTORE
+        _ = AllowSetForegroundWindow(window.Root.Pid);
+        _ = BringWindowToTop(hwnd);
+        _ = SetForegroundWindow(hwnd);
+        if (IsForeground(window))
+            return true;
+
+        // Stage 2: AttachThreadInput bridge between foreground, current, and target threads.
+        var fgHwnd = GetForegroundWindow();
+        var fgThread = fgHwnd != 0 ? GetWindowThreadProcessId(fgHwnd, out _) : 0;
+        var targetThread = GetWindowThreadProcessId(hwnd, out _);
+        var currentThread = GetCurrentThreadId();
+        var attachedFg = false;
+        var attachedTarget = false;
+        try
+        {
+            if (fgThread != 0 && fgThread != currentThread)
+                attachedFg = AttachThreadInput(currentThread, fgThread, true);
+            if (targetThread != 0 && targetThread != currentThread && targetThread != fgThread)
+                attachedTarget = AttachThreadInput(currentThread, targetThread, true);
+
+            _ = BringWindowToTop(hwnd);
+            _ = ShowWindow(hwnd, 5); // SW_SHOW
+            _ = SetForegroundWindow(hwnd);
+            _ = SetActiveWindow(hwnd);
+        }
+        finally
+        {
+            if (attachedTarget)
+                _ = AttachThreadInput(currentThread, targetThread, false);
+            if (attachedFg)
+                _ = AttachThreadInput(currentThread, fgThread, false);
+        }
+        if (IsForeground(window))
+            return true;
+
+        // Stage 3: Neutral injected Alt key-up unlock (does not activate menu bars; ignored by ManualInputMonitor).
+        var altUp = new Input
+        {
+            Type = 1, // INPUT_KEYBOARD
+            Union = new InputUnion
+            {
+                Keyboard = new KeyboardInput
+                {
+                    VirtualKey = 0x12, // VK_MENU
+                    Flags = 0x0001 | 0x0002 // KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+                }
+            }
+        };
+        _ = SendInput(1, [altUp], Marshal.SizeOf<Input>());
+        _ = BringWindowToTop(hwnd);
+        _ = SetForegroundWindow(hwnd);
+        return IsForeground(window);
+    }
+
     internal static List<DesktopWindow> List()
     {
         var windows = new List<DesktopWindow>();
@@ -175,10 +242,53 @@ internal static class DesktopWindows
         public int Bottom;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input
+    {
+        public uint Type;
+        public InputUnion Union;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public MouseInput Mouse;
+        [FieldOffset(0)] public KeyboardInput Keyboard;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInput
+    {
+        public int X;
+        public int Y;
+        public uint Data;
+        public uint Flags;
+        public uint Time;
+        public nuint ExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KeyboardInput
+    {
+        public ushort VirtualKey;
+        public ushort ScanCode;
+        public uint Flags;
+        public uint Time;
+        public nuint ExtraInfo;
+    }
+
     private delegate bool EnumProc(nint hwnd, nint context);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint processId);
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
+    [DllImport("user32.dll")] private static extern nint SetActiveWindow(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(nint hwnd, int command);
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, Input[] inputs, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(nint hwnd, StringBuilder name, int count);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(nint hwnd, StringBuilder text, int count);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);

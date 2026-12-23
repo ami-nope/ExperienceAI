@@ -27,6 +27,7 @@ internal interface IWindowBackend
     bool AllowSetForegroundWindow(uint pid);
     bool BringWindowToTop(nint hwnd);
     bool SetForegroundWindow(nint hwnd);
+    bool TryForceForeground(DesktopWindow window);
     bool SetWindowPos(nint hwnd, int x, int y, int width, int height);
     bool PostClose(nint hwnd);
     IDisposable? SubscribeWindowEvents(Action onChanged);
@@ -52,6 +53,7 @@ internal sealed class Win32WindowBackend : IWindowBackend
     public bool AllowSetForegroundWindow(uint pid) => AllowSetForegroundWindowNative(pid);
     public bool BringWindowToTop(nint hwnd) => BringWindowToTopNative(hwnd);
     public bool SetForegroundWindow(nint hwnd) => SetForegroundWindowNative(hwnd);
+    public bool TryForceForeground(DesktopWindow window) => DesktopWindows.TryBringToForeground(window);
     public bool SetWindowPos(nint hwnd, int x, int y, int width, int height) =>
         SetWindowPosNative(hwnd, 0, x, y, width, height, SwpNoZOrder | SwpNoActivate);
     public bool PostClose(nint hwnd) => PostMessageNative(hwnd, WmClose, 0, 0);
@@ -300,13 +302,13 @@ internal sealed class NativeWindowManager(IWindowBackend? backend = null)
             return new WindowActivationResult(true, stopwatch.ElapsedMilliseconds, target);
         }
 
-        // One gentle retry if Windows foreground lock delayed activation.
-        _ = _backend.ShowWindow(hwnd, SwShow);
-        _ = _backend.SetForegroundWindow(hwnd);
+        // Stage 2/3 escalation when Windows foreground lock delayed activation.
+        _ = _backend.TryForceForeground(target);
         var elapsed = stopwatch.Elapsed;
         var remaining = budget - elapsed;
-        if (remaining > TimeSpan.Zero &&
-            await WaitForForegroundAsync(target, remaining, cancellationToken).ConfigureAwait(false))
+        if (_backend.IsForeground(target) ||
+            (remaining > TimeSpan.Zero &&
+             await WaitForForegroundAsync(target, remaining, cancellationToken).ConfigureAwait(false)))
         {
             stopwatch.Stop();
             return new WindowActivationResult(true, stopwatch.ElapsedMilliseconds, target);

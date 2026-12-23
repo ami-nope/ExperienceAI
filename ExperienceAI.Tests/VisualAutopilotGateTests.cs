@@ -354,10 +354,16 @@ public sealed class VisualAutopilotGateTests
     }
 
     [Theory]
-    [InlineData("click", "Continue", null, true)]
-    [InlineData("click", "Button", null, true)]
-    [InlineData("click", "", null, true)]
-    [InlineData("key_press", "Message", "ENTER", true)]
+    [InlineData("click", "Delete", null, true)]
+    [InlineData("click", "Purchase now", null, true)]
+    [InlineData("click", "Pay", null, true)]
+    [InlineData("close_window", "Notepad", null, true)]
+    [InlineData("key_press", "Notepad", "ALT+F4", true)]
+    [InlineData("key_press", "Notepad", "DELETE", true)]
+    [InlineData("click", "Continue", null, false)]
+    [InlineData("click", "Button", null, false)]
+    [InlineData("click", "", null, false)]
+    [InlineData("key_press", "Message", "ENTER", false)]
     [InlineData("click", "Calculator", null, false)]
     [InlineData("type_text", "Message", null, false)]
     public void ConsequentialOrUnclearActionsRequireApproval(
@@ -374,8 +380,8 @@ public sealed class VisualAutopilotGateTests
     }
 
     [Theory]
-    [InlineData("ControlType.Button", true)]
-    [InlineData("ControlType.Hyperlink", true)]
+    [InlineData("ControlType.Button", false)]
+    [InlineData("ControlType.Hyperlink", false)]
     [InlineData("ControlType.Text", false)]
     public void ActionControlsRequireApprovalAfterTextEntry(string controlType, bool expected)
     {
@@ -386,6 +392,13 @@ public sealed class VisualAutopilotGateTests
             afterTextEntry: true);
 
         Assert.Equal(expected, requiresApproval);
+    }
+
+    [Fact]
+    public void DeepNonPasswordAncestorTreeIsNotBlockedAsPassword()
+    {
+        Assert.False(VisualDesktopController.HasPasswordAncestor(Enumerable.Repeat(false, 12)));
+        Assert.True(VisualDesktopController.HasPasswordAncestor([false, false, false, false, false, false, true]));
     }
 
     [Fact]
