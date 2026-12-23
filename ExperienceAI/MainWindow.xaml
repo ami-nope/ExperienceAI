@@ -210,6 +210,8 @@
                                                    MaxHeight="42" TextTrimming="CharacterEllipsis"/>
                                         <TextBlock x:Name="TaskProgressText" Text="" Style="{StaticResource Note}" Margin="0,3,0,0"
                                                    MaxHeight="34" TextTrimming="CharacterEllipsis"/>
+                                        <Button x:Name="ResumeTaskButton" Content="Resume task locally" Click="ResumeTask_Click"
+                                                HorizontalAlignment="Left" Margin="0,8,0,0" Visibility="Collapsed"/>
                                     </StackPanel>
                                 </Border>
                                 <Border x:Name="SensitiveApprovalPanel" Background="#3A2D1F" BorderBrush="#C28C48" BorderThickness="1"

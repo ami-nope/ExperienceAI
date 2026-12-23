@@ -54,6 +54,12 @@ public sealed class RemoteCommand
 
     [JsonPropertyName("window_title")]
     public string? WindowTitle { get; set; }
+
+    [JsonPropertyName("element_name")]
+    public string? ElementName { get; set; }
+
+    [JsonPropertyName("control_type")]
+    public string? ControlType { get; set; }
 }
 
 public sealed record CommandReply(string? Id, bool Ok, string Message, JsonElement? Data = null);

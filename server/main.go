@@ -135,6 +135,8 @@ type command struct {
 	Text        string `json:"text,omitempty"`
 	Key         string `json:"key,omitempty"`
 	WindowTitle string `json:"window_title,omitempty"`
+	ElementName string `json:"element_name,omitempty"`
+	ControlType string `json:"control_type,omitempty"`
 }
 
 type commandReply struct {

@@ -16,6 +16,7 @@ public partial class MainWindow : Window
 {
     private readonly ActivityLogger _activityLogger = new();
     private readonly VisualAutopilotGate _visualGate = new();
+    private readonly ManualInputMonitor _manualInputMonitor;
     private readonly WebSocketConnection _connection;
     private readonly string _deviceId;
     private CancellationTokenSource? _session;
@@ -28,6 +29,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _deviceId = DeviceIdentity.GetOrCreate();
+        _manualInputMonitor = new ManualInputMonitor(_visualGate, () => IsActive, LogActivity);
         DeviceNameText.Text = $"{Environment.MachineName} · {_deviceId[..8]}";
         DeviceNameText.ToolTip = _deviceId;
         _connection = new WebSocketConnection(
@@ -35,6 +37,7 @@ public partial class MainWindow : Window
             LogActivity);
         _visualGate.EnabledChanged += enabled => Dispatcher.BeginInvoke(() =>
         {
+            if (!enabled) _manualInputMonitor.Stop();
             VisualModeText.Text = enabled ? "Visual Autopilot" : "Restricted";
             VisualModeWarning.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
             EnableVisualButton.IsEnabled = !enabled;
@@ -46,12 +49,20 @@ public partial class MainWindow : Window
             TaskObjectiveText.Text = update.Active ? update.Objective : "No objective is running.";
             TaskProgressText.Text = update.Progress;
             TaskObjectiveText.ToolTip = update.Active ? update.Objective : null;
+            ResumeTaskButton.Visibility = update.Active &&
+                update.Progress.StartsWith("Paused because manual input", StringComparison.Ordinal)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
         });
         Loaded += (_, _) => UpdateMapMotion();
         IsVisibleChanged += (_, _) => UpdateMapMotion();
         StateChanged += (_, _) => UpdateMapMotion();
         SystemParameters.StaticPropertyChanged += MotionPreferenceChanged;
-        Closed += (_, _) => SystemParameters.StaticPropertyChanged -= MotionPreferenceChanged;
+        Closed += (_, _) =>
+        {
+            SystemParameters.StaticPropertyChanged -= MotionPreferenceChanged;
+            _manualInputMonitor.Dispose();
+        };
         LogActivity("Agent ready in Restricted mode.");
     }
 
@@ -224,8 +235,25 @@ public partial class MainWindow : Window
             MessageBoxImage.Warning);
         if (consent != MessageBoxResult.Yes) return;
 
+        try
+        {
+            _manualInputMonitor.Start();
+        }
+        catch (Win32Exception ex)
+        {
+            ShowFeedback("Visual Autopilot could not start the manual-input safety monitor: " + ex.Message);
+            LogActivity("Visual Autopilot was not enabled because its manual-input monitor could not start.");
+            return;
+        }
+
         if (_visualGate.Enable())
             LogActivity("Visual Autopilot enabled locally; screenshot and desktop actions are authorized for this session.");
+    }
+
+    private void ResumeTask_Click(object sender, RoutedEventArgs e)
+    {
+        if (_visualGate.ResumeTask())
+            LogActivity("Visual Autopilot resumed after local confirmation.");
     }
 
     private async Task<bool> RequestSensitiveApprovalAsync(string description, CancellationToken cancellationToken)

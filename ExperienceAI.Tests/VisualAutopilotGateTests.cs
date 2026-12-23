@@ -1,4 +1,5 @@
 using ExperienceAI;
+using System.Drawing;
 using Xunit;
 
 namespace ExperienceAI.Tests;
@@ -38,6 +39,95 @@ public sealed class VisualAutopilotGateTests
         Assert.False(gate.TryGetTaskToken(taskId, out _));
         Assert.True(gate.Enable());
         return Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task ManualInputPausesTaskUntilLocalResume()
+    {
+        var gate = new VisualAutopilotGate();
+        Assert.True(gate.Enable());
+        var taskId = Guid.NewGuid().ToString("D");
+        Assert.True(gate.StartTask(taskId, "Use Calculator.", out var taskToken));
+        var activeActionToken = await gate.WaitForActionTokenAsync(taskId, taskToken);
+
+        Assert.True(gate.PauseForManualInput());
+        Assert.True(gate.IsTaskPaused(taskId));
+        Assert.True(gate.IsEnabled);
+        Assert.True(activeActionToken.IsCancellationRequested);
+        Assert.False(gate.UpdateTask(taskId, "Remote progress must not override local pause."));
+
+        var waitingForResume = gate.WaitForActionTokenAsync(taskId, taskToken);
+        Assert.False(waitingForResume.IsCompleted);
+        Assert.True(gate.ResumeTask());
+        var resumedActionToken = await waitingForResume;
+
+        Assert.False(gate.IsTaskPaused(taskId));
+        Assert.False(resumedActionToken.IsCancellationRequested);
+        gate.EmergencyStop();
+    }
+
+    [Fact]
+    public async Task EmergencyStopCancelsAnActionWaitingForLocalResume()
+    {
+        var gate = new VisualAutopilotGate();
+        Assert.True(gate.Enable());
+        var taskId = Guid.NewGuid().ToString("D");
+        Assert.True(gate.StartTask(taskId, "Wait for local resume.", out var taskToken));
+        Assert.True(gate.PauseForManualInput());
+        var waitingForResume = gate.WaitForActionTokenAsync(taskId, taskToken);
+
+        gate.EmergencyStop();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await waitingForResume);
+    }
+
+    [Theory]
+    [InlineData(100, 1600, 900)]
+    [InlineData(125, 2000, 1125)]
+    [InlineData(150, 2400, 1350)]
+    [InlineData(200, 3200, 1800)]
+    public void ScreenshotCoordinatesMapAcrossDpiScales(int dpiPercent, int screenWidth, int screenHeight)
+    {
+        Assert.Equal(1600 * dpiPercent / 100, screenWidth);
+        Assert.Equal(900 * dpiPercent / 100, screenHeight);
+        var region = new Rectangle(-screenWidth, 0, screenWidth, screenHeight);
+        var image = new Size(1600, 900);
+
+        Assert.True(VisualDesktopController.TryMapScreenshotPoint(
+            region, image, image.Width / 2, image.Height / 2, out var x, out var y));
+
+        Assert.Equal(-screenWidth / 2, x);
+        Assert.Equal(screenHeight / 2, y);
+    }
+
+    [Fact]
+    public void ScreenshotMappingRejectsOutOfBoundsAndHandlesResizedImages()
+    {
+        var region = new Rectangle(-1920, -200, 3840, 2160);
+        var image = new Size(1600, 900);
+
+        Assert.True(VisualDesktopController.TryMapScreenshotPoint(
+            region, image, 1599, 899, out var x, out var y));
+        Assert.Equal(1917, x);
+        Assert.Equal(1957, y);
+        Assert.False(VisualDesktopController.TryMapScreenshotPoint(
+            region, image, 1600, 899, out _, out _));
+    }
+
+    [Fact]
+    public void StaleOrChangedWindowObservationsAreRejected()
+    {
+        var capturedAt = DateTimeOffset.UtcNow;
+        var maxAge = TimeSpan.FromSeconds(30);
+
+        Assert.True(VisualDesktopController.IsObservationFresh(
+            capturedAt, capturedAt.AddSeconds(29), maxAge, true, true, true));
+        Assert.False(VisualDesktopController.IsObservationFresh(
+            capturedAt, capturedAt.AddSeconds(31), maxAge, true, true, true));
+        Assert.False(VisualDesktopController.IsObservationFresh(
+            capturedAt, capturedAt.AddSeconds(1), maxAge, true, false, true));
+        Assert.False(VisualDesktopController.IsObservationFresh(
+            capturedAt, capturedAt.AddSeconds(1), maxAge, true, true, false));
     }
 
     [Fact]

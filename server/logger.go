@@ -28,6 +28,8 @@ type logRecord struct {
 	ToolCalls       int       `json:"tool_calls,omitempty"`
 	ToolOutcomes    string    `json:"tool_outcomes,omitempty"`
 	Outcome         string    `json:"outcome,omitempty"`
+	TerminationReason string `json:"termination_reason,omitempty"`
+	VisualInference *visualInferenceDiagnostic `json:"visual_inference,omitempty"`
 }
 
 type jsonLineLogger struct {

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -47,6 +48,18 @@ func TestVisualFunctionValidationRejectsUnknownCapabilities(t *testing.T) {
 				"action": json.RawMessage(`"type_text"`), "text": json.RawMessage(`"secret"`), "password": json.RawMessage(`"value"`),
 			}},
 		},
+		{
+			name: "invalid UI automation type",
+			call: geminiFunctionCall{Name: "activate_accessible_control", Args: map[string]json.RawMessage{
+				"element_name": json.RawMessage(`"Open"`), "control_type": json.RawMessage(`"ControlType.Document"`),
+			}},
+		},
+		{
+			name: "extra coordinate argument on click",
+			call: geminiFunctionCall{Name: "click_at", Args: map[string]json.RawMessage{
+				"x": json.RawMessage(`10`), "y": json.RawMessage(`20`), "text": json.RawMessage(`"unexpected"`),
+			}},
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -73,7 +86,7 @@ func TestVisualTaskPassesScreenshotToGeminiAndExecutesValidatedAction(t *testing
 		call := providerCalls.Add(1)
 		switch call {
 		case 1:
-			if len(payload.Tools) != 1 || len(payload.Tools[0].FunctionDeclarations) != 5 {
+			if len(payload.Tools) != 1 || len(payload.Tools[0].FunctionDeclarations) != 16 {
 				t.Errorf("unexpected visual tool declarations: %#v", payload.Tools)
 			}
 			writeGeminiParts(response, json.RawMessage(
@@ -107,9 +120,16 @@ func TestVisualTaskPassesScreenshotToGeminiAndExecutesValidatedAction(t *testing
 				t.Errorf("screenshot context was not preserved: signature=%t response=%t image=%t", sawSignature, sawFunctionResponse, sawImage)
 			}
 			writeGeminiParts(response, json.RawMessage(
-				`{"functionCall":{"id":"click-1","name":"visual_action","args":{"action":"click","x":10,"y":20}}}`,
+				`{"functionCall":{"id":"click-1","name":"click_at","args":{"x":10,"y":20}}}`,
 			))
 		case 3:
+			for _, content := range payload.Contents {
+				for _, part := range content.Parts {
+					if strings.Contains(string(part), `"inlineData"`) {
+						t.Error("a pre-action screenshot was reused after the desktop changed")
+					}
+				}
+			}
 			writeGeminiText(response, "The requested desktop task is complete.")
 		default:
 			t.Errorf("unexpected extra Gemini request %d", call)
@@ -131,20 +151,22 @@ func TestVisualTaskPassesScreenshotToGeminiAndExecutesValidatedAction(t *testing
 	}
 	var executed []command
 	var recorded []chatAction
+	var diagnostics []visualInferenceDiagnostic
 	run, err := client.runVisualTask(
-		context.Background(), "Open the visible project window.", testDeviceID, testDeviceID, 5,
+		context.Background(), "Open the visible project window.", testDeviceID, testDeviceID, 5, 15000, 20000, 20,
 		func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
 			executed = append(executed, requested)
 			if requested.Command == "capture_screen" {
 				return commandReply{OK: true, Message: "Screenshot captured.", Data: image}, true, nil
 			}
-			if requested.Command != "visual_action" || requested.X != 10 || requested.Y != 20 {
+			if requested.Command != "visual_action" || requested.Action != "click" || requested.X != 10 || requested.Y != 20 {
 				t.Errorf("unexpected validated action: %#v", requested)
 			}
 			return commandReply{OK: true, Message: "Click completed."}, true, nil
 		},
 		func(string) {},
 		func(action chatAction, _ time.Time) { recorded = append(recorded, action) },
+		func(diagnostic visualInferenceDiagnostic) { diagnostics = append(diagnostics, diagnostic) },
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -152,11 +174,329 @@ func TestVisualTaskPassesScreenshotToGeminiAndExecutesValidatedAction(t *testing
 	if providerCalls.Load() != 3 || len(executed) != 2 || len(run.actions) != 2 ||
 		run.reply != "The requested desktop task is complete." ||
 		run.actions[0].Outcome != "executed" || run.actions[1].Outcome != "executed" ||
-		len(recorded) != 2 || !strings.Contains(run.model, "gemini") {
-		t.Fatalf("unexpected visual task outcome: calls=%d executed=%#v run=%#v", providerCalls.Load(), executed, run)
+		len(recorded) != 2 || !strings.Contains(run.model, "gemini") || len(diagnostics) != 3 ||
+		diagnostics[0].ToolName != "capture_screen" || diagnostics[0].ToolOutcome != "executed" ||
+		diagnostics[1].ToolName != "click_at" || diagnostics[1].ToolOutcome != "executed" ||
+		diagnostics[1].AttachedScreenshots != 1 || diagnostics[1].ScreenshotBytes != 4 ||
+		diagnostics[1].CoordinateTransformation == nil ||
+		diagnostics[1].CoordinateTransformation.DesktopX != 20 ||
+		diagnostics[1].CoordinateTransformation.DesktopY != 40 {
+		t.Fatalf("unexpected visual task outcome: calls=%d executed=%#v run=%#v diagnostics=%#v",
+			providerCalls.Load(), executed, run, diagnostics)
 	}
 	if base64.StdEncoding.EncodeToString([]byte{0xff, 0xd8, 0xff, 0xd9}) != jpegBase64 {
 		t.Fatal("test screenshot fixture is invalid")
+	}
+}
+
+func TestVisualDeclarationsUseNarrowActionSchemas(t *testing.T) {
+	tools := nativeVisualTools()
+	if len(tools) != 1 {
+		t.Fatalf("expected one Gemini tool set, got %d", len(tools))
+	}
+	foundClick, foundActivation, foundBroadAction := false, false, false
+	for _, declaration := range tools[0].FunctionDeclarations {
+		switch declaration.Name {
+		case "click_at":
+			foundClick = true
+			properties := declaration.Parameters["properties"].(map[string]any)
+			if len(properties) != 2 || declaration.Parameters["required"] == nil {
+				t.Fatalf("click schema is not narrow: %#v", declaration.Parameters)
+			}
+		case "activate_accessible_control":
+			foundActivation = true
+		case "visual_action":
+			foundBroadAction = true
+		}
+	}
+	if !foundClick || !foundActivation || foundBroadAction {
+		t.Fatalf("unexpected visual declarations: click=%t activation=%t broad=%t", foundClick, foundActivation, foundBroadAction)
+	}
+}
+
+func TestAccessibleControlToolMapsToValidatedAgentCommand(t *testing.T) {
+	requested, err := visualCommandForFunction(geminiFunctionCall{
+		Name: "activate_accessible_control",
+		Args: map[string]json.RawMessage{
+			"element_name": json.RawMessage(`"Open"`),
+			"control_type": json.RawMessage(`"ControlType.Button"`),
+		},
+	}, testDeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requested.Command != "visual_action" || requested.Action != "activate_accessible_control" ||
+		requested.ElementName != "Open" || requested.ControlType != "ControlType.Button" ||
+		!validVisualTaskCommand(requested) {
+		t.Fatalf("accessible control was not safely mapped: %#v", requested)
+	}
+	requested.ControlType = "ControlType.Document"
+	if validVisualTaskCommand(requested) {
+		t.Fatal("an unsupported UI Automation control type passed validation")
+	}
+}
+
+func TestVisualContextCompactionPreservesLatestToolExchange(t *testing.T) {
+	model := geminiContent{
+		Role: "model",
+		Parts: []json.RawMessage{
+			json.RawMessage(`{"functionCall":{"id":"latest-call","name":"click_at","args":{"x":1,"y":2}},"thoughtSignature":"keep-this-private"}`),
+		},
+	}
+	response := json.RawMessage(`{"functionResponse":{"id":"latest-call","name":"click_at","response":{"ok":true}}}`)
+	image := json.RawMessage(`{"inlineData":{"mimeType":"image/jpeg","data":"latest-image"}}`)
+	contents := compactVisualContents(
+		"Complete this task.", []chatAction{
+			{Name: "old-action", Outcome: "executed", Result: "Opened previous app"},
+			{Name: "click_at", Outcome: "executed", Result: "clicked"},
+		}, model, []json.RawMessage{response}, image,
+		nil, false,
+	)
+	encoded, err := json.Marshal(contents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(encoded)
+	if len(contents) != 3 || !strings.Contains(text, `"id":"latest-call"`) ||
+		!strings.Contains(text, `"thoughtSignature":"keep-this-private"`) ||
+		!strings.Contains(text, `"functionResponse"`) ||
+		!strings.Contains(text, `"data":"latest-image"`) ||
+		!strings.Contains(text, "old-action:executed") ||
+		strings.Count(text, `"inlineData"`) != 1 {
+		t.Fatalf("latest exchange was not compacted safely: %s", text)
+	}
+}
+
+func TestVisualTokenBudgetReservesRequestsAndReconcilesProviderUsage(t *testing.T) {
+	budget := visualTokenBudget{maxInputTokens: 1000, maxTotalTokens: 1500, maxRequests: 2}
+	if err := budget.reserve(400, 512); err != nil {
+		t.Fatal(err)
+	}
+	budget.reconcile(400, tokenUsage{PromptTokens: 350, CandidateTokens: 120, TotalTokens: 470})
+	if budget.inputUsed != 350 || budget.totalUsed != 470 {
+		t.Fatalf("provider usage was not reconciled: %#v", budget)
+	}
+	if err := budget.reserve(400, 512); err != nil {
+		t.Fatal(err)
+	}
+	if err := budget.reserve(1, 1); !errors.Is(err, errVisualModelRequestBudget) {
+		t.Fatalf("expected request budget exhaustion, got %v", err)
+	}
+}
+
+func TestVisualInputBudgetStopsBeforeProviderRequest(t *testing.T) {
+	var providerCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		providerCalls.Add(1)
+	}))
+	defer provider.Close()
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	client := newGeminiClient(cfg)
+
+	_, err := client.runVisualTask(
+		context.Background(), "Open Notepad.", testDeviceID, testDeviceID,
+		5, 1, 20000, 20, func(context.Context, string, command) (commandReply, bool, error) {
+			t.Fatal("tool executor must not run when input is over budget")
+			return commandReply{}, false, nil
+		}, nil, nil, nil,
+	)
+	if !errors.Is(err, errVisualInputTokenBudget) || providerCalls.Load() != 0 {
+		t.Fatalf("request was not rejected by the estimated input budget: calls=%d err=%v", providerCalls.Load(), err)
+	}
+}
+
+func TestVisualMalformedProviderResponseRecordsStatusAndSanitizedFailure(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
+		_, _ = response.Write([]byte("{"))
+	}))
+	defer provider.Close()
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	client := newGeminiClient(cfg)
+	var diagnostics []visualInferenceDiagnostic
+
+	_, err := client.runVisualTask(
+		context.Background(), "Open Notepad.", testDeviceID, testDeviceID,
+		5, 15000, 20000, 20, nil, nil, nil,
+		func(diagnostic visualInferenceDiagnostic) { diagnostics = append(diagnostics, diagnostic) },
+	)
+	if err == nil || len(diagnostics) != 1 || diagnostics[0].ProviderHTTPStatus != http.StatusOK ||
+		diagnostics[0].FailureReason != "malformed_provider_response" {
+		t.Fatalf("malformed response diagnostics were incomplete: diagnostics=%#v err=%v", diagnostics, err)
+	}
+}
+
+func TestVisualCoordinateDiagnosticsHandleNegativeMultiMonitorOrigins(t *testing.T) {
+	diagnostic := visualCoordinateTransform(command{
+		Action: "click", X: 800, Y: 450,
+	}, &visualScreenshotDiagnostic{
+		ImageWidth: 1600, ImageHeight: 900, ScreenLeft: -1920, ScreenTop: -200,
+		ScreenWidth: 3840, ScreenHeight: 2160,
+	})
+	if diagnostic == nil || diagnostic.DesktopX != 0 || diagnostic.DesktopY != 880 ||
+		diagnostic.ScaleX != 2.4 || diagnostic.ScaleY != 2.4 {
+		t.Fatalf("unexpected multi-monitor coordinate diagnostic: %#v", diagnostic)
+	}
+}
+
+func TestAccessibleElementCompactionExcludesValuesAndPasswordControls(t *testing.T) {
+	raw := json.RawMessage(`[
+		{"name":"Open","controlType":"ControlType.Button","enabled":true,"isPassword":false},
+		{"name":"Document contents","controlType":"ControlType.Document","enabled":true,"isPassword":false},
+		{"name":"Password","controlType":"ControlType.Edit","enabled":true,"isPassword":true},
+		{"name":"Disabled","controlType":"ControlType.Button","enabled":false,"isPassword":false}
+	]`)
+	elements := compactAccessibleElements(raw)
+	if len(elements) != 1 || elements[0].Name != "Open" {
+		t.Fatalf("unsafe or non-actionable UIA data was retained: %#v", elements)
+	}
+}
+
+func TestVisualLoopRetainsOnlyLatestScreenshot(t *testing.T) {
+	firstImage := base64.StdEncoding.EncodeToString([]byte{0xff, 0xd8, 0x01, 0xd9})
+	secondImage := base64.StdEncoding.EncodeToString([]byte{0xff, 0xd8, 0x02, 0xd9})
+	var providerCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		var payload geminiRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Errorf("decode provider request: %v", err)
+			return
+		}
+		call := providerCalls.Add(1)
+		var attached []string
+		for _, content := range payload.Contents {
+			for _, rawPart := range content.Parts {
+				var part struct {
+					InlineData *struct {
+						Data string `json:"data"`
+					} `json:"inlineData"`
+				}
+				if json.Unmarshal(rawPart, &part) == nil && part.InlineData != nil {
+					attached = append(attached, part.InlineData.Data)
+				}
+			}
+		}
+		switch call {
+		case 1:
+			if len(attached) != 0 {
+				t.Errorf("first request unexpectedly included screenshots: %#v", attached)
+			}
+			writeGeminiParts(response, json.RawMessage(
+				`{"functionCall":{"id":"capture-first","name":"capture_screen","args":{"target":"desktop"}}}`,
+			))
+		case 2:
+			if len(attached) != 1 || attached[0] != firstImage {
+				t.Errorf("second request did not retain only the first observation: %#v", attached)
+			}
+			writeGeminiParts(response, json.RawMessage(
+				`{"functionCall":{"id":"capture-second","name":"capture_screen","args":{"target":"desktop"}}}`,
+			))
+		case 3:
+			if len(attached) != 1 || attached[0] != secondImage {
+				t.Errorf("third request did not replace the old observation: %#v", attached)
+			}
+			writeGeminiText(response, "The current desktop has been observed.")
+		default:
+			t.Errorf("unexpected extra Gemini request %d", call)
+			http.Error(response, "unexpected call", http.StatusInternalServerError)
+		}
+	}))
+	defer provider.Close()
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	client := newGeminiClient(cfg)
+	captures := 0
+	run, err := client.runVisualTask(
+		context.Background(), "Observe the desktop.", testDeviceID, testDeviceID,
+		5, 15000, 20000, 20,
+		func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
+			captures++
+			image := firstImage
+			if captures == 2 {
+				image = secondImage
+			}
+			data, marshalErr := json.Marshal(visualScreenData{
+				MimeType: "image/jpeg", ImageBase64: image, ImageWidth: 800, ImageHeight: 450,
+				ScreenWidth: 1600, ScreenHeight: 900,
+			})
+			if marshalErr != nil {
+				return commandReply{}, false, marshalErr
+			}
+			return commandReply{
+				ID: requested.ID, OK: true, Message: "Screenshot captured.", Data: data,
+			}, true, nil
+		},
+		nil, nil, nil,
+	)
+	if err != nil || providerCalls.Load() != 3 || captures != 2 ||
+		run.reply != "The current desktop has been observed." {
+		t.Fatalf("visual screenshot compaction failed: calls=%d captures=%d run=%#v err=%v",
+			providerCalls.Load(), captures, run, err)
+	}
+}
+
+func TestVisualLoopSummarizesUnchangedAccessibleControls(t *testing.T) {
+	var providerCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		var payload geminiRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Errorf("decode provider request: %v", err)
+			return
+		}
+		call := providerCalls.Add(1)
+		if call == 3 {
+			encoded, err := json.Marshal(payload.Contents)
+			if err != nil {
+				t.Errorf("encode provider context: %v", err)
+				return
+			}
+			contextText := string(encoded)
+			if !strings.Contains(contextText, `"unchanged":true`) ||
+				!strings.Contains(contextText, "Cached UI Automation controls") ||
+				strings.Count(contextText, "Open") != 1 {
+				t.Errorf("unchanged controls were not summarized compactly: %s", contextText)
+			}
+			writeGeminiText(response, "The accessible controls were inspected.")
+			return
+		}
+		if call > 3 {
+			t.Errorf("unexpected extra Gemini request %d", call)
+			return
+		}
+		writeGeminiParts(response, json.RawMessage(
+			fmt.Sprintf(`{"functionCall":{"id":"uia-%d","name":"list_accessible_elements","args":{}}}`, call),
+		))
+	}))
+	defer provider.Close()
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	client := newGeminiClient(cfg)
+	uiData, err := json.Marshal([]visualAccessibleElement{{
+		Name: "Open", ControlType: "ControlType.Button", X: 10, Y: 20,
+		Width: 80, Height: 24, Enabled: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := client.runVisualTask(
+		context.Background(), "Inspect current window controls.", testDeviceID, testDeviceID,
+		5, 15000, 20000, 20,
+		func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
+			if requested.Command != "list_accessible_elements" {
+				t.Fatalf("unexpected tool request: %#v", requested)
+			}
+			return commandReply{OK: true, Message: "Found one accessible control.", Data: uiData}, true, nil
+		},
+		nil, nil, nil,
+	)
+	if err != nil || providerCalls.Load() != 3 || run.reply != "The accessible controls were inspected." {
+		t.Fatalf("unchanged UI Automation data was not compacted: calls=%d run=%#v err=%v",
+			providerCalls.Load(), run, err)
 	}
 }
 
@@ -165,7 +505,7 @@ func TestVisualTaskStopsAfterAmbiguousActionWithoutRetry(t *testing.T) {
 	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
 		providerCalls.Add(1)
 		writeGeminiParts(response, json.RawMessage(
-			`{"functionCall":{"id":"ambiguous-1","name":"visual_action","args":{"action":"click","x":4,"y":9}}}`,
+			`{"functionCall":{"id":"ambiguous-1","name":"click_at","args":{"x":4,"y":9}}}`,
 		))
 	}))
 	defer provider.Close()
@@ -176,11 +516,12 @@ func TestVisualTaskStopsAfterAmbiguousActionWithoutRetry(t *testing.T) {
 	var executions atomic.Int32
 
 	run, err := client.runVisualTask(
-		context.Background(), "Click the button.", testDeviceID, testDeviceID, 5,
+		context.Background(), "Click the button.", testDeviceID, testDeviceID, 5, 15000, 20000, 20,
 		func(context.Context, string, command) (commandReply, bool, error) {
 			executions.Add(1)
 			return commandReply{}, true, errors.New("agent response lost")
 		},
+		nil,
 		nil,
 		nil,
 	)
@@ -282,7 +623,7 @@ func TestVisualQueueIsBoundedPerDevice(t *testing.T) {
 	run := func(task *visualTask) {
 		started <- task
 		<-release
-		task.finish("completed", "done", "", "", "", tokenUsage{}, time.Hour, time.Now())
+		task.finish("completed", "done", "", "", "", "", tokenUsage{}, time.Hour, time.Now())
 	}
 	if err := manager.enqueue(first, run); err != nil {
 		t.Fatal(err)

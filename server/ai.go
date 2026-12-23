@@ -35,6 +35,7 @@ const (
 	maxActionResultBytes  = 2 * 1024
 	maxStoredTurnBytes    = 64 * 1024
 	maxStoredSessionBytes = 256 * 1024
+	maxGeminiOutputTokens = 512
 )
 
 var modelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
@@ -48,21 +49,24 @@ var directDesktopActionPattern = regexp.MustCompile(
 )
 
 type aiConfig struct {
-	apiKey            string
-	model             string
-	fallbackModel     string
-	endpoint          string
-	requestTimeout    time.Duration
-	maxConcurrent     int
-	historyTurns      int
-	sessionTTL        time.Duration
-	maxSessions       int
-	requestsPerMinute int
-	maxToolCalls      int
-	maxVisualTasks    int
-	maxVisualQueued   int
-	maxVisualCalls    int
-	visualTaskTimeout time.Duration
+	apiKey               string
+	model                string
+	fallbackModel        string
+	endpoint             string
+	requestTimeout       time.Duration
+	maxConcurrent        int
+	historyTurns         int
+	sessionTTL           time.Duration
+	maxSessions          int
+	requestsPerMinute    int
+	maxToolCalls         int
+	maxVisualTasks       int
+	maxVisualQueued      int
+	maxVisualCalls       int
+	maxVisualRequests    int
+	maxVisualInputTokens int
+	maxVisualTotalTokens int
+	visualTaskTimeout    time.Duration
 }
 
 func loadAIConfig() (aiConfig, error) {
@@ -101,8 +105,20 @@ func loadAIConfig() (aiConfig, error) {
 	if cfg.maxVisualQueued, err = envBoundedInt("VISUAL_MAX_QUEUED_PER_DEVICE", 4, 1, 32); err != nil {
 		return aiConfig{}, err
 	}
-	if cfg.maxVisualCalls, err = envBoundedInt("VISUAL_MAX_TOOL_CALLS", 40, 1, 100); err != nil {
+	if cfg.maxVisualCalls, err = envBoundedInt("VISUAL_MAX_TOOL_CALLS", 25, 1, 100); err != nil {
 		return aiConfig{}, err
+	}
+	if cfg.maxVisualRequests, err = envBoundedInt("VISUAL_MAX_MODEL_REQUESTS", 20, 1, 100); err != nil {
+		return aiConfig{}, err
+	}
+	if cfg.maxVisualInputTokens, err = envBoundedInt("VISUAL_MAX_INPUT_TOKENS", 15000, 1, 1000000); err != nil {
+		return aiConfig{}, err
+	}
+	if cfg.maxVisualTotalTokens, err = envBoundedInt("VISUAL_MAX_TOTAL_TOKENS", 20000, 1, 2000000); err != nil {
+		return aiConfig{}, err
+	}
+	if cfg.maxVisualTotalTokens < cfg.maxVisualInputTokens {
+		return aiConfig{}, errors.New("VISUAL_MAX_TOTAL_TOKENS must be greater than or equal to VISUAL_MAX_INPUT_TOKENS")
 	}
 	taskMinutes, err := envBoundedInt("VISUAL_TASK_TIMEOUT_MINUTES", 10, 1, 30)
 	if err != nil {
@@ -123,20 +139,23 @@ func loadAIConfig() (aiConfig, error) {
 
 func defaultAIConfig() aiConfig {
 	return aiConfig{
-		apiKey:            strings.TrimSpace(os.Getenv("GOOGLE_AI_API_KEY")),
-		model:             defaultAIModel,
-		endpoint:          "https://generativelanguage.googleapis.com/v1beta",
-		requestTimeout:    35 * time.Second,
-		maxConcurrent:     2,
-		historyTurns:      8,
-		sessionTTL:        time.Hour,
-		maxSessions:       64,
-		requestsPerMinute: 20,
-		maxToolCalls:      3,
-		maxVisualTasks:    2,
-		maxVisualQueued:   4,
-		maxVisualCalls:    40,
-		visualTaskTimeout: 10 * time.Minute,
+		apiKey:               strings.TrimSpace(os.Getenv("GOOGLE_AI_API_KEY")),
+		model:                defaultAIModel,
+		endpoint:             "https://generativelanguage.googleapis.com/v1beta",
+		requestTimeout:       35 * time.Second,
+		maxConcurrent:        2,
+		historyTurns:         8,
+		sessionTTL:           time.Hour,
+		maxSessions:          64,
+		requestsPerMinute:    20,
+		maxToolCalls:         3,
+		maxVisualTasks:       2,
+		maxVisualQueued:      4,
+		maxVisualCalls:       25,
+		maxVisualRequests:    20,
+		maxVisualInputTokens: 15000,
+		maxVisualTotalTokens: 20000,
+		visualTaskTimeout:    10 * time.Minute,
 	}
 }
 
@@ -464,6 +483,14 @@ type providerError struct {
 	cause      error
 }
 
+type providerResponseError struct {
+	status int
+	cause  error
+}
+
+func (e *providerResponseError) Error() string { return e.cause.Error() }
+func (e *providerResponseError) Unwrap() error { return e.cause }
+
 func (e *providerError) Error() string {
 	if e.cause != nil {
 		return e.cause.Error()
@@ -528,32 +555,89 @@ func (c *geminiClient) generateWithToolSet(
 	instruction string,
 	toolSet []geminiToolSet,
 ) (geminiResponse, string, error) {
+	result, usedModel, _, err := c.generateWithToolSetMeasured(
+		ctx, model, contents, tools, instruction, toolSet, nil, nil,
+	)
+	return result, usedModel, err
+}
+
+func (c *geminiClient) generateWithToolSetMeasured(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	tools bool,
+	instruction string,
+	toolSet []geminiToolSet,
+	beforeRequest func(string) (int, error),
+	observeRequest func(visualInferenceDiagnostic),
+) (geminiResponse, string, []visualInferenceDiagnostic, error) {
+	diagnostics := make([]visualInferenceDiagnostic, 0, 3)
 	activeModel := model
-	for attempt := 0; attempt < 2; attempt++ {
-		result, err := c.generateOnce(ctx, activeModel, contents, tools, instruction, toolSet)
+	generate := func(requestModel string) (geminiResponse, error) {
+		estimatedInput := 0
+		if beforeRequest != nil {
+			var err error
+			estimatedInput, err = beforeRequest(requestModel)
+			if err != nil {
+				return geminiResponse{}, err
+			}
+		}
+		started := time.Now()
+		result, err := c.generateOnce(ctx, requestModel, contents, tools, instruction, toolSet)
+		diagnostic := visualInferenceDiagnostic{
+			Model: requestModel, LatencyMS: time.Since(started).Milliseconds(),
+			EstimatedInputTokens: estimatedInput,
+		}
 		if err == nil {
-			return result, activeModel, nil
+			diagnostic.ProviderHTTPStatus = http.StatusOK
+			diagnostic.InputTokens = result.UsageMetadata.PromptTokenCount
+			diagnostic.OutputTokens = result.UsageMetadata.CandidatesTokenCount
+			diagnostic.ThoughtsTokens = result.UsageMetadata.ThoughtsTokenCount
+			diagnostic.TotalTokens = result.UsageMetadata.TotalTokenCount
+		} else {
+			var apiErr *providerError
+			if errors.As(err, &apiErr) {
+				diagnostic.ProviderHTTPStatus = apiErr.status
+			} else {
+				var responseErr *providerResponseError
+				if errors.As(err, &responseErr) {
+					diagnostic.ProviderHTTPStatus = responseErr.status
+				}
+			}
+			diagnostic.FailureReason = sanitizeVisualInferenceFailure(err)
+		}
+		diagnostics = append(diagnostics, diagnostic)
+		if observeRequest != nil {
+			observeRequest(diagnostic)
+		}
+		return result, err
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		result, err := generate(activeModel)
+		if err == nil {
+			return result, activeModel, diagnostics, nil
 		}
 		var apiErr *providerError
 		if !errors.As(err, &apiErr) || (apiErr.status != http.StatusTooManyRequests && apiErr.status != http.StatusServiceUnavailable) {
-			return geminiResponse{}, activeModel, err
+			return geminiResponse{}, activeModel, diagnostics, err
 		}
 		if attempt == 0 {
 			if waitErr := waitForRetry(ctx, apiErr.retryAfter); waitErr != nil {
-				return geminiResponse{}, activeModel, waitErr
+				return geminiResponse{}, activeModel, diagnostics, waitErr
 			}
 			continue
 		}
 		if c.fallbackModel != "" && activeModel != c.fallbackModel {
-			fallbackResult, fallbackErr := c.generateOnce(ctx, c.fallbackModel, contents, tools, instruction, toolSet)
+			fallbackResult, fallbackErr := generate(c.fallbackModel)
 			if fallbackErr == nil {
-				return fallbackResult, c.fallbackModel, nil
+				return fallbackResult, c.fallbackModel, diagnostics, nil
 			}
-			return geminiResponse{}, c.fallbackModel, fallbackErr
+			return geminiResponse{}, c.fallbackModel, diagnostics, fallbackErr
 		}
-		return geminiResponse{}, activeModel, err
+		return geminiResponse{}, activeModel, diagnostics, err
 	}
-	return geminiResponse{}, activeModel, errors.New("Gemini request did not complete")
+	return geminiResponse{}, activeModel, diagnostics, errors.New("Gemini request did not complete")
 }
 
 func (c *geminiClient) generateOnce(
@@ -567,7 +651,7 @@ func (c *geminiClient) generateOnce(
 	instruction := textContent("", instructionText)
 	requestBody := geminiRequest{Contents: contents, SystemInstruction: &instruction}
 	requestBody.GenerationConfig.Temperature = 0.3
-	requestBody.GenerationConfig.MaxOutputTokens = 512
+	requestBody.GenerationConfig.MaxOutputTokens = maxGeminiOutputTokens
 	if useTools {
 		requestBody.Tools = toolSet
 		requestBody.ToolConfig = &struct {
@@ -608,18 +692,26 @@ func (c *geminiClient) generateOnce(
 	limited := io.LimitReader(response.Body, maxAIResponseBytes+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
-		return geminiResponse{}, fmt.Errorf("read Gemini response: %w", err)
+		return geminiResponse{}, &providerResponseError{
+			status: response.StatusCode, cause: fmt.Errorf("read Gemini response: %w", err),
+		}
 	}
 	if len(data) > maxAIResponseBytes {
-		return geminiResponse{}, errors.New("Gemini response exceeded the size limit")
+		return geminiResponse{}, &providerResponseError{
+			status: response.StatusCode, cause: errors.New("Gemini response exceeded the size limit"),
+		}
 	}
 	var decoded geminiResponse
 	if err := json.Unmarshal(data, &decoded); err != nil {
-		return geminiResponse{}, fmt.Errorf("Gemini returned malformed JSON: %w", err)
+		return geminiResponse{}, &providerResponseError{
+			status: response.StatusCode, cause: fmt.Errorf("Gemini returned malformed JSON: %w", err),
+		}
 	}
 	if len(decoded.Candidates) == 0 || decoded.Candidates[0].Content.Role != "model" ||
 		len(decoded.Candidates[0].Content.Parts) == 0 {
-		return geminiResponse{}, errors.New("Gemini response did not contain a model candidate")
+		return geminiResponse{}, &providerResponseError{
+			status: response.StatusCode, cause: errors.New("Gemini response did not contain a model candidate"),
+		}
 	}
 	return decoded, nil
 }
