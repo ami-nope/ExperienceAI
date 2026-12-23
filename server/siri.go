@@ -260,6 +260,81 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		b.logSiriRequest(res, lat, "native")
 		return res
 	}
+	if genPrompt, genApp, ok := parseGenerateAndTypeIntent(message); ok {
+		if b.ai == nil || b.ai.apiKey == "" {
+			res := siriResponse{OK: false, Reply: "AI service is unavailable right now.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+			b.logSiriRequest(res, lat, "unavailable")
+			return res
+		}
+		select {
+		case b.aiSemaphore <- struct{}{}:
+			defer func() { <-b.aiSemaphore }()
+		case <-ctx.Done():
+			res := siriResponse{OK: false, Reply: "Request timed out, please try again.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+			b.logSiriRequest(res, lat, "timeout")
+			return res
+		default:
+			res := siriResponse{OK: false, Reply: "AI service is busy, try again.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
+			b.logSiriRequest(res, lat, "busy")
+			return res
+		}
+		generated, usedModel, aiMS, err := b.ai.generateTextForTyping(ctx, genPrompt, detailed)
+		lat.AIInferenceMS += aiMS
+		if err != nil {
+			reply := "Could not generate text, try again."
+			outcome := "failed"
+			if isTimeoutError(err) || errors.Is(err, context.DeadlineExceeded) {
+				reply = "Request timed out, please try again."
+				outcome = "timeout"
+			}
+			res := siriResponse{OK: false, Reply: reply, Model: usedModel, LatencyMS: time.Since(started).Milliseconds()}
+			b.logSiriRequest(res, lat, outcome)
+			return res
+		}
+		typeArgs := map[string]any{"text": generated}
+		if genApp != "" {
+			typeArgs["app"] = genApp
+		}
+		measuredExecute := func(execCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
+			cmdStart := time.Now()
+			reply, attempted, execErr := b.aiExecutor(execCtx, devID, cmd)
+			roundTripMS := time.Since(cmdStart).Milliseconds()
+			lat.WindowsExecutionMS += reply.ExecutionMS
+			lat.WindowActivationMS += reply.WindowActivationMS
+			wsMS := roundTripMS - reply.ExecutionMS
+			if wsMS < 0 {
+				wsMS = 0
+			}
+			lat.WebSocketMS += wsMS
+			return reply, attempted, execErr
+		}
+		outcome := executeFunctionCall(ctx, b.siriDeviceID, nativeCall("type_text", typeArgs), measuredExecute)
+		succeeded := outcome.action.Outcome == "executed" && outcome.action.OK != nil && *outcome.action.OK
+		if !succeeded {
+			res := siriResponse{
+				OK:        false,
+				Reply:     limitSiriOneLiner(conciseSiriActionReply(outcome.action), siriPersonalityMaxWords),
+				Model:     usedModel,
+				LatencyMS: time.Since(started).Milliseconds(),
+			}
+			b.logSiriRequest(res, lat, "failed")
+			return res
+		}
+		reply := "Generated and typed text."
+		model := usedModel
+		if b.siriPersonality.enabled {
+			persStart := time.Now()
+			personalized, persModel, ok := b.personalizeSiriReply(ctx, message, reply, "confirmed_result", detailed, true)
+			lat.PersonalityMS = time.Since(persStart).Milliseconds()
+			if ok {
+				reply = personalized
+				model = persModel
+			}
+		}
+		res := siriResponse{OK: true, Reply: reply, Model: model, LatencyMS: time.Since(started).Milliseconds()}
+		b.logSiriRequest(res, lat, "success")
+		return res
+	}
 	if b.ai == nil || b.ai.apiKey == "" {
 		res := siriResponse{OK: false, Reply: "AI service is unavailable right now.", Model: "unavailable", LatencyMS: time.Since(started).Milliseconds()}
 		b.logSiriRequest(res, lat, "unavailable")

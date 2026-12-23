@@ -8,7 +8,7 @@ import (
 )
 
 var nativeTypeIntent = regexp.MustCompile(`(?i)^type\s+(.+)$`)
-var nativePersonalTypeRef = regexp.MustCompile(`(?i)^type\s+my\s+(email|phone|address|name|password)\b`)
+var nativeGenerateAndTypeIntent = regexp.MustCompile(`(?i)^generate\s+(.+?)\s+and\s+type(?:\s+(?:it|that|this))?(?:\s+out)?(?:\s+(?:in|into)\s+(?:the\s+)?([A-Za-z ]+))?[.!?]*$`)
 var nativeLaunchIntent = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?(.+)$`)
 var nativeFolderIntent = regexp.MustCompile(`(?i)^open\s+(?:my\s+|the\s+)?(desktop|documents|downloads|pictures|music|videos|configured)\s+folder$`)
 var nativeOpenDocIntent = regexp.MustCompile(`(?i)^open\s+document\s+(.+)$`)
@@ -47,13 +47,11 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 		return geminiFunctionCall{}, false
 	}
 
-	// Direct text input: preserve exact case, punctuation, and Unicode.
-	if !nativePersonalTypeRef.MatchString(rawTrimmed) {
-		if matches := nativeTypeIntent.FindStringSubmatch(rawTrimmed); len(matches) == 2 {
-			payload := matches[1]
-			if len(payload) > 0 && len(payload) <= 4000 && !hasControlChar(payload) {
-				return nativeCall("type_text", map[string]any{"text": payload}), true
-			}
+	// Direct text input: anything starting with "type " types the exact text that follows.
+	if matches := nativeTypeIntent.FindStringSubmatch(rawTrimmed); len(matches) == 2 {
+		payload := matches[1]
+		if len(payload) > 0 && len(payload) <= 4000 && !hasControlChar(payload) {
+			return nativeCall("type_text", map[string]any{"text": payload}), true
 		}
 	}
 
@@ -203,6 +201,42 @@ func deterministicNativeIntent(message string) (geminiFunctionCall, bool) {
 		return nativeCall("media_control", map[string]any{"operation": operation}), true
 	}
 	return geminiFunctionCall{}, false
+}
+
+func parseGenerateAndTypeIntent(message string) (prompt string, app string, ok bool) {
+	trimmed := strings.TrimSpace(message)
+	matches := nativeGenerateAndTypeIntent.FindStringSubmatch(trimmed)
+	if len(matches) != 3 {
+		return "", "", false
+	}
+	prompt = strings.TrimSpace(matches[1])
+	if prompt == "" {
+		return "", "", false
+	}
+	appPhrase := strings.ToLower(strings.TrimSpace(matches[2]))
+	if appPhrase != "" {
+		resolved, exists := nativeApplicationPhrases[appPhrase]
+		if !exists {
+			return "", "", false
+		}
+		app = resolved
+	}
+	return prompt, app, true
+}
+
+func sanitizeGeneratedTypeText(raw string) string {
+	clean := strings.ToValidUTF8(raw, "")
+	var b strings.Builder
+	b.Grow(len(clean))
+	for _, r := range clean {
+		if r < 0x20 {
+			b.WriteRune(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	normalized := strings.Join(strings.Fields(b.String()), " ")
+	return truncateUTF8(normalized, 4000)
 }
 
 func hasControlChar(value string) bool {

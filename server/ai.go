@@ -46,7 +46,7 @@ var deviceProbeIntentPattern = regexp.MustCompile(`\b(ping|check (the )?(connect
 var directActionVerbs = `(?:open|launch|start|run|click|type|press|take|get|capture|share|control|use|access|check|view|browse|read|write|delete|move|copy|paste|cut|undo|redo|save|refresh|close|create|execute|install|uninstall|shutdown|restart|send|connect|disconnect|enable|disable|turn|snap|resize|minimize|minimise|maximize|restore|switch|mute|unmute|volume|battery|routine|screenshot|screen share)`
 var directDesktopActionPattern = regexp.MustCompile(
 	`(?i)^\s*(please\s+)?` + directActionVerbs + `\b|^\s*(can|could|would)\s+you\s+(please\s+)?` +
-		directActionVerbs + `\b|^\s*i\s+(want|need)\s+you\s+to\s+` + directActionVerbs + `\b`,
+		directActionVerbs + `\b|^\s*i\s+(want|need)\s+you\s+to\s+` + directActionVerbs + `\b|\band\s+type\b`,
 )
 
 type aiConfig struct {
@@ -547,7 +547,7 @@ func (c *geminiClient) generate(ctx context.Context, model string, contents []ge
 }
 
 func defaultGeminiSystemInstruction() string {
-	return "You are ExperienceAI, a Windows personal assistant. Use only the typed native capabilities provided when the user explicitly requests an action. Prefer native application, window, text input, shortcut, browser, audio, media, display, document, folder, routine, and system APIs; do not use Visual Autopilot for tasks those capabilities can complete. For multi-step native workflows, prefer execute_action_plan with explicit step dependencies rather than making one inference round per simple operation. Never invent or claim success; rely on the confirmed function response. Power actions (lock, sleep, restart, shutdown) require local approval and may be denied; ordinary native actions run automatically. Never request shell, arbitrary code execution, credentials, or unrestricted file paths. Document creation and editing are limited to the configured or default ExperienceAI folder."
+	return "You are ExperienceAI, a Windows personal assistant. Use only the typed native capabilities provided when the user explicitly requests an action. Prefer native application, window, text input, shortcut, browser, audio, media, display, document, folder, routine, and system APIs; do not use Visual Autopilot for tasks those capabilities can complete. For multi-step native workflows, prefer execute_action_plan with explicit step dependencies rather than making one inference round per simple operation. When calling type_text with generated content, pass plain single-line text without newlines, markdown, or control characters. Never invent or claim success; rely on the confirmed function response. Power actions (lock, sleep, restart, shutdown) require local approval and may be denied; ordinary native actions run automatically. Never request shell, arbitrary code execution, credentials, or unrestricted file paths. Document creation and editing are limited to the configured or default ExperienceAI folder."
 }
 
 func (c *geminiClient) generateWithInstruction(
@@ -586,6 +586,30 @@ func (c *geminiClient) generateToolFree(
 		ctx, model, contents, false, instruction, nil, maxOutputTokens, temperature, nil, nil,
 	)
 	return result, usedModel, err
+}
+
+func (c *geminiClient) generateTextForTyping(ctx context.Context, prompt string, detailed bool) (string, string, int64, error) {
+	maxTokens := 256
+	if detailed {
+		maxTokens = 512
+	}
+	instruction := "Generate ONLY the exact plain text to type into the user's focused input field. Do not include any preamble, explanation, outro, quotes, markdown formatting, newlines, or control characters. Output one clean block of text ready to be typed directly."
+	started := time.Now()
+	response, usedModel, err := c.generateToolFree(
+		ctx, c.model, []geminiContent{textContent("user", prompt)}, instruction, maxTokens, 0.7,
+	)
+	elapsedMS := time.Since(started).Milliseconds()
+	if err != nil {
+		return "", usedModel, elapsedMS, err
+	}
+	if len(response.Candidates) == 0 {
+		return "", usedModel, elapsedMS, errors.New("Gemini returned no candidate text to type")
+	}
+	text := sanitizeGeneratedTypeText(visibleText(response.Candidates[0].Content))
+	if text == "" {
+		return "", usedModel, elapsedMS, errors.New("Gemini returned empty text to type")
+	}
+	return text, usedModel, elapsedMS, nil
 }
 
 func (c *geminiClient) generateWithToolSet(

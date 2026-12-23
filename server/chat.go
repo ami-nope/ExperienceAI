@@ -139,6 +139,84 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
+	if genPrompt, genApp, ok := parseGenerateAndTypeIntent(body.Message); ok {
+		select {
+		case b.aiSemaphore <- struct{}{}:
+			defer func() { <-b.aiSemaphore }()
+		case <-request.Context().Done():
+			writeAPIError(response, http.StatusRequestTimeout, "request was cancelled")
+			return
+		default:
+			response.Header().Set("Retry-After", "1")
+			writeAPIError(response, http.StatusServiceUnavailable, "AI request capacity is temporarily full")
+			return
+		}
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(request.Context(), b.aiConfig.requestTimeout)
+		defer cancel()
+		var lat latencyBreakdown
+		lat.IntentParseMS = intentParseMS
+		detailed := siriDetailedRequestPattern.MatchString(body.Message)
+		generated, usedModel, aiMS, genErr := b.ai.generateTextForTyping(ctx, genPrompt, detailed)
+		lat.AIInferenceMS += aiMS
+		if genErr != nil {
+			failedResp := chatResponse{
+				Actions:          []chatAction{},
+				SessionID:        body.SessionID,
+				RequestID:        requestID,
+				Model:            usedModel,
+				LatencyMS:        time.Since(started).Milliseconds(),
+				LatencyBreakdown: &lat,
+			}
+			b.logAIRequest(body.DeviceID, failedResp, "failed")
+			writeChatFailure(response, genErr)
+			return
+		}
+		typeArgs := map[string]any{"text": generated}
+		if genApp != "" {
+			typeArgs["app"] = genApp
+		}
+		measuredExecute := func(execCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
+			cmdStart := time.Now()
+			reply, attempted, execErr := b.aiExecutor(execCtx, devID, cmd)
+			roundTripMS := time.Since(cmdStart).Milliseconds()
+			lat.WindowsExecutionMS += reply.ExecutionMS
+			lat.WindowActivationMS += reply.WindowActivationMS
+			wsMS := roundTripMS - reply.ExecutionMS
+			if wsMS < 0 {
+				wsMS = 0
+			}
+			lat.WebSocketMS += wsMS
+			return reply, attempted, execErr
+		}
+		outcome := executeFunctionCall(ctx, body.DeviceID, nativeCall("type_text", typeArgs), measuredExecute)
+		replyText := summarizeActions([]chatAction{outcome.action})
+		if replyText == "" {
+			replyText = "Generated text typing returned no confirmed result."
+		}
+		result := chatResponse{
+			Reply:            replyText,
+			Actions:          []chatAction{outcome.action},
+			SessionID:        body.SessionID,
+			RequestID:        requestID,
+			Model:            usedModel,
+			LatencyMS:        time.Since(started).Milliseconds(),
+			LatencyBreakdown: &lat,
+			Usage:            tokenUsage{ToolCallCount: 1},
+		}
+		b.aiSessions.appendTurn(entry, chatTurn{Contents: []geminiContent{
+			textContent("user", body.Message), textContent("model", replyText),
+		}})
+		b.aiSessions.cacheReply(entry, idempotencyKey, fingerprint, result, time.Now())
+		status := "success"
+		if outcome.action.OK == nil || !*outcome.action.OK {
+			status = "partial"
+		}
+		b.logAIRequest(body.DeviceID, result, status)
+		writeChatResponse(response, result)
+		return
+	}
+
 	select {
 	case b.aiSemaphore <- struct{}{}:
 		defer func() { <-b.aiSemaphore }()

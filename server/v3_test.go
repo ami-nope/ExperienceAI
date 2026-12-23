@@ -88,6 +88,8 @@ func TestV3DeterministicIntentRouter(t *testing.T) {
 		val  string
 	}{
 		{"Type Hello, 世界!", "type_text", "text", "Hello, 世界!"},
+		{"type my email address", "type_text", "text", "my email address"},
+		{"Type anything I say right here!", "type_text", "text", "anything I say right here!"},
 		{"snap notepad left", "window_action", "position", "left"},
 		{"new tab", "browser_action", "operation", "new_tab"},
 		{"volume up", "audio_control", "operation", "volume_up"},
@@ -109,9 +111,151 @@ func TestV3DeterministicIntentRouter(t *testing.T) {
 			}
 		}
 	}
+}
 
-	if _, ok := deterministicNativeIntent("type my email address"); ok {
-		t.Fatal("personal reference should route through Gemini, not literal type_text")
+func TestV3ParseGenerateAndTypeIntent(t *testing.T) {
+	tests := []struct {
+		msg        string
+		wantPrompt string
+		wantApp    string
+		wantOK     bool
+	}{
+		{"Generate a birthday wish and type", "a birthday wish", "", true},
+		{"Generate a joke and type ", "a joke", "", true},
+		{"Generate an email and type it", "an email", "", true},
+		{"Generate notes and type it in notepad", "notes", "notepad", true},
+		{"Generate a short bio and type it into vs code!", "a short bio", "vscode", true},
+		{"Generate a joke and type it in a funny way", "", "", false},
+		{"Open Chrome", "", "", false},
+	}
+	for _, tc := range tests {
+		prompt, app, ok := parseGenerateAndTypeIntent(tc.msg)
+		if ok != tc.wantOK || prompt != tc.wantPrompt || app != tc.wantApp {
+			t.Fatalf("%q: got (%q, %q, %t), want (%q, %q, %t)",
+				tc.msg, prompt, app, ok, tc.wantPrompt, tc.wantApp, tc.wantOK)
+		}
+	}
+}
+
+func TestV3SiriGenerateAndTypeSuccessAndFailure(t *testing.T) {
+	var genCalls, persCalls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		var payload geminiRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		if len(payload.Tools) != 0 {
+			t.Errorf("generate/personality call must be tool-free: %#v", payload.Tools)
+		}
+		if strings.Contains(request.URL.Path, "/models/gemini-personality:") {
+			persCalls.Add(1)
+			time.Sleep(12 * time.Millisecond)
+			writeGeminiText(response, "Typed it out, lock in bro.")
+			return
+		}
+		genCalls.Add(1)
+		time.Sleep(12 * time.Millisecond)
+		writeGeminiText(response, "Happy birthday!\nHave an awesome day.\tCheers!")
+	}))
+	defer provider.Close()
+
+	logPath := t.TempDir() + "/siri-gen-type.jsonl"
+	logger, err := newJSONLineLogger(logPath, 1024*1024, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.close()
+
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.model = "gemini-gen"
+	cfg.endpoint = provider.URL + "/v1beta"
+	b := newBridgeWithConfig(testToken, testAPIToken, logger, cfg)
+	b.siriEnabled = true
+	b.siriToken = "siri-test-token-with-32-characters"
+	b.siriDeviceID = testDeviceID
+	b.siriPersonality.model = "gemini-personality"
+
+	var typedText, typedApp string
+	b.aiExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		typedText = cmd.Text
+		typedApp = cmd.App
+		return commandReply{OK: true, Message: "Typed.", ExecutionMS: 9}, true, nil
+	}
+	server := httptest.NewServer(b.routes())
+	defer server.Close()
+
+	resp := postSiri(server, b.siriToken, `{"message":"Generate a birthday wish and type it in notepad","request_id":"req-gen-ok"}`)
+	var res siriResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != http.StatusOK || !res.OK || res.Reply != "Typed it out, lock in bro." ||
+		typedText != "Happy birthday! Have an awesome day. Cheers!" || typedApp != "notepad" ||
+		genCalls.Load() != 1 || persCalls.Load() != 1 {
+		t.Fatalf("unexpected generate-and-type success: status=%d res=%#v text=%q app=%q gen=%d pers=%d",
+			resp.Code, res, typedText, typedApp, genCalls.Load(), persCalls.Load())
+	}
+
+	logContent, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record logRecord
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(logContent))), &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Event != "siri_request" || record.AIInferenceMS < 10 || record.WindowsExecutionMS != 9 || record.PersonalityMS < 10 {
+		t.Fatalf("unexpected latency breakdown log: %#v", record)
+	}
+
+	// Failure path skips personality and caps reply to <= 7 words.
+	persCalls.Store(0)
+	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+		return commandReply{OK: false, Message: "Keyboard input is blocked on password and credential fields right now."}, true, nil
+	}
+	failResp := postSiri(server, b.siriToken, `{"message":"Generate a password note and type","request_id":"req-gen-fail"}`)
+	var failRes siriResponse
+	if err := json.Unmarshal(failResp.Body.Bytes(), &failRes); err != nil {
+		t.Fatal(err)
+	}
+	if failResp.Code != http.StatusOK || failRes.OK || persCalls.Load() != 0 ||
+		len(strings.Fields(failRes.Reply)) > siriPersonalityMaxWords {
+		t.Fatalf("unexpected generate-and-type failure handling: status=%d res=%#v pers=%d",
+			failResp.Code, failRes, persCalls.Load())
+	}
+}
+
+func TestV3ChatGenerateAndTypeWorkflow(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		writeGeminiText(response, "Line one.\nLine two.")
+	}))
+	defer provider.Close()
+
+	cfg := defaultAIConfig()
+	harness := newChatHarness(t, provider, cfg)
+	var typedText string
+	harness.bridge.aiExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		if cmd.Command != "type_text" {
+			t.Errorf("expected type_text, got %q", cmd.Command)
+		}
+		typedText = cmd.Text
+		return commandReply{OK: true, Message: "Typed 18 characters.", ExecutionMS: 7}, true, nil
+	}
+
+	resp := harness.post(chatRequest{
+		Message: "Generate a quick greeting and type", SessionID: "gen-chat", RequestID: "gen-req-1", DeviceID: testDeviceID,
+	}, testAPIToken)
+	var result chatResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != http.StatusOK || typedText != "Line one. Line two." ||
+		len(result.Actions) != 1 || result.Actions[0].Name != "type_text" ||
+		result.LatencyBreakdown == nil || result.LatencyBreakdown.WindowsExecutionMS != 7 {
+		t.Fatalf("unexpected chat generate-and-type result: status=%d typed=%q result=%#v",
+			resp.Code, typedText, result)
 	}
 }
 
