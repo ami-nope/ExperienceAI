@@ -1,0 +1,112 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace ExperienceAI;
+
+internal sealed record WindowIdentity(nint Handle, uint Pid, string ProcessName, string ClassName, string Package)
+{
+    public string Description => $"HWND 0x{Handle:X}  ·  PID {Pid}  ·  {ProcessName}  ·  {ClassName}";
+}
+
+internal sealed record DesktopWindow(string Title, WindowIdentity Root, WindowIdentity? Content)
+{
+    public string Label => $"{Title}  ·  {Content?.ProcessName ?? Root.ProcessName}  ·  0x{Root.Handle:X}";
+    public override string ToString() => Label;
+    public string Details => $"{Title}\n{Root.Description}" +
+        (Content is null ? "" : $"\nHosted content: {Content.Description}");
+    public bool SameWindow(DesktopWindow? other) =>
+        other is not null && Root == other.Root && Content == other.Content;
+    public bool IsCalculator => string.Equals((Content ?? Root).Package,
+        "Microsoft.WindowsCalculator_8wekyb3d8bbwe", StringComparison.OrdinalIgnoreCase);
+}
+
+internal static class DesktopWindows
+{
+    internal static nint RawForeground => GetForegroundWindow();
+
+    internal static WindowIdentity? Identify(nint hwnd)
+    {
+        if (hwnd == 0 || GetWindowThreadProcessId(hwnd, out var pid) == 0) return null;
+        var cls = new StringBuilder(256);
+        if (GetClassName(hwnd, cls, cls.Capacity) == 0) return null;
+        string name = "(unavailable)", package = "";
+        try
+        {
+            using var process = Process.GetProcessById((int)pid);
+            name = process.ProcessName;
+            using var handle = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            var family = new StringBuilder(256);
+            int size = family.Capacity;
+            if (!handle.IsInvalid && GetPackageFamilyName(handle, ref size, family) == 0)
+                package = family.ToString();
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        return new WindowIdentity(hwnd, pid, name, cls.ToString(), package);
+    }
+
+    internal static string Title(nint hwnd)
+    {
+        var title = new StringBuilder(1024);
+        GetWindowText(hwnd, title, title.Capacity);
+        return title.ToString();
+    }
+
+    internal static DesktopWindow? Read(nint hwnd)
+    {
+        if (hwnd == 0) return null;
+        var root = GetAncestor(hwnd, 2); // GA_ROOT follows parents, never owner/dialog relationships.
+        var identity = Identify(root);
+        if (identity is null) return null;
+        WindowIdentity? content = null;
+        if (identity.ClassName == "ApplicationFrameWindow")
+        {
+            bool ambiguousContent = false;
+            EnumChildWindows(root, (child, _) =>
+            {
+                var cls = new StringBuilder(256);
+                GetClassName(child, cls, cls.Capacity);
+                if (cls.ToString() != "Windows.UI.Core.CoreWindow" || !IsWindowVisible(child)) return true;
+                if (content is not null) { ambiguousContent = true; return false; }
+                content = Identify(child);
+                return true;
+            }, 0);
+            if (ambiguousContent) return null;
+        }
+        return new DesktopWindow(Title(root), identity, content);
+    }
+
+    internal static bool Selectable(nint hwnd) =>
+        IsWindowVisible(hwnd) && GetAncestor(hwnd, 2) == hwnd &&
+        DwmGetWindowAttribute(hwnd, 14, out int cloaked, sizeof(int)) == 0 && cloaked == 0;
+
+    internal static bool IsForeground(DesktopWindow selected) =>
+        !IsIconic(selected.Root.Handle) && Selectable(selected.Root.Handle) &&
+        selected.SameWindow(Read(RawForeground));
+
+    internal static List<DesktopWindow> List()
+    {
+        var windows = new List<DesktopWindow>();
+        EnumWindows((hwnd, _) =>
+        {
+            if (Selectable(hwnd) && Title(hwnd).Length > 0 && Read(hwnd) is {} window &&
+                window.Root.Pid != Environment.ProcessId) windows.Add(window);
+            return true;
+        }, 0);
+        return windows;
+    }
+
+    private delegate bool EnumProc(nint hwnd, nint context);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(nint hwnd, StringBuilder name, int count);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(nint hwnd, StringBuilder text, int count);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, nint context);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(nint parent, EnumProc callback, nint context);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, int attribute, out int value, int size);
+    [DllImport("kernel32.dll")] private static extern Microsoft.Win32.SafeHandles.SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern int GetPackageFamilyName(Microsoft.Win32.SafeHandles.SafeProcessHandle process, ref int size, StringBuilder name);
+}

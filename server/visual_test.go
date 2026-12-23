@@ -408,6 +408,10 @@ func TestVisualToolAndSystemInstructionsKeepBaselineCompact(t *testing.T) {
 	if tokens > 1000 {
 		t.Fatalf("static visual prompt baseline grew too large: %d tokens", tokens)
 	}
+	if !strings.Contains(visualSystemInstruction, "After launch_visual_app, list_windows, focus the unique exact title") ||
+		!strings.Contains(visualSystemInstruction, "Never retry refused activation") {
+		t.Fatal("visual instructions must focus launched windows and avoid repeated activation attempts")
+	}
 }
 
 func TestAccessibleControlToolMapsToValidatedAgentCommand(t *testing.T) {
@@ -894,5 +898,38 @@ func TestVisualTaskRedactsSensitiveSummaryAndAuditNames(t *testing.T) {
 	})
 	if got != "unallowlisted:executed,visual_action:executed" {
 		t.Fatalf("unexpected canonical action audit values: %q", got)
+	}
+}
+
+func TestForegroundFailureStopsWithoutMoreInference(t *testing.T) {
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		writeGeminiParts(w, json.RawMessage(`{"functionCall":{"id":"focus","name":"focus_window","args":{"window_title":"Calculator"}}}`))
+	}))
+	defer provider.Close()
+	cfg := defaultAIConfig()
+	cfg.apiKey = "mock-google-key"
+	cfg.endpoint = provider.URL + "/v1beta"
+	client := newGeminiClient(cfg)
+	_, err := client.runVisualTask(context.Background(), "Read Calculator.", testDeviceID, testDeviceID, 5, 15000, 20000, 20,
+		func(context.Context, string, command) (commandReply, bool, error) {
+			return commandReply{OK: false, ErrorCode: "foreground_unavailable"}, true, nil
+		}, nil, nil, nil)
+	if !errors.Is(err, errVisualForeground) || calls.Load() != 1 {
+		t.Fatalf("wanted one inference and a terminal foreground error, got %d, %v", calls.Load(), err)
+	}
+}
+
+func TestRecoveryCarriesFreshImageWithoutReplayingInput(t *testing.T) {
+	call := geminiFunctionCall{Name: "click_at"}
+	requested := command{Command: "visual_action", Action: "click"}
+	image := json.RawMessage(`{"mimeType":"image/jpeg","imageBase64":"/9j/2Q==","imageWidth":502,"imageHeight":810,"screenWidth":502,"screenHeight":810}`)
+	outcome, content, err := executeVisualFunctionCall(context.Background(), testDeviceID, call, requested,
+		func(context.Context, string, command) (commandReply, bool, error) {
+			return commandReply{OK: false, ErrorCode: "local_observation_refreshed", Data: image}, true, nil
+		})
+	if err != nil || content == nil || len(content.Parts) != 1 || outcome.action.Outcome != "not_executed" || visualToolFailureKey(call, outcome) != "" {
+		t.Fatalf("incorrect recovery: %#v %v", outcome, err)
 	}
 }

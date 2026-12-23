@@ -81,6 +81,8 @@ public sealed class RestrictedCommandDispatcher
     private readonly VisualDesktopController _visualDesktop;
     private readonly Action<string> _log;
 
+    internal VisualDesktopController Desktop => _visualDesktop;
+
     public RestrictedCommandDispatcher(
         VisualAutopilotGate? visualGate = null,
         Func<string, CancellationToken, Task<bool>>? approve = null,

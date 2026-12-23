@@ -58,7 +58,10 @@ public sealed class VisualAutopilotGateTests
 
         var waitingForResume = gate.WaitForActionTokenAsync(taskId, taskToken);
         Assert.False(waitingForResume.IsCompleted);
-        Assert.True(gate.ResumeTask());
+        Assert.False(gate.ResumeTask(Guid.NewGuid().ToString(), () => true));
+        Assert.False(gate.ResumeTask(taskId, () => false));
+        Assert.True(gate.IsTaskPaused(taskId));
+        Assert.True(gate.ResumeTask(taskId, () => true));
         var resumedActionToken = await waitingForResume;
 
         Assert.False(gate.IsTaskPaused(taskId));
@@ -79,6 +82,70 @@ public sealed class VisualAutopilotGateTests
         gate.EmergencyStop();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await waitingForResume);
+    }
+
+    [Fact]
+    public void HostedCalculatorRequiresMatchingFrameAndContent()
+    {
+        var frame = new WindowIdentity(100, 1, "ApplicationFrameHost", "ApplicationFrameWindow", "");
+        var content = new WindowIdentity(200, 2, "CalculatorApp", "Windows.UI.Core.CoreWindow",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe");
+        var calculator = new DesktopWindow("Calculator", frame, content);
+        var impostor = calculator with { Content = content with { Package = "" } };
+        var second = calculator with { Root = frame with { Handle = 101 } };
+
+        Assert.True(calculator.SameWindow(calculator with { Title = "New title" }));
+        Assert.False(calculator.SameWindow(second));
+        Assert.False(calculator.SameWindow(calculator with { Content = content with { Pid = 3 } }));
+        Assert.Null(VisualDesktopController.UniqueTitle([impostor], "Calculator"));
+        Assert.Same(calculator, VisualDesktopController.UniqueTitle([impostor, calculator], "calculator"));
+        Assert.Null(VisualDesktopController.UniqueTitle([calculator, second], "Calculator"));
+        Assert.Null(VisualDesktopController.UniqueTitle([calculator, second], "Calc"));
+    }
+
+    [Fact]
+    public async Task AutomaticRecoveryRequiresFreshObservationAndYieldsToManualInput()
+    {
+        var gate = new VisualAutopilotGate();
+        gate.Enable();
+        var id = Guid.NewGuid().ToString();
+        Assert.True(gate.StartTask(id, "Observe Calculator.", out var token));
+        Assert.True(gate.Pause(id, "Waiting for foreground."));
+        var pending = gate.WaitForActionTokenAsync(id, token);
+        Assert.False(gate.ResumeTask(id, () => false, automatic: true));
+        Assert.False(pending.IsCompleted);
+        Assert.True(gate.ResumeTask(id, () => true, automatic: true));
+        Assert.False((await pending).IsCancellationRequested);
+        Assert.True(gate.Pause(id, "Waiting for foreground."));
+        Assert.True(gate.PauseForManualInput());
+        Assert.False(gate.WaitingForForeground(id));
+        Assert.False(gate.ResumeTask(id, () => true, automatic: true));
+        Assert.True(gate.IsTaskPaused(id));
+        gate.EmergencyStop();
+        Assert.True(token.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task MissingTargetWaitIsInterruptedByRemoteCancellation()
+    {
+        var gate = new VisualAutopilotGate();
+        var dispatcher = new RestrictedCommandDispatcher(gate);
+        gate.Enable();
+        var id = Guid.NewGuid().ToString();
+        Assert.True(gate.StartTask(id, "Observe a missing window.", out _));
+        var pending = dispatcher.DispatchAsync(new RemoteCommand
+        {
+            Id = "wait", TaskId = id, Command = "capture_screen", Action = "window", WindowTitle = Guid.NewGuid().ToString()
+        }, CancellationToken.None);
+        Assert.True(gate.WaitingForForeground(id));
+        Assert.False(pending.IsCompleted);
+        var cancel = await dispatcher.DispatchAsync(new RemoteCommand
+        {
+            Id = "cancel", TaskId = id, Command = "visual_task_cancel"
+        }, CancellationToken.None);
+        Assert.True(cancel.Ok);
+        Assert.Equal("task_cancelled", (await pending.WaitAsync(TimeSpan.FromSeconds(2))).ErrorCode);
+        Assert.Null(dispatcher.Desktop.Selected(id));
     }
 
     [Theory]

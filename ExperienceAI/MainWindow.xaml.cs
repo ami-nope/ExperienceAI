@@ -19,6 +19,9 @@ public partial class MainWindow : Window
     private readonly ManualInputMonitor _manualInputMonitor;
     private readonly WebSocketConnection _connection;
     private readonly string _deviceId;
+    private readonly VisualDesktopController _desktop;
+    private ForegroundDiagnostics? _diagnostics;
+    private string? _activeTask;
     private CancellationTokenSource? _session;
     private TaskCompletionSource<bool>? _pendingApproval;
     private bool _allowClose;
@@ -32,8 +35,10 @@ public partial class MainWindow : Window
         _manualInputMonitor = new ManualInputMonitor(_visualGate, () => IsActive, LogActivity);
         DeviceNameText.Text = $"{Environment.MachineName} · {_deviceId[..8]}";
         DeviceNameText.ToolTip = _deviceId;
+        var dispatcher = new RestrictedCommandDispatcher(_visualGate, RequestSensitiveApprovalAsync, LogActivity);
+        _desktop = dispatcher.Desktop;
         _connection = new WebSocketConnection(
-            new RestrictedCommandDispatcher(_visualGate, RequestSensitiveApprovalAsync, LogActivity),
+            dispatcher,
             LogActivity);
         _visualGate.EnabledChanged += enabled => Dispatcher.BeginInvoke(() =>
         {
@@ -45,12 +50,14 @@ public partial class MainWindow : Window
         });
         _visualGate.TaskChanged += update => Dispatcher.BeginInvoke(() =>
         {
+            _activeTask = update.Active ? update.TaskId : null;
+            _diagnostics?.SetTask(_activeTask);
             TaskStateText.Text = update.Active ? "Active task" : "No active task";
             TaskObjectiveText.Text = update.Active ? update.Objective : "No objective is running.";
             TaskProgressText.Text = update.Progress;
             TaskObjectiveText.ToolTip = update.Active ? update.Objective : null;
             ResumeTaskButton.Visibility = update.Active &&
-                update.Progress.StartsWith("Paused because manual input", StringComparison.Ordinal)
+                _visualGate.IsTaskPaused(update.TaskId) && !_visualGate.WaitingForForeground(update.TaskId)
                 ? Visibility.Visible
                 : Visibility.Collapsed;
         });
@@ -212,6 +219,7 @@ public partial class MainWindow : Window
 
     private void EmergencyStop()
     {
+        _diagnostics?.Reset();
         var wasEnabled = _visualGate.IsEnabled;
         _visualGate.EmergencyStop();
         ResolveSensitiveApproval(false);
@@ -250,10 +258,33 @@ public partial class MainWindow : Window
             LogActivity("Visual Autopilot enabled locally; screenshot and desktop actions are authorized for this session.");
     }
 
-    private void ResumeTask_Click(object sender, RoutedEventArgs e)
+    private async void ResumeTask_Click(object sender, RoutedEventArgs e)
     {
-        if (_visualGate.ResumeTask())
-            LogActivity("Visual Autopilot resumed after local confirmation.");
+        if (_activeTask is not { } id) return;
+        ResumeTaskButton.IsEnabled = false;
+        try
+        {
+            if (!await _desktop.ResumeManuallyAsync(id) && _activeTask == id)
+                TaskProgressText.Text = "Waiting for the original target. Resume when it is available.";
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.ExternalException)
+        {
+            if (_activeTask == id) TaskProgressText.Text = ex.Message;
+        }
+        finally { ResumeTaskButton.IsEnabled = true; }
+    }
+
+    private void Diagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        if (_diagnostics is null)
+        {
+            _diagnostics = new ForegroundDiagnostics(_desktop, _visualGate) { Owner = this };
+            _diagnostics.Closed += (_, _) => _diagnostics = null;
+            _diagnostics.Show();
+        }
+        _diagnostics.SetTask(_activeTask);
+        _diagnostics.Activate();
     }
 
     private async Task<bool> RequestSensitiveApprovalAsync(string description, CancellationToken cancellationToken)

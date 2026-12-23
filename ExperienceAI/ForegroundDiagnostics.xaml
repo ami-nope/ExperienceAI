@@ -1,0 +1,24 @@
+<Window x:Class="ExperienceAI.ForegroundDiagnostics"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Foreground diagnostics" ThemeMode="Dark" Width="730" Height="700"
+        MinWidth="530" MinHeight="440" Background="#171721" Foreground="#ECEBF8"
+        WindowStartupLocation="CenterOwner">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="20">
+            <TextBlock Text="Actual foreground window" FontSize="17" FontWeight="SemiBold"/>
+            <TextBlock Name="ForegroundDetails" TextWrapping="Wrap" Margin="0,4,0,12"/>
+            <TextBlock Text="Target window" FontSize="17" FontWeight="SemiBold"/>
+            <TextBlock Name="TaskTarget" TextWrapping="Wrap" Margin="0,4,0,12"/>
+            <TextBlock Text="Calculator preview" FontSize="17" FontWeight="SemiBold"/>
+            <TextBlock Text="Uses the Windows Calculator package. The preview stays on this PC."
+                       TextWrapping="Wrap" Margin="0,4,0,10"/>
+            <WrapPanel>
+                <Button Name="PreviewButton" Content="Preview Calculator locally" Click="Preview_Click" Margin="0,0,8,5"/>
+                <Button Name="CancelButton" Content="Cancel preview" Click="Cancel_Click" IsEnabled="False" Margin="0,0,0,5"/>
+            </WrapPanel>
+            <TextBlock Name="Notice" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,7"/>
+            <Image Name="Preview" MaxHeight="320" Stretch="Uniform" HorizontalAlignment="Left" AutomationProperties.Name="Local Calculator screenshot"/>
+        </StackPanel>
+    </ScrollViewer>
+</Window>

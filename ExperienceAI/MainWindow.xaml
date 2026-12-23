@@ -197,6 +197,7 @@
                                     <TextBlock Style="{StaticResource Note}" Text="Open Notepad or Calculator"/>
                                 </DockPanel>
                                 <TextBlock Style="{StaticResource Note}" Margin="0,8,0,0" Text="Shell and arbitrary command execution are disabled."/>
+                                <Button Content="Foreground diagnostics" Click="Diagnostics_Click" Margin="0,9,0,0"/>
                                 <Button x:Name="EnableVisualButton" Content="Enable Visual Autopilot…" Click="EnableVisual_Click" Margin="0,11,0,0"/>
                                 <Border x:Name="VisualModeWarning" Background="#382B25" BorderBrush="#9B6844" BorderThickness="1"
                                         CornerRadius="9" Padding="9,7" Margin="0,9,0,0" Visibility="Collapsed">
@@ -210,7 +211,7 @@
                                                    MaxHeight="42" TextTrimming="CharacterEllipsis"/>
                                         <TextBlock x:Name="TaskProgressText" Text="" Style="{StaticResource Note}" Margin="0,3,0,0"
                                                    MaxHeight="34" TextTrimming="CharacterEllipsis"/>
-                                        <Button x:Name="ResumeTaskButton" Content="Resume task locally" Click="ResumeTask_Click"
+                                        <Button x:Name="ResumeTaskButton" Content="Resume task" Click="ResumeTask_Click"
                                                 HorizontalAlignment="Left" Margin="0,8,0,0" Visibility="Collapsed"/>
                                     </StackPanel>
                                 </Border>
