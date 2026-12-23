@@ -36,6 +36,7 @@ type config struct {
 	logDir        string
 	maxLogBytes   int64
 	maxLogBackups int
+	ai            aiConfig
 }
 
 type commandRequest struct {
@@ -68,6 +69,10 @@ func loadConfig() (config, error) {
 	cfg.maxLogBackups, err = envInt("BRIDGE_LOG_BACKUPS", 5)
 	if err != nil || cfg.maxLogBackups < 1 || cfg.maxLogBackups > 100 {
 		return config{}, errors.New("BRIDGE_LOG_BACKUPS must be an integer from 1 to 100")
+	}
+	cfg.ai, err = loadAIConfig()
+	if err != nil {
+		return config{}, err
 	}
 	return cfg, nil
 }
@@ -120,12 +125,18 @@ type commandReply struct {
 }
 
 type bridge struct {
-	token     string
-	apiToken  string
-	logger    *jsonLineLogger
-	upgrader  websocket.Upgrader
-	sessions  map[string]*deviceSession
-	sessionsM sync.RWMutex
+	token       string
+	apiToken    string
+	logger      *jsonLineLogger
+	upgrader    websocket.Upgrader
+	sessions    map[string]*deviceSession
+	sessionsM   sync.RWMutex
+	ai          *geminiClient
+	aiConfig    aiConfig
+	aiSessions  *aiSessionStore
+	aiSemaphore chan struct{}
+	aiLimiter   *aiRateLimiter
+	aiExecutor  commandExecutor
 }
 
 type pendingCommand struct {
@@ -154,17 +165,28 @@ func newDeviceSession(deviceID string, connection *websocket.Conn) *deviceSessio
 }
 
 func newBridge(token, apiToken string, logger *jsonLineLogger) *bridge {
-	return &bridge{
-		token:    token,
-		apiToken: apiToken,
-		logger:   logger,
-		sessions: make(map[string]*deviceSession),
+	return newBridgeWithConfig(token, apiToken, logger, defaultAIConfig())
+}
+
+func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg aiConfig) *bridge {
+	b := &bridge{
+		token:       token,
+		apiToken:    apiToken,
+		logger:      logger,
+		sessions:    make(map[string]*deviceSession),
+		ai:          newGeminiClient(aiCfg),
+		aiConfig:    aiCfg,
+		aiSessions:  newAISessionStore(aiCfg.maxSessions, aiCfg.historyTurns, aiCfg.sessionTTL),
+		aiSemaphore: make(chan struct{}, aiCfg.maxConcurrent),
+		aiLimiter:   newAIRateLimiter(aiCfg.requestsPerMinute),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(request *http.Request) bool {
 				return request.Header.Get("Origin") == ""
 			},
 		},
 	}
+	b.aiExecutor = b.executeCommand
+	return b
 }
 
 func (b *bridge) routes() http.Handler {
@@ -173,6 +195,7 @@ func (b *bridge) routes() http.Handler {
 	mux.HandleFunc("/ws", b.websocket)
 	mux.HandleFunc("POST /api/v1/devices/{deviceID}/commands", b.apiCommand)
 	mux.HandleFunc("POST /api/v1/devices/{deviceID}/voice", b.voiceCommand)
+	mux.HandleFunc("POST /api/v1/chat", b.chat)
 	return mux
 }
 
@@ -281,26 +304,11 @@ func (b *bridge) voiceCommand(response http.ResponseWriter, request *http.Reques
 }
 
 func (b *bridge) dispatch(response http.ResponseWriter, request *http.Request, deviceID string, requested command) {
-	b.sessionsM.RLock()
-	session := b.sessions[deviceID]
-	b.sessionsM.RUnlock()
-	if session == nil {
-		writeAPIError(response, http.StatusNotFound, "device is not connected")
-		return
-	}
-
-	requestID, err := newRequestID()
+	reply, _, err := b.executeCommand(request.Context(), deviceID, requested)
 	if err != nil {
-		log.Printf("create API request id: %v", err)
-		writeAPIError(response, http.StatusInternalServerError, "could not create request id")
-		return
-	}
-	requested.ID = requestID
-	ctx, cancel := context.WithTimeout(request.Context(), commandTimeout)
-	defer cancel()
-	reply, err := session.send(ctx, requested)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, errDeviceNotConnected) {
+			writeAPIError(response, http.StatusNotFound, "device is not connected")
+		} else if errors.Is(err, context.DeadlineExceeded) {
 			writeAPIError(response, http.StatusGatewayTimeout, "device did not reply in time")
 		} else if errors.Is(err, errSessionClosed) {
 			writeAPIError(response, http.StatusConflict, "device connection closed")
@@ -316,17 +324,49 @@ func (b *bridge) dispatch(response http.ResponseWriter, request *http.Request, d
 	}
 }
 
+var errDeviceNotConnected = errors.New("device is not connected")
+
+func (b *bridge) executeCommand(ctx context.Context, deviceID string, requested command) (commandReply, bool, error) {
+	if !validCommand(requested) {
+		return commandReply{}, false, errors.New("command is not allowlisted")
+	}
+	b.sessionsM.RLock()
+	session := b.sessions[deviceID]
+	b.sessionsM.RUnlock()
+	if session == nil {
+		return commandReply{}, false, errDeviceNotConnected
+	}
+
+	requestID, err := newRequestID()
+	if err != nil {
+		return commandReply{}, false, fmt.Errorf("create API request id: %w", err)
+	}
+	requested.ID = requestID
+	commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	reply, attempted, err := session.sendWithAttempt(commandCtx, requested)
+	if err != nil {
+		return commandReply{}, attempted, err
+	}
+	return reply, attempted, nil
+}
+
 var errSessionClosed = errors.New("device session closed")
 
 func (s *deviceSession) send(ctx context.Context, requested command) (commandReply, error) {
+	reply, _, err := s.sendWithAttempt(ctx, requested)
+	return reply, err
+}
+
+func (s *deviceSession) sendWithAttempt(ctx context.Context, requested command) (commandReply, bool, error) {
 	s.commandMu.Lock()
 	defer s.commandMu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return commandReply{}, err
+		return commandReply{}, false, err
 	}
 	select {
 	case <-s.done:
-		return commandReply{}, errSessionClosed
+		return commandReply{}, false, errSessionClosed
 	default:
 	}
 
@@ -340,18 +380,18 @@ func (s *deviceSession) send(ctx context.Context, requested command) (commandRep
 	s.writeMu.Unlock()
 	if err != nil {
 		s.removePending(requested.ID)
-		return commandReply{}, err
+		return commandReply{}, true, err
 	}
 
 	select {
 	case reply := <-pending.reply:
-		return reply, nil
+		return reply, true, nil
 	case <-s.done:
 		s.removePending(requested.ID)
-		return commandReply{}, errSessionClosed
+		return commandReply{}, true, errSessionClosed
 	case <-ctx.Done():
 		s.removePending(requested.ID)
-		return commandReply{}, ctx.Err()
+		return commandReply{}, true, ctx.Err()
 	}
 }
 
@@ -440,12 +480,16 @@ func (b *bridge) authorized(response http.ResponseWriter, request *http.Request,
 }
 
 func decodeJSONRequest(response http.ResponseWriter, request *http.Request, destination any) bool {
+	return decodeJSONRequestLimit(response, request, destination, maxAPIRequestBytes)
+}
+
+func decodeJSONRequestLimit(response http.ResponseWriter, request *http.Request, destination any, maxBytes int64) bool {
 	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		writeAPIError(response, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 		return false
 	}
-	request.Body = http.MaxBytesReader(response, request.Body, maxAPIRequestBytes)
+	request.Body = http.MaxBytesReader(response, request.Body, maxBytes)
 	decoder := json.NewDecoder(request.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(destination); err != nil {
@@ -532,7 +576,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              cfg.addr,
-		Handler:           newBridge(cfg.token, cfg.apiToken, logger).routes(),
+		Handler:           newBridgeWithConfig(cfg.token, cfg.apiToken, logger, cfg.ai).routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Printf("ExperienceAI bridge listening on %s", cfg.addr)

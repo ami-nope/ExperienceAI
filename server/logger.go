@@ -11,14 +11,22 @@ import (
 )
 
 type logRecord struct {
-	Timestamp time.Time `json:"timestamp"`
-	Level     string    `json:"level"`
-	Event     string    `json:"event"`
-	Command   string    `json:"command,omitempty"`
-	DeviceID  string    `json:"device_id,omitempty"`
-	RequestID string    `json:"request_id,omitempty"`
-	OK        *bool     `json:"ok,omitempty"`
-	Message   string    `json:"message,omitempty"`
+	Timestamp       time.Time `json:"timestamp"`
+	Level           string    `json:"level"`
+	Event           string    `json:"event"`
+	Command         string    `json:"command,omitempty"`
+	DeviceID        string    `json:"device_id,omitempty"`
+	RequestID       string    `json:"request_id,omitempty"`
+	OK              *bool     `json:"ok,omitempty"`
+	Message         string    `json:"message,omitempty"`
+	Model           string    `json:"model,omitempty"`
+	LatencyMS       int64     `json:"latency_ms,omitempty"`
+	PromptTokens    int       `json:"prompt_tokens,omitempty"`
+	CandidateTokens int       `json:"candidate_tokens,omitempty"`
+	TotalTokens     int       `json:"total_tokens,omitempty"`
+	ToolCalls       int       `json:"tool_calls,omitempty"`
+	ToolOutcomes    string    `json:"tool_outcomes,omitempty"`
+	Outcome         string    `json:"outcome,omitempty"`
 }
 
 type jsonLineLogger struct {

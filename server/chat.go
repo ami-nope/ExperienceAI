@@ -1,0 +1,219 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+)
+
+func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
+	if !b.authorized(response, request, b.apiToken) {
+		return
+	}
+	response.Header().Set("Cache-Control", "no-store")
+	response.Header().Set("X-Content-Type-Options", "nosniff")
+	if b.ai == nil || b.ai.apiKey == "" {
+		writeAPIError(response, http.StatusServiceUnavailable, "AI chat is not configured")
+		return
+	}
+	callerID := callerFingerprint(b.apiToken)
+	if !b.aiLimiter.allow(callerID, time.Now()) {
+		response.Header().Set("Retry-After", "60")
+		writeAPIError(response, http.StatusTooManyRequests, "AI request rate limit reached")
+		return
+	}
+
+	var body chatRequest
+	if !decodeJSONRequestLimit(response, request, &body, maxAIRequestBytes) {
+		return
+	}
+	if strings.TrimSpace(body.Message) == "" || len(body.Message) > 8*1024 {
+		writeAPIError(response, http.StatusBadRequest, "message must contain 1-8192 bytes")
+		return
+	}
+	if !deviceIDPattern.MatchString(body.DeviceID) {
+		writeAPIError(response, http.StatusBadRequest, "a UUID device_id is required")
+		return
+	}
+
+	if !sessionIDPattern.MatchString(body.SessionID) {
+		writeAPIError(response, http.StatusBadRequest, "session_id must contain 1-128 letters, digits, dots, underscores, colons, or hyphens")
+		return
+	}
+
+	requestID := strings.TrimSpace(body.RequestID)
+	if requestID == "" {
+		requestID = strings.TrimSpace(request.Header.Get("Idempotency-Key"))
+	}
+	if requestID == "" {
+		writeAPIError(response, http.StatusBadRequest, "request_id or Idempotency-Key is required for retry-safe chat requests")
+		return
+	}
+	if !sessionIDPattern.MatchString(requestID) {
+		writeAPIError(response, http.StatusBadRequest, "request_id must contain 1-128 letters, digits, dots, underscores, colons, or hyphens")
+		return
+	}
+
+	fingerprint := fingerprintChatRequest(body.Message, body.DeviceID, body.SessionID)
+	idempotencyKey := requestID
+	storeKey := callerID + ":" + body.DeviceID + ":" + body.SessionID
+	entry, release, err := b.aiSessions.acquire(storeKey, time.Now())
+	if err != nil {
+		if errors.Is(err, errSessionStoreBusy) {
+			response.Header().Set("Retry-After", "1")
+			writeAPIError(response, http.StatusTooManyRequests, "another request is already using this chat session")
+		} else {
+			response.Header().Set("Retry-After", "1")
+			writeAPIError(response, http.StatusServiceUnavailable, "conversation session capacity is temporarily full")
+		}
+		return
+	}
+	defer release()
+
+	b.aiSessions.pruneReplies(entry, time.Now())
+	if cached, exists := entry.replies[idempotencyKey]; exists {
+		if cached.fingerprint != fingerprint {
+			writeAPIError(response, http.StatusConflict, "request_id was already used for a different chat message")
+			return
+		}
+		response.Header().Set("X-Idempotent-Replay", "true")
+		writeChatResponse(response, cached.response)
+		return
+	}
+	if !b.aiSessions.canCacheReply(entry, time.Now()) {
+		retryAfter := int(b.aiSessions.replyCacheRetryAfter(entry, time.Now()).Seconds())
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		response.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
+		writeAPIError(response, http.StatusTooManyRequests, "chat session reached its bounded retry-safety capacity; wait or start a new session")
+		return
+	}
+
+	select {
+	case b.aiSemaphore <- struct{}{}:
+		defer func() { <-b.aiSemaphore }()
+	case <-request.Context().Done():
+		writeAPIError(response, http.StatusRequestTimeout, "request was cancelled")
+		return
+	default:
+		response.Header().Set("Retry-After", "1")
+		writeAPIError(response, http.StatusServiceUnavailable, "AI request capacity is temporarily full")
+		return
+	}
+
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(request.Context(), b.aiConfig.requestTimeout)
+	defer cancel()
+	run, runErr := b.ai.runChat(ctx, entry.turns, body.Message, body.DeviceID, b.aiConfig.maxToolCalls, b.aiExecutor)
+	responseBody := chatResponse{
+		Reply:     run.reply,
+		Actions:   run.actions,
+		SessionID: body.SessionID,
+		RequestID: requestID,
+		Model:     run.model,
+		Usage:     run.usage,
+	}
+	if responseBody.Actions == nil {
+		responseBody.Actions = []chatAction{}
+	}
+
+	outcome := "success"
+	if runErr == nil {
+		mustAvoidUnconfirmedClaim := hasUnconfirmedAction(run.actions) ||
+			(len(run.actions) == 0 && run.usage.ToolCallCount == 0 && requestsSupportedAction(body.Message))
+		if mustAvoidUnconfirmedClaim {
+			outcome = "partial"
+			responseBody.Reply = summarizeActions(run.actions)
+			if responseBody.Reply == "" {
+				responseBody.Reply = "I did not receive confirmation from the Windows agent, so I cannot say that action succeeded."
+			}
+			if run.finalTextFromModel && len(run.turn) > 0 && run.turn[len(run.turn)-1].Role == "model" {
+				run.turn[len(run.turn)-1] = textContent("model", responseBody.Reply)
+			} else {
+				run.turn = append(run.turn, textContent("model", responseBody.Reply))
+			}
+		} else if !run.finalTextFromModel && run.reply != "" {
+			run.turn = append(run.turn, textContent("model", run.reply))
+		}
+	}
+	if runErr != nil {
+		if len(run.actions) == 0 {
+			responseBody.LatencyMS = time.Since(started).Milliseconds()
+			b.logAIRequest(body.DeviceID, responseBody, "failed")
+			writeChatFailure(response, runErr)
+			return
+		}
+		outcome = "partial"
+		responseBody.Reply = summarizeActions(run.actions)
+		if responseBody.Reply == "" {
+			responseBody.Reply = "A device action was attempted, but I could not get a final AI response. Check the action result before trying again."
+		}
+		run.turn = append(run.turn, textContent("model", responseBody.Reply))
+	}
+
+	responseBody.LatencyMS = time.Since(started).Milliseconds()
+	b.aiSessions.appendTurn(entry, chatTurn{Contents: run.turn})
+	b.aiSessions.cacheReply(entry, idempotencyKey, fingerprint, responseBody, time.Now())
+	b.logAIRequest(body.DeviceID, responseBody, outcome)
+	writeChatResponse(response, responseBody)
+}
+
+func (b *bridge) logAIRequest(deviceID string, result chatResponse, outcome string) {
+	if b.logger == nil {
+		return
+	}
+	if err := b.logger.write(logRecord{
+		Level:           "info",
+		Event:           "ai_chat",
+		DeviceID:        deviceID,
+		RequestID:       result.RequestID,
+		Model:           result.Model,
+		LatencyMS:       result.LatencyMS,
+		PromptTokens:    result.Usage.PromptTokens,
+		CandidateTokens: result.Usage.CandidateTokens,
+		TotalTokens:     result.Usage.TotalTokens,
+		ToolCalls:       result.Usage.ToolCallCount,
+		ToolOutcomes:    canonicalActionNames(result.Actions),
+		Outcome:         outcome,
+	}); err != nil {
+		log.Printf("write AI request log: %v", err)
+	}
+}
+
+func writeChatResponse(response http.ResponseWriter, result chatResponse) {
+	response.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(response).Encode(result); err != nil {
+		log.Printf("write chat response: %v", err)
+	}
+}
+
+func writeChatFailure(response http.ResponseWriter, err error) {
+	if isTimeoutError(err) || errors.Is(err, context.DeadlineExceeded) {
+		writeAPIError(response, http.StatusGatewayTimeout, "AI request timed out")
+		return
+	}
+	var upstream *providerError
+	if errors.As(err, &upstream) {
+		switch upstream.status {
+		case http.StatusTooManyRequests:
+			retrySeconds := int(upstream.retryAfter.Seconds())
+			if retrySeconds < 1 {
+				retrySeconds = 1
+			}
+			response.Header().Set("Retry-After", fmt.Sprintf("%d", retrySeconds))
+			writeAPIError(response, http.StatusTooManyRequests, "AI provider is rate limiting requests")
+		case http.StatusServiceUnavailable:
+			writeAPIError(response, http.StatusServiceUnavailable, "AI provider is temporarily unavailable")
+		default:
+			writeAPIError(response, http.StatusBadGateway, "AI provider request failed")
+		}
+		return
+	}
+	writeAPIError(response, http.StatusBadGateway, "AI provider returned an invalid response")
+}
