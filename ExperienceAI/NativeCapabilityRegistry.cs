@@ -84,12 +84,16 @@ internal sealed class NativeCapabilityRegistry
             "take_screenshot" => Wrap(_screenshot.CaptureAsync(command, cancellationToken)),
             "bluetooth_action" => Wrap(_bluetooth.ExecuteAsync(command, cancellationToken)),
             "calculator_action" => Wrap(_calculator.EvaluateAsync(command, cancellationToken)),
+            "calculator_read_display" => Wrap(_calculator.ReadDisplayAsync(command, cancellationToken)),
             "browser_dom_action" => Wrap(_browserAutomation.ExecuteAsync(command, cancellationToken)),
             "power_action" => Wrap(_system.PowerAsync(command, cancellationToken)),
             _ => null
         };
         return result ?? Task.FromResult<CommandReply?>(null);
     }
+
+    internal Task<CommandReply> LaunchVisualAppAsync(RemoteCommand command, CancellationToken cancellationToken) =>
+        _applications.LaunchAsync(command, cancellationToken);
 
     internal CommandReply ListRoutines(RemoteCommand command)
     {

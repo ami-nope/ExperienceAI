@@ -177,22 +177,15 @@ public sealed class RestrictedCommandDispatcher
         _visualGate = visualGate ?? new VisualAutopilotGate();
         _log = log ?? (_ => { });
         var localApproval = approve ?? ((_, _) => Task.FromResult(false));
+        var effectiveSettings = nativeSettings ?? new NativeSettingsStore(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExperienceAI"));
+        _nativeCapabilities = new NativeCapabilityRegistry(
+            effectiveSettings, localApproval, processStarter, windowBackend, inputBackend, spotifyPlayback,
+            screenshotBackend, executePowerAction, bluetoothBackend, calculatorBackend, browserBackend);
         _visualDesktop = new VisualDesktopController(
             _visualGate,
-            localApproval);
-        _nativeCapabilities = new NativeCapabilityRegistry(
-            nativeSettings ?? new NativeSettingsStore(Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExperienceAI")),
             localApproval,
-            processStarter,
-            windowBackend,
-            inputBackend,
-            spotifyPlayback,
-            screenshotBackend,
-            executePowerAction,
-            bluetoothBackend,
-            calculatorBackend,
-            browserBackend);
+            _nativeCapabilities.LaunchVisualAppAsync);
     }
 
     public bool CancelActiveNativeAction(string? commandId = null)
@@ -231,6 +224,7 @@ public sealed class RestrictedCommandDispatcher
             "document_action" => op == "list",
             "open_folder" => op == "list",
             "bluetooth_action" => op is "status" or "list" or "device_status" or null or "",
+            "calculator_read_display" => true,
             _ => false
         };
     }
@@ -394,6 +388,7 @@ public sealed class RestrictedCommandDispatcher
                 _ => "Checking Bluetooth"
             }, string.IsNullOrWhiteSpace(command.Target) ? "Windows" : command.Target),
             "calculator_action" => ("Calculating", string.IsNullOrWhiteSpace(command.Query) ? "Calculator" : command.Query),
+            "calculator_read_display" => ("Reading Calculator", "Calculator"),
             "browser_dom_action" => ($"Browser: {command.Operation ?? "action"}", command.Target ?? command.ElementName ?? command.Url ?? "Browser"),
             "window_action" => (command.Operation?.ToLowerInvariant() == "snap"
                 ? $"Snapping window ({command.Position ?? "position"})"

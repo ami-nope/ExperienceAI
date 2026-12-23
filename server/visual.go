@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -680,7 +681,15 @@ func sanitizeVisualTaskFailure(cause error) string {
 	var providerErr *providerError
 	if errors.As(cause, &providerErr) {
 		if providerErr.status != 0 {
-			return fmt.Sprintf("The Gemini provider returned HTTP %d.", providerErr.status)
+			reason := "provider request failed"
+			if providerErr.cause != nil {
+				reason = truncateUTF8(redactSensitiveText(strings.Join(strings.Fields(providerErr.cause.Error()), " ")), 180)
+			}
+			code := providerErr.code
+			if code != "" {
+				return fmt.Sprintf("Visual AI provider returned HTTP %d (%s): %s", providerErr.status, code, reason)
+			}
+			return fmt.Sprintf("Visual AI provider returned HTTP %d: %s", providerErr.status, reason)
 		}
 		return "The Gemini provider request failed."
 	}
@@ -821,6 +830,12 @@ type visualInferenceDiagnostic struct {
 	CoordinateTransformation *visualCoordinateDiagnostic `json:"coordinate_transformation,omitempty"`
 	ProviderHTTPStatus       int                         `json:"provider_http_status,omitempty"`
 	FailureReason            string                      `json:"failure_reason,omitempty"`
+	TaskID                   string                      `json:"task_id,omitempty"`
+	ProviderRequestID        string                      `json:"provider_request_id,omitempty"`
+	ProviderErrorCode        string                      `json:"provider_error_code,omitempty"`
+	ErrorStage               string                      `json:"error_stage,omitempty"`
+	InferenceTurn            int                         `json:"inference_turn,omitempty"`
+	RetryCount               int                         `json:"retry_count"`
 }
 
 type visualTokenBudget struct {
@@ -1384,6 +1399,10 @@ func sanitizedVisualToolName(name string) string {
 		"scroll_at", "type_text", "press_key", "focus_window", "minimize_window",
 		"maximize_window", "close_window", "activate_accessible_control", "visual_task_start":
 		return name
+	case "browser_dom_action":
+		return name
+	case "calculator_action", "calculator_read_display":
+		return name
 	default:
 		return "unallowlisted"
 	}
@@ -1715,6 +1734,9 @@ func validVisualTaskCommand(requested command) bool {
 			requested.ElementName == "" && requested.ControlType == ""
 	case "browser_dom_action", "calculator_action":
 		return validCommand(requested)
+	case "calculator_read_display":
+		return requested.Objective == "" && requested.App == "" && requested.Operation == "" &&
+			requested.Query == "" && requested.Text == "" && requested.Action == ""
 	case "capture_screen":
 		return requested.Objective == "" && requested.App == "" && requested.Text == "" &&
 			requested.Key == "" && requested.ElementName == "" && requested.ControlType == "" &&
@@ -1959,6 +1981,54 @@ func executeVisualFunctionCall(
 	} else {
 		outcome.action.Outcome = "executed"
 		outcome.result = map[string]any{"ok": true, "message": outcome.action.Result}
+		if requested.Command == "browser_dom_action" && len(reply.Data) > 0 {
+			var browser struct {
+				PageTitle        string `json:"page_title"`
+				PageURL          string `json:"page_url"`
+				NavigationStatus string `json:"navigation_status"`
+				VisibleText      string `json:"visible_text"`
+				Elements         []struct {
+					Name    string `json:"name"`
+					Role    string `json:"role"`
+					Enabled bool   `json:"enabled"`
+				} `json:"elements"`
+			}
+			if json.Unmarshal(reply.Data, &browser) == nil {
+				if browser.PageTitle != "" {
+					outcome.result["page_title"] = truncateUTF8(redactSensitiveText(browser.PageTitle), 200)
+				}
+				if browser.PageURL != "" {
+					if parsed, parseErr := url.Parse(browser.PageURL); parseErr == nil && parsed.IsAbs() &&
+						(parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.User == nil {
+						parsed.RawQuery, parsed.Fragment = "", ""
+						outcome.result["page_url"] = truncateUTF8(redactSensitiveText(parsed.String()), 512)
+					}
+				}
+				if browser.VisibleText != "" {
+					outcome.result["visible_text"] = truncateUTF8(redactSensitiveText(browser.VisibleText), 1200)
+				}
+				if len(browser.Elements) > 0 {
+					items := make([]map[string]any, 0, min(len(browser.Elements), 60))
+					for _, element := range browser.Elements {
+						name := strings.TrimSpace(redactSensitiveText(element.Name))
+						role := strings.TrimSpace(element.Role)
+						if name == "" || len(name) > 160 || len(role) > 80 {
+							continue
+						}
+						items = append(items, map[string]any{"name": name, "role": role, "enabled": element.Enabled})
+						if len(items) == 60 {
+							break
+						}
+					}
+					outcome.result["elements"] = items
+				}
+				status := browser.NavigationStatus
+				if status == "" {
+					status = outcome.action.Result
+				}
+				outcome.result["navigation_status"] = truncateUTF8(redactSensitiveText(status), 200)
+			}
+		}
 		if requested.Command == "list_accessible_elements" {
 			outcome.result["elements"] = compactAccessibleElements(reply.Data)
 		}
@@ -2017,6 +2087,10 @@ func visualCommandMutatesDesktop(requested command) bool {
 	switch requested.Command {
 	case "visual_action", "launch_visual_app":
 		return true
+	case "browser_dom_action":
+		return requested.Operation != "find_elements" && requested.Operation != "read_visible_text" && requested.Operation != "wait_transition"
+	case "calculator_action":
+		return true
 	default:
 		return false
 	}
@@ -2046,6 +2120,8 @@ var sensitiveOutputPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
 	regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*`),
 	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),
+	regexp.MustCompile(`(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b`),
+	regexp.MustCompile(`\b(?:\d[ -]?){13,19}\b`),
 }
 
 func redactSensitiveText(value string) string {

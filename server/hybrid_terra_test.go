@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -23,6 +24,7 @@ func TestModelRoutingNeverConsumesTerraForNativeOrGemini(t *testing.T) {
 	defer terraSrv.Close()
 
 	var geminiCalls atomic.Int32
+	var calculatorReads atomic.Int32
 	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		geminiCalls.Add(1)
 		writeGeminiText(w, "DNS translates domain names to IP addresses.")
@@ -45,19 +47,22 @@ func TestModelRoutingNeverConsumesTerraForNativeOrGemini(t *testing.T) {
 	b.terra = newTerraClient(vCfg)
 	b.costLedger = newCostLedger("", vCfg)
 	b.siriPersonality.enabled = false
-	b.aiExecutor = func(context.Context, string, command) (commandReply, bool, error) {
+	b.aiExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		if cmd.Command == "calculator_read_display" {
+			calculatorReads.Add(1)
+		}
 		return commandReply{OK: true, Message: "Action completed."}, true, nil
 	}
 
-	for i, msg := range []string{"open calculator", "bluetooth status", "set volume to 50%"} {
+	for i, msg := range []string{"open calculator", "bluetooth status", "set volume to 50%", "Read Calculator", "Tell me the number displayed in Calculator", "Observe Calculator without clicking anything"} {
 		body, _ := json.Marshal(map[string]string{"message": msg, "request_id": fmt.Sprintf("native-%d", i)})
 		resp := postSiri(server, b.siriToken, string(body))
 		if resp.Code != http.StatusOK {
 			t.Fatalf("%q status=%d body=%s", msg, resp.Code, resp.Body.String())
 		}
 	}
-	if geminiCalls.Load() != 0 || terraCalls.Load() != 0 {
-		t.Fatalf("native commands called AI: gemini=%d terra=%d", geminiCalls.Load(), terraCalls.Load())
+	if geminiCalls.Load() != 0 || terraCalls.Load() != 0 || calculatorReads.Load() != 3 {
+		t.Fatalf("native commands called AI or missed Calculator reads: gemini=%d terra=%d reads=%d", geminiCalls.Load(), terraCalls.Load(), calculatorReads.Load())
 	}
 
 	// Ordinary Gemini reasoning must never touch Terra/AICredits.
@@ -349,11 +354,20 @@ func TestTaskClassifierSeparatesNativeCalculatorGeminiBrowserAndVisual(t *testin
 		{"run routine gaming", taskKindNativeRoutine},
 		{"open calculator and calculate 245 * 18", taskKindCalculator},
 		{"calculate 150 + 75 on calculator", taskKindCalculator},
+		{"Read Calculator", taskKindNativeCommand},
+		{"Tell me the number displayed in Calculator", taskKindNativeCommand},
+		{"Observe Calculator without clicking anything", taskKindNativeCommand},
 		{"Explain DNS in one sentence.", taskKindGeminiReasoning},
 		{"open Netflix and select profile Ami", taskKindComplexBrowser},
 		{"go to youtube.com and search for lo-fi", taskKindComplexBrowser},
 		{"look at my screen and read the error", taskKindVisualAutopilot},
 		{"open settings and click the privacy button", taskKindVisualAutopilot},
+	}
+	for _, msg := range []string{"Read Calculator", "Tell me the number displayed in Calculator", "Observe Calculator without clicking anything"} {
+		got := classifyTask(msg, vCfg)
+		if !got.HasNativeCall || got.NativeCall.Name != "calculator_read_display" {
+			t.Fatalf("read-only Calculator request was not routed natively: %q => %#v", msg, got)
+		}
 	}
 	for _, tc := range cases {
 		got := classifyTask(tc.msg, vCfg)
@@ -371,6 +385,45 @@ func TestTaskClassifierSeparatesNativeCalculatorGeminiBrowserAndVisual(t *testin
 	ext := classifyTask("extended visual autopilot check on my screen", vCfg)
 	if ext.Deadline != maxVisualTaskTimeout {
 		t.Fatalf("expected extended visual timeout %v, got %v", maxVisualTaskTimeout, ext.Deadline)
+	}
+}
+
+func TestProviderFailureWritesUsefulSanitizedDiagnostics(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", "req-diagnostic-1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"code":"rate_limit_exceeded","message":"retry later token=sk-secret-diagnostic"}}`))
+	}))
+	defer srv.Close()
+	vCfg := defaultVisualAIConfig()
+	vCfg.provider, vCfg.baseURL, vCfg.apiKey = "openai_compatible", srv.URL+"/v1", "secret-authorization-key"
+	vCfg.useComputerTool = false
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg, b.terra = vCfg, newTerraClient(vCfg)
+	logPath := filepath.Join(t.TempDir(), "visual.jsonl")
+	logger, err := newJSONLineLogger(logPath, 1<<20, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.close()
+	b.logger = logger
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "provider-diagnostic", "inspect screen", time.Now())
+	_, _, runErr := b.runTerraVisualLoop(context.Background(), task, &taskCheckpoint{})
+	if runErr == nil || !strings.Contains(sanitizeVisualTaskFailure(runErr), "rate_limit_exceeded") || !strings.Contains(sanitizeVisualTaskFailure(runErr), "retry later") {
+		t.Fatalf("provider reason was hidden: %v / %s", runErr, sanitizeVisualTaskFailure(runErr))
+	}
+	data, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	logged := string(data)
+	for _, want := range []string{`"task_id":"` + task.snapshot().TaskID + `"`, `"provider_request_id":"req-diagnostic-1"`, `"provider_http_status":429`, `"provider_error_code":"rate_limit_exceeded"`, `"error_stage":"http_response"`, `"inference_turn":1`, `"retry_count":0`, "retry later"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("diagnostic missing %q: %s", want, logged)
+		}
+	}
+	if strings.Contains(logged, "sk-secret-diagnostic") || strings.Contains(logged, "secret-authorization-key") {
+		t.Fatalf("diagnostic leaked a credential: %s", logged)
 	}
 }
 
@@ -478,6 +531,175 @@ func TestComplexBrowserWorkflowRoutesToTerraContinuesAndSavesMemory(t *testing.T
 		t.Fatalf("expected workflow memory replay with 0 new Terra calls: status=%q model=%q terraCalls=%d",
 			st2.Status, st2.Model, terraCalls.Load())
 	}
+}
+
+func TestStatelessTerraReplaysCallsReasoningAndBrowserObservationForThreeTurns(t *testing.T) {
+	var terraCalls atomic.Int32
+	var sawBrowserObservation atomic.Bool
+	var sawReasoning atomic.Bool
+	var sawOriginalObjective atomic.Bool
+	terraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Store    bool              `json:"store"`
+			Previous string            `json:"previous_response_id"`
+			Input    []json.RawMessage `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req.Store || req.Previous != "" {
+			t.Errorf("stateless request used server state: store=%t previous=%q", req.Store, req.Previous)
+		}
+		flat := string(mustMarshal(req.Input))
+		if err := validateStatelessToolTranscript(req.Input); err != nil {
+			t.Errorf("fake provider rejected continuation: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(flat, "Objective: inspect the page and calculate 2 + 2") {
+			sawOriginalObjective.Store(true)
+		}
+		n := terraCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			_, _ = w.Write([]byte(`{"output":[{"type":"reasoning","id":"rs_1","encrypted_content":"opaque-reasoning-context"},{"type":"function_call","id":"fc_1","call_id":"browser-1","name":"browser_dom_action","arguments":"{\"operation\":\"read_visible_text\"}"}]}`))
+		case 2:
+			if !strings.Contains(flat, `"call_id":"browser-1"`) || !strings.Contains(flat, `"type":"function_call"`) || !strings.Contains(flat, "opaque-reasoning-context") {
+				t.Errorf("turn 2 omitted assistant call or reasoning context: %s", flat)
+			}
+			if strings.Contains(flat, "opaque-reasoning-context") {
+				sawReasoning.Store(true)
+			}
+			if strings.Contains(flat, "visible_text") && strings.Contains(flat, "Visible page content") &&
+				strings.Contains(flat, "page_url") && strings.Contains(flat, "https://example.test/path") &&
+				strings.Contains(flat, "Continue") && strings.Contains(flat, "ControlType.Button") &&
+				!strings.Contains(flat, "private=1") {
+				sawBrowserObservation.Store(true)
+			}
+			_, _ = w.Write([]byte(`{"output":[{"type":"function_call","id":"fc_2","call_id":"calc-2","name":"calculator_action","arguments":"{\"expression\":\"2 + 2\"}"}]}`))
+		case 3:
+			if !strings.Contains(flat, `"call_id":"calc-2"`) {
+				t.Errorf("turn 3 omitted calculator call: %s", flat)
+			}
+			_, _ = w.Write([]byte(`{"output":[{"type":"message","content":[{"type":"output_text","text":"The page was read and Calculator showed 4."}]}]}`))
+		default:
+			t.Errorf("unexpected inference turn %d", n)
+		}
+	}))
+	defer terraSrv.Close()
+
+	vCfg := defaultVisualAIConfig()
+	vCfg.provider, vCfg.baseURL, vCfg.apiKey = "openai_compatible", terraSrv.URL+"/v1", "mock-key"
+	vCfg.storeResponses, vCfg.useComputerTool = false, false
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg, b.terra = vCfg, newTerraClient(vCfg)
+	b.aiConfig = defaultAIConfig()
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Command {
+		case "browser_dom_action":
+			return commandReply{OK: true, Message: "Read visible page text.", Data: json.RawMessage(`{"success":true,"page_title":"Example","page_url":"https://example.test/path?private=1","navigation_status":"Read visible page text.","visible_text":"Visible page content","elements":[{"name":"Continue","role":"ControlType.Button","enabled":true}]}`)}, true, nil
+		case "calculator_action":
+			return commandReply{OK: true, Message: "2 + 2 = 4", Data: json.RawMessage(`{"result":"4","verified":true}`)}, true, nil
+		default:
+			return commandReply{OK: true, Message: "ok"}, true, nil
+		}
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "stateless-3turn", "inspect the page and calculate 2 + 2", time.Now())
+	checkpoint := &taskCheckpoint{}
+	run, _, err := b.runTerraVisualLoop(context.Background(), task, checkpoint)
+	if err != nil || run.reply != "The page was read and Calculator showed 4." || terraCalls.Load() != 3 ||
+		!sawBrowserObservation.Load() || !sawReasoning.Load() || !sawOriginalObjective.Load() {
+		t.Fatalf("stateless continuation failed: calls=%d browser=%t reasoning=%t objective=%t run=%#v err=%v",
+			terraCalls.Load(), sawBrowserObservation.Load(), sawReasoning.Load(), sawOriginalObjective.Load(), run, err)
+	}
+}
+
+func TestInterruptedTerraBatchClosesOutstandingCallsWithoutExecutingThem(t *testing.T) {
+	var terraCalls atomic.Int32
+	var secondExecuted atomic.Bool
+	terraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []json.RawMessage `json:"input"`
+			Store bool              `json:"store"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		flat := string(mustMarshal(req.Input))
+		n := terraCalls.Add(1)
+		if n > 1 {
+			if err := validateStatelessToolTranscript(req.Input); err != nil {
+				t.Errorf("fake provider rejected interrupted continuation: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"output":[{"type":"function_call","id":"fc_a","call_id":"failed-read","name":"browser_dom_action","arguments":"{\"operation\":\"read_visible_text\"}"},{"type":"function_call","id":"fc_b","call_id":"must-not-click","name":"browser_dom_action","arguments":"{\"operation\":\"click_element\",\"target\":\"Pay\"}"}]}`))
+			return
+		}
+		if !strings.Contains(flat, `"call_id":"failed-read"`) || !strings.Contains(flat, `"call_id":"must-not-click"`) || !strings.Contains(flat, `not_executed`) {
+			t.Errorf("interrupted batch context was incomplete: %s", flat)
+		}
+		_, _ = w.Write([]byte(`{"output":[{"type":"message","content":[{"type":"output_text","text":"Stopped after the read failed."}]}]}`))
+	}))
+	defer terraSrv.Close()
+	vCfg := defaultVisualAIConfig()
+	vCfg.provider, vCfg.baseURL, vCfg.apiKey = "openai_compatible", terraSrv.URL+"/v1", "mock-key"
+	vCfg.storeResponses = false
+	vCfg.useComputerTool = false
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg, b.terra = vCfg, newTerraClient(vCfg)
+	b.aiConfig = defaultAIConfig()
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		if cmd.Command == "browser_dom_action" && cmd.Operation == "click_element" {
+			secondExecuted.Store(true)
+		}
+		return commandReply{OK: false, Message: "Read failed.", ErrorCode: "observation_failed"}, true, nil
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "interrupted-batch", "read then maybe act", time.Now())
+	run, _, err := b.runTerraVisualLoop(context.Background(), task, &taskCheckpoint{})
+	if err == nil || run.reply != "" || terraCalls.Load() != 2 || secondExecuted.Load() {
+		t.Fatalf("unsafe interrupted batch handling: calls=%d secondExecuted=%t run=%#v err=%v", terraCalls.Load(), secondExecuted.Load(), run, err)
+	}
+}
+
+func validateStatelessToolTranscript(items []json.RawMessage) error {
+	calls := make(map[string]int)
+	outputs := make(map[string]int)
+	for _, raw := range items {
+		var item struct {
+			Type   string `json:"type"`
+			CallID string `json:"call_id"`
+		}
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return err
+		}
+		switch item.Type {
+		case "function_call":
+			if item.CallID == "" {
+				return errors.New("function call missing call_id")
+			}
+			calls[item.CallID]++
+		case "function_call_output":
+			if item.CallID == "" {
+				return errors.New("function output missing call_id")
+			}
+			outputs[item.CallID]++
+		}
+	}
+	for id, count := range calls {
+		if count != 1 || outputs[id] != 1 {
+			return fmt.Errorf("call %s has %d call items and %d outputs", id, count, outputs[id])
+		}
+	}
+	for id := range outputs {
+		if calls[id] != 1 {
+			return fmt.Errorf("orphaned output %s", id)
+		}
+	}
+	return nil
 }
 
 func TestFailedActionsDoNotRepeatOrProduceFalseSuccess(t *testing.T) {

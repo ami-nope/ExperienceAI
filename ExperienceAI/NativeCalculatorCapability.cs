@@ -18,6 +18,7 @@ internal sealed record CalculatorExecutionResult(
 internal interface ICalculatorBackend
 {
     Task<CalculatorExecutionResult> EvaluateAsync(string expression, CancellationToken cancellationToken);
+    Task<CalculatorExecutionResult> ReadDisplayAsync(CancellationToken cancellationToken);
 }
 
 internal sealed class Win32CalculatorBackend(NativeWindowManager windowManager) : ICalculatorBackend
@@ -186,6 +187,32 @@ internal sealed class Win32CalculatorBackend(NativeWindowManager windowManager) 
             Message: $"{expression} = {parsedDisplay}", WindowActivationMs: activationMs);
     }
 
+    public Task<CalculatorExecutionResult> ReadDisplayAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var window = windowManager.FindMatchingWindow("calculator", null);
+        if (window is null)
+            return Task.FromResult(new CalculatorExecutionResult(false, null, null,
+                "calculator_window_unavailable", "Calculator is not open."));
+        try
+        {
+            var root = AutomationElement.FromHandle(window.Root.Handle);
+            var result = root?.FindFirst(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.AutomationIdProperty, "CalculatorResults"));
+            if (result is null || result.Current.IsPassword)
+                return Task.FromResult(new CalculatorExecutionResult(false, null, null,
+                    "calculator_display_unavailable", "Calculator display is not available."));
+            var display = NativeCalculatorCapability.ParseCalculatorDisplay(result.Current.Name ?? string.Empty);
+            return Task.FromResult(new CalculatorExecutionResult(true, display, null,
+                Message: string.IsNullOrWhiteSpace(display) ? "Calculator display is empty." : $"Calculator displays {display}."));
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
+        {
+            return Task.FromResult(new CalculatorExecutionResult(false, null, null,
+                "calculator_display_unavailable", "Calculator display could not be read."));
+        }
+    }
+
     private static bool TryInvokeById(AutomationElement root, string automationId)
     {
         try
@@ -296,6 +323,18 @@ internal sealed class NativeCalculatorCapability(
                 expected = outcome.ExpectedResult,
                 verified = true
             }),
+            WindowActivationMs: outcome.WindowActivationMs);
+    }
+
+    internal async Task<CommandReply> ReadDisplayAsync(RemoteCommand command, CancellationToken cancellationToken)
+    {
+        var outcome = await _backend.ReadDisplayAsync(cancellationToken).ConfigureAwait(false);
+        if (!outcome.Success)
+            return new CommandReply(command.Id, false, outcome.Message ?? "Calculator display could not be read.",
+                ErrorCode: outcome.ErrorCode ?? "calculator_display_unavailable",
+                WindowActivationMs: outcome.WindowActivationMs);
+        return new CommandReply(command.Id, true, outcome.Message ?? $"Calculator displays {outcome.DisplayedResult}.",
+            JsonSerializer.SerializeToElement(new { displayed_result = outcome.DisplayedResult, observed = true }),
             WindowActivationMs: outcome.WindowActivationMs);
     }
 

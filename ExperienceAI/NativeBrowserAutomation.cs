@@ -13,6 +13,7 @@ internal sealed record BrowserDomResult(
     string? PageTitle = null,
     string? VisibleText = null,
     IReadOnlyList<BrowserElementInfo>? Elements = null,
+    string? PageURL = null,
     string? ErrorCode = null,
     long? WindowActivationMs = null);
 
@@ -45,7 +46,7 @@ internal sealed class Win32BrowserAutomationBackend(
         var hwnd = browserWindow.Window.Root.Handle;
         var initialTitle = browserWindow.Window.Title;
 
-        return op switch
+        var result = op switch
         {
             "find_elements" => FindElements(hwnd, initialTitle, browserWindow.ActivationMs),
             "click_element" => await ClickElementAsync(hwnd, initialTitle, command.ElementName ?? command.Target ?? "", browserWindow.ActivationMs, cancellationToken).ConfigureAwait(false),
@@ -55,6 +56,7 @@ internal sealed class Win32BrowserAutomationBackend(
             "read_visible_text" => ReadVisibleText(hwnd, initialTitle, browserWindow.ActivationMs),
             _ => new BrowserDomResult(false, "Unsupported browser_dom_action operation.", ErrorCode: "invalid_browser_operation")
         };
+        return result with { PageURL = ReadCurrentUrl(hwnd) };
     }
 
     private async Task<BrowserDomResult> NavigateAsync(RemoteCommand command, CancellationToken cancellationToken)
@@ -75,7 +77,12 @@ internal sealed class Win32BrowserAutomationBackend(
 
         var transitioned = await WaitForTransitionAsync(
             browserWindow.Window.Root.Handle, browserWindow.Window.Title, browserWindow.ActivationMs, cancellationToken).ConfigureAwait(false);
-        return transitioned with { Success = true, Message = $"Navigated browser to {command.Url}." };
+        return transitioned with
+        {
+            Success = true,
+            Message = $"Navigated browser to {command.Url}.",
+            PageURL = ReadCurrentUrl(browserWindow.Window.Root.Handle)
+        };
     }
 
     private async Task<WindowActivationResult> EnsureBrowserFocusedAsync(string? preferredBrowser, CancellationToken cancellationToken)
@@ -223,7 +230,31 @@ internal sealed class Win32BrowserAutomationBackend(
         if (joined.Length > 1200)
             joined = joined[..1200];
         return new BrowserDomResult(true, string.IsNullOrWhiteSpace(joined) ? "No visible text extracted." : "Read visible page text.",
-            title, VisibleText: joined, WindowActivationMs: activationMs);
+            title, VisibleText: joined, Elements: elements, WindowActivationMs: activationMs);
+    }
+
+    private static string? ReadCurrentUrl(nint hwnd)
+    {
+        try
+        {
+            var root = AutomationElement.FromHandle(hwnd);
+            var all = root?.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
+            if (all is null) return null;
+            foreach (AutomationElement element in all)
+            {
+                var value = element.Current.IsPassword ? "" : element.Current.Name?.Trim() ?? "";
+                if (value.Length is < 8 or > 2048 || ContainsCredentialKeyword(value) ||
+                    !Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+                    (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+                    !string.IsNullOrEmpty(uri.UserInfo)) continue;
+                return uri.GetLeftPart(UriPartial.Path);
+            }
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
+        {
+        }
+        return null;
     }
 
     private static List<BrowserElementInfo> CollectSemanticElements(nint hwnd, int maxCount, bool includeText = false)
@@ -405,6 +436,8 @@ internal sealed class NativeBrowserAutomationCapability(
             {
                 operation = op,
                 page_title = res.PageTitle,
+                page_url = res.PageURL,
+                navigation_status = res.Message,
                 visible_text = res.VisibleText,
                 elements = res.Elements
             }),

@@ -25,6 +25,7 @@ const (
 )
 
 var (
+	calculatorReadPattern = regexp.MustCompile(`(?i)^\s*(?:read\s+(?:the\s+)?calculator|tell\s+me\s+(?:the\s+)?number\s+displayed\s+in\s+(?:the\s+)?calculator|observe\s+(?:the\s+)?calculator(?:\s+without\s+clicking\s+anything)?)\s*[.!?]*\s*$`)
 	calculatorExprPattern = regexp.MustCompile(`(?i)(?:(?:open|launch|start|use)\s+(?:the\s+)?calculator\s+(?:and|to)\s+(?:calculate|compute|solve|evaluate|type)\s+([0-9.\s+\-*/%()x×÷]+)|(?:calculate|compute|evaluate)\s+([0-9.\s+\-*/%()x×÷]+)\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)`)
 	complexBrowserPattern = regexp.MustCompile(`(?i)\b(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|chatgpt)\b.*\b(and|profile|select|pick|choose|click|play|search|watch|continue|scroll|navigate|sign)\b|\b(in\s+(?:chrome|edge|brave|firefox)|open\s+(?:a\s+)?(?:website|webpage|page)\s+and|go\s+to\s+\S+\s+and)\b|\bselect\s+(?:the\s+)?profile\b|\bwho'?s\s+watching\b`)
 	multiStepGuiPattern   = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?[a-z0-9 _.-]+\s+and\s+(?:click|press|select|choose|fill|navigate|find|read|check|verify|enter|submit|type)\b`)
@@ -91,6 +92,12 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 	}
 
 	// 1. Explicit Calculator arithmetic (0 AI calls, verified display result).
+	if calculatorReadPattern.MatchString(trimmed) {
+		return taskClassification{Kind: taskKindNativeCommand,
+			NativeCall: nativeCall("calculator_read_display", map[string]any{}), HasNativeCall: true,
+			Deadline: nativeCommandDeadline, TargetApp: "calculator"}
+	}
+
 	if matches := calculatorExprPattern.FindStringSubmatch(trimmed); len(matches) == 3 {
 		rawExpr := matches[1]
 		if rawExpr == "" {

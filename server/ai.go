@@ -27,16 +27,16 @@ const (
 	defaultAIModel           = "gemini-3.1-flash-lite"
 	defaultGeminiTemperature = 0.3
 	maxAIRequestBytes        = 16 * 1024
-	maxGeminiRequestBytes = 2 * 1024 * 1024
-	maxAIResponseBytes    = 128 * 1024
-	maxCachedChatReplies  = 64
-	idempotencyTTL        = time.Hour
-	maxFunctionRounds     = 4
-	maxChatReplyBytes     = 32 * 1024
-	maxActionResultBytes  = 2 * 1024
-	maxStoredTurnBytes    = 64 * 1024
-	maxStoredSessionBytes = 256 * 1024
-	maxGeminiOutputTokens = 512
+	maxGeminiRequestBytes    = 2 * 1024 * 1024
+	maxAIResponseBytes       = 128 * 1024
+	maxCachedChatReplies     = 64
+	idempotencyTTL           = time.Hour
+	maxFunctionRounds        = 4
+	maxChatReplyBytes        = 32 * 1024
+	maxActionResultBytes     = 2 * 1024
+	maxStoredTurnBytes       = 64 * 1024
+	maxStoredSessionBytes    = 256 * 1024
+	maxGeminiOutputTokens    = 512
 )
 
 var modelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
@@ -489,6 +489,8 @@ type providerError struct {
 	status     int
 	retryAfter time.Duration
 	cause      error
+	code       string
+	stage      string
 }
 
 type providerResponseError struct {
@@ -1879,6 +1881,11 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			return command{}, args, errors.New("expression must contain only safe arithmetic characters")
 		}
 		return command{Command: call.Name, Query: normalized}, args, nil
+	case "calculator_read_display":
+		if err := validateKeys([]string{}); err != nil {
+			return command{}, args, err
+		}
+		return command{Command: call.Name}, args, nil
 	case "browser_dom_action":
 		if err := validateKeys([]string{"operation"}, "browser", "url", "target", "element_name", "query"); err != nil {
 			return command{}, args, err

@@ -396,11 +396,13 @@ func (b *bridge) runTerraVisualLoop(
 	}}
 
 	prevResponseID := ""
+	const maxStatelessTerraContextBytes = 6 * 1024 * 1024
 	lastFrameHash := ""
 	unchangedFrames := 0
 	displayW, displayH := 1280, 720
 	taskSpentINR := 0.0
 	toolCalls := 0
+	toolFailure := false
 	maxCalls := b.aiConfig.maxVisualCalls
 	maxReqs := b.aiConfig.maxVisualRequests
 
@@ -438,6 +440,23 @@ func (b *bridge) runTerraVisualLoop(
 					Outcome:   "failed",
 				})
 			}
+			diagnostic := visualInferenceDiagnostic{
+				Model: b.visualAICfg.model, LatencyMS: latencyMS, TaskID: status.TaskID,
+				ProviderRequestID: res.RequestID, InferenceTurn: reqIdx + 1, RetryCount: res.RetryCount,
+				ErrorStage: "request", FailureReason: sanitizeVisualInferenceFailure(err),
+			}
+			var providerErr *providerError
+			if errors.As(err, &providerErr) {
+				diagnostic.ProviderHTTPStatus = providerErr.status
+				diagnostic.ProviderErrorCode = providerErr.code
+				if providerErr.stage != "" {
+					diagnostic.ErrorStage = providerErr.stage
+				}
+				if providerErr.cause != nil {
+					diagnostic.FailureReason = truncateUTF8(redactSensitiveText(strings.Join(strings.Fields(providerErr.cause.Error()), " ")), 300)
+				}
+			}
+			b.logVisualInference(task, diagnostic)
 			return run, recordedSteps, err
 		}
 
@@ -476,6 +495,9 @@ func (b *bridge) runTerraVisualLoop(
 		}
 
 		if len(res.Calls) == 0 {
+			if toolFailure {
+				return run, recordedSteps, errors.New("Terra could not verify completion after a failed or rejected action")
+			}
 			reply := redactSensitiveText(strings.TrimSpace(res.Text))
 			if reply == "" {
 				return run, recordedSteps, errors.New("Terra did not return a user-visible summary")
@@ -483,18 +505,25 @@ func (b *bridge) runTerraVisualLoop(
 			run.reply = reply
 			return run, recordedSteps, nil
 		}
+		if b.visualAICfg.storeResponses && res.ResponseID == "" {
+			return run, recordedSteps, errors.New("stored Terra response did not include an id for continuation")
+		}
+		if !b.visualAICfg.storeResponses && !terraResponseHasMatchingCallItems(res) {
+			return run, recordedSteps, errors.New("stateless Terra response omitted an assistant function call item")
+		}
 
-		// Compact checkpoint context on next turn (never resend full history).
-		nextInput := make([]any, 0, len(res.Calls)+1)
-		if !b.visualAICfg.storeResponses {
-			cpBytes, _ := json.Marshal(checkpoint)
-			nextInput = append(nextInput, map[string]any{
-				"role": "user",
-				"content": []any{map[string]any{
-					"type": "input_text",
-					"text": "Checkpoint: " + string(cpBytes) + "\nContinue with minimal next steps.",
-				}},
-			})
+		// Stateless Responses requests replay the assistant's exact output items (including
+		// reasoning and function_call items), followed by one matching result per call.
+		nextInput := make([]any, 0, len(input)+len(res.OutputItems)+len(res.Calls))
+		if b.visualAICfg.storeResponses {
+			nextInput = make([]any, 0, len(res.Calls))
+		} else {
+			for _, item := range input {
+				nextInput = append(nextInput, item)
+			}
+			for _, item := range res.OutputItems {
+				nextInput = append(nextInput, json.RawMessage(append([]byte(nil), item...)))
+			}
 		}
 
 		batchLimit := len(res.Calls)
@@ -502,8 +531,10 @@ func (b *bridge) runTerraVisualLoop(
 			batchLimit = maxTerraActionsPerTurn
 		}
 
+		processed := 0
 		for i := 0; i < batchLimit; i++ {
 			tc := res.Calls[i]
+			processed = i + 1
 			toolCalls++
 			run.usage.ToolCallCount = toolCalls
 			if toolCalls > maxCalls {
@@ -548,6 +579,7 @@ func (b *bridge) runTerraVisualLoop(
 			}
 
 			if valErr != nil {
+				toolFailure = true
 				act := chatAction{Name: tc.Name, Outcome: "rejected", Result: valErr.Error()}
 				run.actions = append(run.actions, act)
 				task.addAction(act, time.Now())
@@ -589,6 +621,7 @@ func (b *bridge) runTerraVisualLoop(
 			}
 
 			if outcome.action.OK != nil && !*outcome.action.OK {
+				toolFailure = true
 				failedCounts[actionSig]++
 				checkpoint.FailedActions = append(checkpoint.FailedActions, actionSig)
 				checkpoint.UpdatedAt = time.Now().UTC()
@@ -674,6 +707,23 @@ func (b *bridge) runTerraVisualLoop(
 			// Stop batch after a fresh screenshot so the model observes the updated frame.
 			if imageDataURL != "" {
 				break
+			}
+		}
+		// A batch may stop early after a wait, a rejection, a failed tool, or a fresh
+		// screenshot. Close every unexecuted call explicitly so no call is orphaned.
+		for i := processed; i < len(res.Calls); i++ {
+			tc := res.Calls[i]
+			nextInput = append(nextInput, formatTerraToolOutput(tc,
+				map[string]any{"ok": false, "error": "not_executed", "reason": "batch_interrupted; request a fresh observation before retrying"}, nil))
+		}
+		if !b.visualAICfg.storeResponses {
+			cpBytes, _ := json.Marshal(checkpoint)
+			nextInput = append(nextInput, map[string]any{"role": "user", "content": []any{map[string]any{
+				"type": "input_text", "text": "Checkpoint: " + string(cpBytes) + "\nContinue with minimal next steps.",
+			}}})
+			encoded, _ := json.Marshal(nextInput)
+			if len(encoded) > maxStatelessTerraContextBytes {
+				return run, recordedSteps, errors.New("stateless Terra context limit reached")
 			}
 		}
 		input = nextInput

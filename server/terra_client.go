@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,9 +44,11 @@ type terraResponseResult struct {
 	RequestID    string
 	Text         string
 	Calls        []terraToolCall
+	OutputItems  []json.RawMessage
 	Usage        terraUsage
 	HeaderCost   *float64
 	UsedFallback bool
+	RetryCount   int
 }
 
 type terraBalance struct {
@@ -80,15 +83,15 @@ func (c *terraClient) supportsComputerTool() bool {
 }
 
 type terraResponsesRequest struct {
-	Model              string            `json:"model"`
-	Instructions       string            `json:"instructions,omitempty"`
-	Input              []any             `json:"input"`
-	Tools              []any             `json:"tools,omitempty"`
-	Reasoning          *terraReasoning   `json:"reasoning,omitempty"`
-	MaxOutputTokens    int               `json:"max_output_tokens,omitempty"`
-	Stream             bool              `json:"stream"`
-	Store              bool              `json:"store"`
-	PreviousResponseID string            `json:"previous_response_id,omitempty"`
+	Model              string          `json:"model"`
+	Instructions       string          `json:"instructions,omitempty"`
+	Input              []any           `json:"input"`
+	Tools              []any           `json:"tools,omitempty"`
+	Reasoning          *terraReasoning `json:"reasoning,omitempty"`
+	MaxOutputTokens    int             `json:"max_output_tokens,omitempty"`
+	Stream             bool            `json:"stream"`
+	Store              bool            `json:"store"`
+	PreviousResponseID string          `json:"previous_response_id,omitempty"`
 }
 
 type terraReasoning struct {
@@ -121,6 +124,7 @@ func (c *terraClient) createResponse(
 				ctx, instructions, input, previousResponseID, maxOutputTokens, false, displayWidth, displayHeight,
 			)
 			fallbackRes.UsedFallback = true
+			fallbackRes.RetryCount = 1
 			return fallbackRes, fallbackErr
 		}
 	}
@@ -202,17 +206,33 @@ func (c *terraClient) doCreateResponse(
 	requestID := strings.TrimSpace(resp.Header.Get("X-Request-Id"))
 
 	if resp.StatusCode == http.StatusPaymentRequired {
-		return terraResponseResult{RequestID: requestID}, resp.StatusCode, errVisualCreditsExhausted
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		code, _ := parseTerraProviderError(body)
+		if code == "provider_error" {
+			code = "credits_exhausted"
+		}
+		return terraResponseResult{RequestID: requestID}, resp.StatusCode, &providerError{
+			status: resp.StatusCode, code: code, stage: "http_response", cause: errVisualCreditsExhausted,
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		lower := strings.ToLower(string(body))
 		if strings.Contains(lower, "insufficient_quota") || strings.Contains(lower, "credits_exhausted") || strings.Contains(lower, "insufficient credits") {
-			return terraResponseResult{RequestID: requestID}, resp.StatusCode, errVisualCreditsExhausted
+			code, reason := parseTerraProviderError(body)
+			if code == "provider_error" {
+				code = "credits_exhausted"
+			}
+			return terraResponseResult{RequestID: requestID}, resp.StatusCode, &providerError{
+				status: resp.StatusCode, code: code, stage: "http_response", cause: fmt.Errorf("%w: %s", errVisualCreditsExhausted, reason),
+			}
 		}
+		code, reason := parseTerraProviderError(body)
 		return terraResponseResult{RequestID: requestID}, resp.StatusCode, &providerError{
 			status: resp.StatusCode,
-			cause:  errors.New(truncateUTF8(string(body), 300)),
+			code:   code,
+			stage:  "http_response",
+			cause:  errors.New(reason),
 		}
 	}
 
@@ -234,6 +254,12 @@ func (c *terraClient) doCreateResponse(
 	}
 	result.RequestID = requestID
 	result.HeaderCost = headerCost
+	if err != nil {
+		var providerErr *providerError
+		if errors.As(err, &providerErr) && providerErr.status == 0 {
+			providerErr.status = resp.StatusCode
+		}
+	}
 	return result, resp.StatusCode, err
 }
 
@@ -289,11 +315,11 @@ func parseTerraSSE(reader io.Reader) (terraResponseResult, error) {
 			if ev.Err != nil {
 				lower := strings.ToLower(ev.Err.Code + " " + ev.Err.Message)
 				if strings.Contains(lower, "insufficient") || strings.Contains(lower, "credit") {
-					return result, errVisualCreditsExhausted
+					return result, &providerError{code: ev.Err.Code, stage: "stream", cause: fmt.Errorf("%w: %s", errVisualCreditsExhausted, truncateUTF8(redactSensitiveText(ev.Err.Message), 300))}
 				}
-				return result, fmt.Errorf("terra stream error: %s", truncateUTF8(ev.Err.Message, 200))
+				return result, &providerError{code: ev.Err.Code, stage: "stream", cause: errors.New("terra stream error: " + truncateUTF8(redactSensitiveText(ev.Err.Message), 200))}
 			}
-			return result, errors.New("terra stream failed")
+			return result, &providerError{stage: "stream", cause: errors.New("terra stream failed")}
 		case "response.created":
 			if ev.Response != nil && ev.Response.ID != "" {
 				result.ResponseID = ev.Response.ID
@@ -302,7 +328,10 @@ func parseTerraSSE(reader io.Reader) (terraResponseResult, error) {
 			textBuf.WriteString(ev.Delta)
 		case "response.output_item.done":
 			if len(ev.Item) > 0 {
-				if call, ok := parseTerraOutputItem(ev.Item); ok && !seenCalls[call.CallID] {
+				result.OutputItems = append(result.OutputItems, append(json.RawMessage(nil), ev.Item...))
+				if call, ok := parseTerraOutputItem(ev.Item); ok && call.CallID == "" {
+					return result, errors.New("malformed Terra function call without call_id")
+				} else if ok && !seenCalls[call.CallID] {
 					seenCalls[call.CallID] = true
 					result.Calls = append(result.Calls, call)
 				}
@@ -316,7 +345,12 @@ func parseTerraSSE(reader io.Reader) (terraResponseResult, error) {
 					result.Usage = ev.Response.Usage.normalize()
 				}
 				for _, rawItem := range ev.Response.Output {
-					if call, ok := parseTerraOutputItem(rawItem); ok && !seenCalls[call.CallID] {
+					if len(result.OutputItems) == 0 || !terraOutputContains(result.OutputItems, rawItem) {
+						result.OutputItems = append(result.OutputItems, append(json.RawMessage(nil), rawItem...))
+					}
+					if call, ok := parseTerraOutputItem(rawItem); ok && call.CallID == "" {
+						return result, errors.New("malformed Terra function call without call_id")
+					} else if ok && !seenCalls[call.CallID] {
 						seenCalls[call.CallID] = true
 						result.Calls = append(result.Calls, call)
 					} else if textBuf.Len() == 0 {
@@ -378,7 +412,11 @@ func parseTerraJSONResponse(body []byte) (terraResponseResult, error) {
 	}
 	var textBuf strings.Builder
 	for _, item := range parsed.Output {
+		result.OutputItems = append(result.OutputItems, append(json.RawMessage(nil), item...))
 		if call, ok := parseTerraOutputItem(item); ok {
+			if call.CallID == "" {
+				return terraResponseResult{}, errors.New("malformed Terra function call without call_id")
+			}
 			result.Calls = append(result.Calls, call)
 		} else {
 			if txt := extractTerraMessageText(item); txt != "" {
@@ -388,6 +426,87 @@ func parseTerraJSONResponse(body []byte) (terraResponseResult, error) {
 	}
 	result.Text = textBuf.String()
 	return result, nil
+}
+
+func parseTerraProviderError(body []byte) (string, string) {
+	var payload struct {
+		Error struct {
+			Code    string `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	code := strings.TrimSpace(payload.Error.Code)
+	if code == "" {
+		code = strings.TrimSpace(payload.Error.Type)
+	}
+	if len(code) > 80 || !regexp.MustCompile(`^[A-Za-z0-9_.-]*$`).MatchString(code) {
+		code = "provider_error"
+	}
+	reason := payload.Error.Message
+	if reason == "" {
+		reason = payload.Message
+	}
+	if reason == "" {
+		reason = "Provider returned an error without a structured message."
+	}
+	reason = redactSensitiveText(strings.Join(strings.Fields(reason), " "))
+	if reason == "" {
+		reason = "Provider returned an error without a message."
+	}
+	return code, truncateUTF8(reason, 300)
+}
+
+func terraOutputContains(items []json.RawMessage, candidate json.RawMessage) bool {
+	for _, item := range items {
+		if bytes.Equal(item, candidate) {
+			return true
+		}
+	}
+	var wanted struct {
+		ID     string `json:"id"`
+		CallID string `json:"call_id"`
+	}
+	_ = json.Unmarshal(candidate, &wanted)
+	for _, item := range items {
+		var existing struct {
+			ID     string `json:"id"`
+			CallID string `json:"call_id"`
+		}
+		_ = json.Unmarshal(item, &existing)
+		if wanted.ID != "" && wanted.ID == existing.ID {
+			return true
+		}
+		if wanted.CallID != "" && wanted.CallID == existing.CallID {
+			return true
+		}
+	}
+	return false
+}
+
+func terraResponseHasMatchingCallItems(result terraResponseResult) bool {
+	calls := make(map[string]int)
+	expected := make(map[string]int)
+	for _, item := range result.OutputItems {
+		call, ok := parseTerraOutputItem(item)
+		if ok {
+			calls[call.CallID]++
+		}
+	}
+	for _, call := range result.Calls {
+		if call.CallID == "" || calls[call.CallID] != 1 {
+			return false
+		}
+		expected[call.CallID]++
+	}
+	for _, count := range expected {
+		if count != 1 {
+			return false
+		}
+	}
+	return true
 }
 
 func parseTerraOutputItem(raw json.RawMessage) (terraToolCall, bool) {

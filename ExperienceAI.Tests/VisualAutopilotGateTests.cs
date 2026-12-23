@@ -1,11 +1,46 @@
 using ExperienceAI;
 using System.Drawing;
+using System.IO;
 using Xunit;
 
 namespace ExperienceAI.Tests;
 
 public sealed class VisualAutopilotGateTests
 {
+    [Fact]
+    public async Task VisualChromeLaunchUsesNativeApplicationResolver()
+    {
+        var root = Directory.CreateTempSubdirectory("experienceai-visual-chrome-");
+        try
+        {
+            var executable = Path.Combine(root.FullName, "resolved", "chrome.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(executable)!);
+            await File.WriteAllTextAsync(executable, "test executable placeholder");
+            var settings = new NativeSettingsStore(root.FullName);
+            var catalog = new NativeApplicationCatalog(settings, definitions:
+            [new NativeApplicationDefinition("chrome", "Google Chrome", "chrome-test-unique.exe", "chrome", [executable])]);
+            var starter = new RecordingStarter();
+            var applications = new NativeApplicationCapability(catalog, settings, starter, (_, _) => Task.FromResult(false));
+            var gate = new VisualAutopilotGate();
+            Assert.True(gate.Enable());
+            var taskId = Guid.NewGuid().ToString("D");
+            Assert.True(gate.StartTask(taskId, "Open Chrome.", out _));
+            var desktop = new VisualDesktopController(gate, (_, _) => Task.FromResult(false), applications.LaunchAsync);
+
+            var reply = await desktop.DispatchAsync(new RemoteCommand
+            {
+                Id = "chrome-visual", Command = "launch_visual_app", App = "chrome", TaskId = taskId
+            }, CancellationToken.None);
+
+            Assert.True(reply.Ok, reply.Message);
+            Assert.Equal(executable, starter.LastFileName);
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
     [Fact]
     public async Task RemoteCannotEnableVisualAutopilot()
     {
@@ -21,6 +56,16 @@ public sealed class VisualAutopilotGateTests
 
         Assert.False(reply.Ok);
         Assert.False(gate.IsEnabled);
+    }
+
+    private sealed class RecordingStarter : IProcessStarter
+    {
+        public string? LastFileName { get; private set; }
+        public System.Diagnostics.Process? Start(System.Diagnostics.ProcessStartInfo startInfo)
+        {
+            LastFileName = startInfo.FileName;
+            return null;
+        }
     }
 
     [Fact]

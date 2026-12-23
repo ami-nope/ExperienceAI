@@ -956,6 +956,13 @@ public sealed class NativeAutomationV3Tests
         var mismatchReply = await mismatchCap.EvaluateAsync(new RemoteCommand { Id = "c-3", Command = "calculator_action", Query = "245 * 18" }, CancellationToken.None);
         Assert.False(mismatchReply.Ok);
         Assert.Equal("calculator_result_mismatch", mismatchReply.ErrorCode);
+
+        var readCap = new NativeCalculatorCapability(manager, new FakeCalculatorBackend(_ =>
+            throw new Xunit.Sdk.XunitException("Calculator observation must not evaluate an expression.")));
+        var observation = await readCap.ReadDisplayAsync(new RemoteCommand { Id = "c-read", Command = "calculator_read_display" }, CancellationToken.None);
+        Assert.True(observation.Ok, observation.Message);
+        Assert.Equal("123", observation.Data!.Value.GetProperty("displayed_result").GetString());
+        Assert.True(observation.Data!.Value.GetProperty("observed").GetBoolean());
     }
 
     [Fact]
@@ -996,6 +1003,8 @@ public sealed class NativeAutomationV3Tests
     {
         public Task<CalculatorExecutionResult> EvaluateAsync(string expression, CancellationToken cancellationToken) =>
             Task.FromResult(handler(expression));
+        public Task<CalculatorExecutionResult> ReadDisplayAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(new CalculatorExecutionResult(true, "123", null));
     }
 
     private sealed class FakeBrowserAutomationBackend : IBrowserAutomationBackend

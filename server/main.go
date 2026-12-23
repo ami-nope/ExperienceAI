@@ -67,6 +67,7 @@ func safeLaunchAppName(name string) bool {
 	}
 	return safeAppNamePattern.MatchString(trimmed)
 }
+
 var nativeApps = map[string]bool{
 	"chrome": true, "brave": true, "edge": true, "firefox": true, "valorant": true,
 	"riot_client": true, "spotify": true, "obs": true, "discord": true, "vscode": true,
@@ -85,14 +86,14 @@ type config struct {
 	logDir          string
 	maxLogBytes     int64
 	maxLogBackups   int
-	ai               aiConfig
-	visualAI         visualAIConfig
-	dashboard        dashboardConfig
-	dataDir          string
-	siriEnabled      bool
-	siriToken        string
-	siriDeviceID     string
-	siriPersonality  siriPersonalityConfig
+	ai              aiConfig
+	visualAI        visualAIConfig
+	dashboard       dashboardConfig
+	dataDir         string
+	siriEnabled     bool
+	siriToken       string
+	siriDeviceID    string
+	siriPersonality siriPersonalityConfig
 }
 
 type commandRequest struct {
@@ -250,12 +251,12 @@ type commandReply struct {
 }
 
 type bridge struct {
-	token           string
-	apiToken        string
-	logger          *jsonLineLogger
-	upgrader        websocket.Upgrader
-	sessions        map[string]*deviceSession
-	sessionsM       sync.RWMutex
+	token            string
+	apiToken         string
+	logger           *jsonLineLogger
+	upgrader         websocket.Upgrader
+	sessions         map[string]*deviceSession
+	sessionsM        sync.RWMutex
 	ai               *geminiClient
 	aiConfig         aiConfig
 	visualAICfg      visualAIConfig
@@ -265,19 +266,19 @@ type bridge struct {
 	dashboardEnabled bool
 	dashboardToken   string
 	aiSessions       *aiSessionStore
-	aiSemaphore     chan struct{}
-	aiLimiter       *aiRateLimiter
+	aiSemaphore      chan struct{}
+	aiLimiter        *aiRateLimiter
 	aiExecutor       commandExecutor
 	visualExecutor   visualCommandExecutor
 	visualTasks      *visualTaskManager
-	visualSem       chan struct{}
-	siriEnabled     bool
-	siriToken       string
-	siriDeviceID    string
-	siriPersonality siriPersonalityConfig
-	siriReplies     *siriReplyPool
-	siriLimiter     *aiRateLimiter
-	siriRequests    *siriRequestStore
+	visualSem        chan struct{}
+	siriEnabled      bool
+	siriToken        string
+	siriDeviceID     string
+	siriPersonality  siriPersonalityConfig
+	siriReplies      *siriReplyPool
+	siriLimiter      *aiRateLimiter
+	siriRequests     *siriRequestStore
 }
 
 type pendingCommand struct {
@@ -916,6 +917,8 @@ func validCommand(requested command) bool {
 		}
 		_, ok := normalizeCalcExpression(expr)
 		return ok
+	case "calculator_read_display":
+		return requested.App == "" && requested.Operation == "" && requested.Query == "" && requested.Text == ""
 	case "browser_dom_action":
 		op := strings.ToLower(requested.Operation)
 		if !oneOf(op, "navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text") {

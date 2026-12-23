@@ -41,6 +41,7 @@ internal sealed class NativeApplicationCatalog
     private static readonly string RoamingAppData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
     private readonly NativeSettingsStore _settings;
     private readonly IReadOnlyList<string> _extraStartMenuDirs;
+    private readonly IReadOnlyList<NativeApplicationDefinition> _definitions;
     private readonly object _sync = new();
     private DateTimeOffset _discoveredAt;
     private IReadOnlyList<NativeApplicationInfo> _discovery = [];
@@ -111,10 +112,14 @@ internal sealed class NativeApplicationCatalog
             "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
     ];
 
-    internal NativeApplicationCatalog(NativeSettingsStore settings, IReadOnlyList<string>? extraStartMenuDirs = null)
+    internal NativeApplicationCatalog(
+        NativeSettingsStore settings,
+        IReadOnlyList<string>? extraStartMenuDirs = null,
+        IReadOnlyList<NativeApplicationDefinition>? definitions = null)
     {
         _settings = settings;
         _extraStartMenuDirs = extraStartMenuDirs ?? [];
+        _definitions = definitions ?? Definitions;
         _settings.Changed += InvalidateDiscovery;
     }
 
@@ -148,7 +153,7 @@ internal sealed class NativeApplicationCatalog
         {
             if (!forceRefresh && DateTimeOffset.UtcNow - _discoveredAt < TimeSpan.FromMinutes(5))
                 return _discovery;
-            _discovery = Definitions
+            _discovery = _definitions
                 .Select(definition =>
                 {
                     var resolved = Resolve(definition);
@@ -164,7 +169,7 @@ internal sealed class NativeApplicationCatalog
 
     internal ResolvedApplication? Resolve(string id)
     {
-        var definition = Definitions.FirstOrDefault(candidate =>
+        var definition = _definitions.FirstOrDefault(candidate =>
             string.Equals(candidate.Id, id, StringComparison.OrdinalIgnoreCase));
         if (definition is null)
             return null;

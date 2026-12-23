@@ -440,6 +440,7 @@ public sealed class VisualDesktopController
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private readonly VisualAutopilotGate _gate;
     private readonly Func<string, CancellationToken, Task<bool>> _approve;
+    private readonly Func<RemoteCommand, CancellationToken, Task<CommandReply>> _launchVisualApp;
     private readonly Dictionary<string, Rectangle> _captureRegions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Size> _imageSizes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> _observationWindows = new(StringComparer.Ordinal);
@@ -455,10 +456,12 @@ public sealed class VisualDesktopController
 
     public VisualDesktopController(
         VisualAutopilotGate gate,
-        Func<string, CancellationToken, Task<bool>> approve)
+        Func<string, CancellationToken, Task<bool>> approve,
+        Func<RemoteCommand, CancellationToken, Task<CommandReply>> launchVisualApp)
     {
         _gate = gate;
         _approve = approve;
+        _launchVisualApp = launchVisualApp;
         _gate.TaskChanged += OnTaskChanged;
     }
 
@@ -832,27 +835,14 @@ public sealed class VisualDesktopController
 
         try
         {
-            var startInfo = command.App.ToLowerInvariant() switch
-            {
-                "notepad" => new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "notepad.exe")),
-                "calculator" => new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "calc.exe")),
-                "explorer" => new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "explorer.exe")),
-                "settings" => new ProcessStartInfo("ms-settings:") { UseShellExecute = true },
-                "vscode" => new ProcessStartInfo("code.exe"),
-                "edge" => new ProcessStartInfo("msedge.exe"),
-                "chrome" => new ProcessStartInfo("chrome.exe"),
-                "obs" => new ProcessStartInfo("obs64.exe"),
-                _ => throw new InvalidOperationException("App is not allowlisted.")
-            };
-            startInfo.UseShellExecute = startInfo.UseShellExecute || command.App.Equals("settings", StringComparison.OrdinalIgnoreCase);
             token.ThrowIfCancellationRequested();
             var previous = command.App.Equals("calculator", StringComparison.OrdinalIgnoreCase)
                 ? DesktopWindows.List().Where(w => w.IsCalculator).Select(w => w.Root.Handle).ToHashSet()
                 : null;
             token.ThrowIfCancellationRequested();
-            using var process = Process.Start(startInfo);
-            if (process is null)
-                return new CommandReply(command.Id, false, "Windows did not start the approved app.");
+            var launch = _launchVisualApp(command, token).GetAwaiter().GetResult();
+            if (!launch.Ok)
+                return launch;
             InvalidateObservation(command.TaskId!);
             ClearSelectedWindow(command.TaskId!);
             lock (_captureRegions)

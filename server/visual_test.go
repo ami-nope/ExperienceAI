@@ -1007,6 +1007,17 @@ func TestVisualTaskRedactsSensitiveSummaryAndAuditNames(t *testing.T) {
 	if got != "activate_accessible_control:executed,click_at:executed,unallowlisted:executed,visual_action:executed" {
 		t.Fatalf("unexpected canonical action audit values: %q", got)
 	}
+	if sanitizedVisualToolName("browser_dom_action") != "browser_dom_action" ||
+		sanitizedVisualToolName("calculator_action") != "calculator_action" ||
+		sanitizedVisualToolName("calculator_read_display") != "calculator_read_display" {
+		t.Fatal("validated Browser or Calculator operation was lost from diagnostics")
+	}
+	if visualCommandMutatesDesktop(command{Command: "calculator_read_display"}) ||
+		!visualCommandMutatesDesktop(command{Command: "calculator_action"}) ||
+		visualCommandMutatesDesktop(command{Command: "browser_dom_action", Operation: "read_visible_text"}) ||
+		!visualCommandMutatesDesktop(command{Command: "browser_dom_action", Operation: "click_element"}) {
+		t.Fatal("native visual mutation classification is incorrect")
+	}
 }
 
 func TestVisualFailureCounterResetsAfterRecoveryAndSeparatesStaleObservation(t *testing.T) {
