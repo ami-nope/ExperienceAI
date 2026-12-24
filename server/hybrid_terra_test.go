@@ -728,7 +728,7 @@ func TestTerraPointerBatchRefreshesAuthorizedFrameBeforeReplanning(t *testing.T)
 		}
 	}
 	task, _, _ := b.visualTasks.create("owner", testDeviceID, "fresh-frame-batch", "Use Calculator safely.", time.Now())
-	checkpoint := &taskCheckpoint{CurrentWindow: "Calculator"}
+	checkpoint := &taskCheckpoint{}
 	run, _, err := b.runTerraVisualLoop(context.Background(), task, checkpoint, b.terra)
 	if err != nil || run.reply != "Calculator is ready." || providerCalls.Load() != 4 || captures.Load() != 3 ||
 		!observedFreshFrame.Load() || strings.Join(pointerCoordinates, ";") != "10,20;40,50" {
@@ -789,9 +789,63 @@ func TestTerraInvalidCoordinateCanBeCorrectedWithoutDuplicateBlock(t *testing.T)
 		return commandReply{OK: false}, true, nil
 	}
 	task, _, _ := b.visualTasks.create("owner", testDeviceID, "corrected-frame-action", "Click Calculator.", time.Now())
-	run, _, err := b.runTerraVisualLoop(context.Background(), task, &taskCheckpoint{CurrentWindow: "Calculator"}, b.terra)
+	run, _, err := b.runTerraVisualLoop(context.Background(), task, &taskCheckpoint{}, b.terra)
 	if err != nil || run.reply != "Corrected click completed." || !correctionReceived.Load() || clicks.Load() != 1 || providerCalls.Load() != 4 {
 		t.Fatalf("corrected click was blocked or bad click dispatched: calls=%d clicks=%d run=%#v err=%v", providerCalls.Load(), clicks.Load(), run, err)
+	}
+}
+
+func TestTerraIncludesInitialAuthorizedObservationWithoutScreenshotOnlyTurn(t *testing.T) {
+	var providerCalls atomic.Int32
+	var sawImage atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Input []json.RawMessage `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		if providerCalls.Add(1) != 1 {
+			t.Errorf("expected one inference call, got more")
+		}
+		if strings.Contains(string(mustMarshal(request.Input)), "capture_id=known-frame") && strings.Contains(string(mustMarshal(request.Input)), "input_image") {
+			sawImage.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"output":[{"type":"message","content":[{"type":"output_text","text":"The Calculator is ready."}]}]}`))
+	}))
+	defer server.Close()
+	cfg := defaultVisualAIConfig()
+	cfg.provider, cfg.baseURL, cfg.apiKey = "openai_compatible", server.URL, "test-key"
+	cfg.storeResponses, cfg.useComputerTool = false, false
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg, b.terra, b.aiConfig = cfg, newTerraClient(cfg), defaultAIConfig()
+	var captures atomic.Int32
+	b.visualExecutor = func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
+		if requested.Command != "capture_screen" || requested.Action != "window" || requested.WindowTitle != "Calculator" {
+			t.Errorf("initial observation did not target known authorized window: %#v", requested)
+		}
+		captures.Add(1)
+		image, _ := json.Marshal(visualScreenData{MimeType: "image/jpeg", ImageBase64: "/9j/2Q==", CaptureID: "known-frame", ImageWidth: 800, ImageHeight: 450, ScreenWidth: 800, ScreenHeight: 450, CropWidth: 800, CropHeight: 450, WindowTitle: "Calculator"})
+		return commandReply{OK: true, Message: "Screenshot captured.", Data: image}, true, nil
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "known-initial-frame", "Inspect Calculator.", time.Now())
+	run, _, err := b.runTerraVisualLoop(context.Background(), task, &taskCheckpoint{CurrentWindow: "Calculator"}, b.terra)
+	if err != nil || run.reply != "The Calculator is ready." || captures.Load() != 1 || providerCalls.Load() != 1 || !sawImage.Load() {
+		t.Fatalf("known target observation required an avoidable screenshot turn: captures=%d calls=%d run=%#v err=%v", captures.Load(), providerCalls.Load(), run, err)
+	}
+}
+
+func TestTerraStatelessContextKeepsOnlyLatestCheckpoint(t *testing.T) {
+	input := []any{
+		map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Objective: calculate safely"}}},
+		map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Checkpoint: {\"verified\":\"first\"}"}}},
+		json.RawMessage(`{"type":"function_call","call_id":"click-1"}`),
+		map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Checkpoint: {\"verified\":\"latest\"}"}}},
+	}
+	compacted := compactTerraCheckpointMessages(input)
+	encoded := string(mustMarshal(compacted))
+	if strings.Contains(encoded, `"verified\":\"first\"`) || !strings.Contains(encoded, `"verified\":\"latest\"`) ||
+		!strings.Contains(encoded, `"call_id":"click-1"`) || !strings.Contains(encoded, "Objective: calculate safely") {
+		t.Fatalf("stateless continuation lost required state or repeated checkpoints: %s", encoded)
 	}
 }
 

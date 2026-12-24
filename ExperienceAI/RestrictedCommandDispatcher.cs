@@ -101,6 +101,9 @@ public sealed class RemoteCommand
     [JsonPropertyName("control_type")]
     public string? ControlType { get; set; }
 
+    [JsonPropertyName("automation_id")]
+    public string? AutomationId { get; set; }
+
     [JsonPropertyName("position")]
     public string? Position { get; set; }
 

@@ -312,22 +312,23 @@ func visualActionSignature(requested command, captureID string) string {
 		textDigest = hex.EncodeToString(sum[:8])
 	}
 	identity := struct {
-		Command     string `json:"command"`
-		Operation   string `json:"operation"`
-		Action      string `json:"action"`
-		X           int    `json:"x"`
-		Y           int    `json:"y"`
-		ToX         int    `json:"to_x"`
-		ToY         int    `json:"to_y"`
-		Target      string `json:"target"`
-		WindowTitle string `json:"window_title"`
-		App         string `json:"app"`
-		ElementName string `json:"element_name"`
-		ControlType string `json:"control_type"`
-		Key         string `json:"key"`
-		TextDigest  string `json:"text_digest"`
-		CaptureID   string `json:"capture_id"`
-	}{requested.Command, requested.Operation, requested.Action, requested.X, requested.Y, requested.ToX, requested.ToY, requested.Target, requested.WindowTitle, requested.App, requested.ElementName, requested.ControlType, requested.Key, textDigest, captureID}
+		Command      string `json:"command"`
+		Operation    string `json:"operation"`
+		Action       string `json:"action"`
+		X            int    `json:"x"`
+		Y            int    `json:"y"`
+		ToX          int    `json:"to_x"`
+		ToY          int    `json:"to_y"`
+		Target       string `json:"target"`
+		WindowTitle  string `json:"window_title"`
+		App          string `json:"app"`
+		ElementName  string `json:"element_name"`
+		ControlType  string `json:"control_type"`
+		AutomationID string `json:"automation_id"`
+		Key          string `json:"key"`
+		TextDigest   string `json:"text_digest"`
+		CaptureID    string `json:"capture_id"`
+	}{requested.Command, requested.Operation, requested.Action, requested.X, requested.Y, requested.ToX, requested.ToY, requested.Target, requested.WindowTitle, requested.App, requested.ElementName, requested.ControlType, requested.AutomationID, requested.Key, textDigest, captureID}
 	encoded, _ := json.Marshal(identity)
 	sum := sha256.Sum256(encoded)
 	return requested.Command + ":" + requested.Action + ":" + hex.EncodeToString(sum[:12])
@@ -462,16 +463,17 @@ func (b *bridge) runTerraVisualLoop(
 	lastFrameHash := ""
 	unchangedFrames := 0
 	var latestScreenshot *visualScreenshotDiagnostic
-	lastScreenshotWindowTitle := ""
+	lastScreenshotWindowTitle := checkpoint.CurrentWindow
 	machine := &visualExecutionMachine{}
 	verificationStartedAt := time.Time{}
+	initialTarget := strings.TrimSpace(checkpoint.CurrentWindow)
+	needsFreshObservation := initialTarget != "" && !strings.Contains(initialTarget, "://")
 	coordinateAttempts := make(map[string]int)
 	displayW, displayH := 1280, 720
 	taskSpentINR := 0.0
 	toolCalls := 0
 	toolFailure := false
 	pendingCoordinateRecovery := false
-	needsFreshObservation := false
 	maxCalls := b.aiConfig.maxVisualCalls
 	maxReqs := b.aiConfig.maxVisualRequests
 
@@ -527,7 +529,8 @@ func (b *bridge) runTerraVisualLoop(
 
 		reqStarted := time.Now()
 		machine.transition(visualStatePlanning, "", machine.FrameID, "", "select one next action", "")
-		res, err := client.createResponse(ctx, instructions, input, prevResponseID, maxGeminiOutputTokens, displayW, displayH)
+		res, err := client.createResponse(ctx, instructions, input, prevResponseID, maxGeminiOutputTokens, displayW, displayH,
+			visualToolAllowlist(status.Objective))
 		latencyMS := time.Since(reqStarted).Milliseconds()
 		if err != nil {
 			if errors.Is(err, errVisualCreditsExhausted) && b.costLedger != nil {
@@ -921,9 +924,60 @@ func (b *bridge) runTerraVisualLoop(
 				return run, recordedSteps, errors.New("stateless Terra context limit reached")
 			}
 		}
-		input = nextInput
+		input = compactTerraCheckpointMessages(nextInput)
 	}
 	return run, recordedSteps, errVisualModelRequestBudget
+}
+
+func compactTerraCheckpointMessages(input []any) []any {
+	latestCheckpoint := -1
+	for index, item := range input {
+		message, ok := item.(map[string]any)
+		if !ok || message["role"] != "user" {
+			continue
+		}
+		content, ok := message["content"].([]any)
+		if !ok {
+			continue
+		}
+		for _, part := range content {
+			textPart, ok := part.(map[string]any)
+			textValue, isText := textPart["text"].(string)
+			if ok && isText && strings.HasPrefix(strings.TrimSpace(textValue), "Checkpoint:") {
+				latestCheckpoint = index
+			}
+		}
+	}
+	if latestCheckpoint < 0 {
+		return input
+	}
+	compacted := make([]any, 0, len(input))
+	for index, item := range input {
+		if index == latestCheckpoint {
+			compacted = append(compacted, item)
+			continue
+		}
+		message, ok := item.(map[string]any)
+		if !ok || message["role"] != "user" {
+			compacted = append(compacted, item)
+			continue
+		}
+		isCheckpoint := false
+		if content, ok := message["content"].([]any); ok {
+			for _, part := range content {
+				textPart, ok := part.(map[string]any)
+				textValue, isText := textPart["text"].(string)
+				if ok && isText && strings.HasPrefix(strings.TrimSpace(textValue), "Checkpoint:") {
+					isCheckpoint = true
+					break
+				}
+			}
+		}
+		if !isCheckpoint {
+			compacted = append(compacted, item)
+		}
+	}
+	return compacted
 }
 
 func firstNonEmpty(a, b string) string {

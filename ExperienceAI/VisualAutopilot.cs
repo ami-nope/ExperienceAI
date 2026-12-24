@@ -59,7 +59,9 @@ public sealed record AccessibleElement(
     int Width,
     int Height,
     bool Enabled,
-    bool IsPassword);
+    bool IsPassword,
+    string AutomationId,
+    string[] SupportedPatterns);
 
 public sealed class VisualAutopilotGate
 {
@@ -1041,7 +1043,7 @@ public sealed class VisualDesktopController
             !IsAllowedAccessibleControlType(command.ControlType))
             return new CommandReply(command.Id, false, "Provide an exact allowlisted accessible control label and type.");
 
-        var target = FindUniqueAccessibleControl(command.ElementName, command.ControlType!, token, out var ambiguous);
+        var target = FindUniqueAccessibleControl(command.ElementName, command.ControlType!, command.AutomationId ?? string.Empty, token, out var ambiguous);
         if (ambiguous)
             return new CommandReply(command.Id, false, "More than one matching control exists; use a more specific label or coordinates.");
         if (target is null)
@@ -1060,7 +1062,7 @@ public sealed class VisualDesktopController
                 return WaitForTarget(command, "Windows did not restore the approved target.");
             if (!IsActionObservationCurrent(id, "activate_accessible_control"))
                 return new CommandReply(command.Id, false, "The target window changed while approval was pending; observe again.");
-            target = FindUniqueAccessibleControl(command.ElementName, command.ControlType!, token, out ambiguous);
+            target = FindUniqueAccessibleControl(command.ElementName, command.ControlType!, command.AutomationId ?? string.Empty, token, out ambiguous);
             if (ambiguous || target is null)
                 return new CommandReply(command.Id, false, "The accessible control changed while approval was pending; observe again.");
         }
@@ -1084,6 +1086,24 @@ public sealed class VisualDesktopController
             {
                 activationStarted = true;
                 invoke.Invoke();
+            }
+            else if (target.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern) && pattern is SelectionItemPattern selection)
+            {
+                activationStarted = true;
+                selection.Select();
+            }
+            else if (target.TryGetCurrentPattern(TogglePattern.Pattern, out pattern) && pattern is TogglePattern toggle)
+            {
+                activationStarted = true;
+                toggle.Toggle();
+            }
+            else if (target.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern) && pattern is ExpandCollapsePattern expandCollapse)
+            {
+                activationStarted = true;
+                if (expandCollapse.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
+                    expandCollapse.Expand();
+                else
+                    expandCollapse.Collapse();
             }
             else
                 return new CommandReply(command.Id, false, "The accessible control does not support safe activation.");
@@ -1172,6 +1192,7 @@ public sealed class VisualDesktopController
     private static AutomationElement? FindUniqueAccessibleControl(
         string name,
         string controlType,
+        string automationId,
         CancellationToken token,
         out bool ambiguous)
     {
@@ -1207,6 +1228,7 @@ public sealed class VisualDesktopController
 
                 if (!string.Equals(SanitizeLabel(element.Current.Name), name, StringComparison.Ordinal) ||
                     !string.Equals(element.Current.ControlType.ProgrammaticName, controlType, StringComparison.Ordinal) ||
+                    (automationId.Length > 0 && !string.Equals(element.Current.AutomationId, automationId, StringComparison.Ordinal)) ||
                     !element.Current.IsEnabled || element.Current.IsPassword)
                     continue;
 
@@ -1227,6 +1249,18 @@ public sealed class VisualDesktopController
         {
             return null;
         }
+    }
+
+    private static string[] SupportedAutomationPatterns(AutomationElement element)
+    {
+        var patterns = new List<string>(6);
+        if (element.TryGetCurrentPattern(InvokePattern.Pattern, out _)) patterns.Add("Invoke");
+        if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out _)) patterns.Add("SelectionItem");
+        if (element.TryGetCurrentPattern(TogglePattern.Pattern, out _)) patterns.Add("Toggle");
+        if (element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out _)) patterns.Add("ExpandCollapse");
+        if (element.TryGetCurrentPattern(ValuePattern.Pattern, out _)) patterns.Add("Value");
+        if (element.TryGetCurrentPattern(RangeValuePattern.Pattern, out _)) patterns.Add("RangeValue");
+        return patterns.ToArray();
     }
 
     private static bool IsAllowedAccessibleControlType(string? type) =>
@@ -1787,9 +1821,11 @@ public sealed class VisualDesktopController
                         element.Current.ControlType.ProgrammaticName,
                         (int)rect.X, (int)rect.Y, (int)rect.Width, (int)rect.Height,
                         element.Current.IsEnabled,
-                        element.Current.IsPassword));
+                        element.Current.IsPassword,
+                        SanitizeLabel(element.Current.AutomationId),
+                        SupportedAutomationPatterns(element)));
                 }
-                catch (ElementNotAvailableException) { }
+                catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException) { }
             }
             return elements;
         }

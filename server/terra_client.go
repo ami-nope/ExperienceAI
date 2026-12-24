@@ -115,6 +115,7 @@ func (c *terraClient) createResponse(
 	maxOutputTokens int,
 	displayWidth int,
 	displayHeight int,
+	toolDenylist ...map[string]bool,
 ) (terraResponseResult, error) {
 	if c == nil || (!c.cfg.terraEnabled() && !c.cfg.azureConfigured()) {
 		return terraResponseResult{}, errors.New("visual AI provider is not configured")
@@ -122,7 +123,7 @@ func (c *terraClient) createResponse(
 
 	useComputer := !c.cfg.azureConfigured() && c.computerToolSupported.Load()
 	res, statusCode, err := c.doCreateResponse(
-		ctx, instructions, input, previousResponseID, maxOutputTokens, useComputer, displayWidth, displayHeight,
+		ctx, instructions, input, previousResponseID, maxOutputTokens, useComputer, displayWidth, displayHeight, toolDenylist...,
 	)
 	if !c.cfg.azureConfigured() && err != nil && useComputer && (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) {
 		lower := strings.ToLower(err.Error())
@@ -130,7 +131,7 @@ func (c *terraClient) createResponse(
 			// Gateway rejected computer_use_preview; fall back permanently to bounded typed visual tools.
 			c.computerToolSupported.Store(false)
 			fallbackRes, _, fallbackErr := c.doCreateResponse(
-				ctx, instructions, input, previousResponseID, maxOutputTokens, false, displayWidth, displayHeight,
+				ctx, instructions, input, previousResponseID, maxOutputTokens, false, displayWidth, displayHeight, toolDenylist...,
 			)
 			fallbackRes.UsedFallback = true
 			fallbackRes.RetryCount = 1
@@ -149,6 +150,7 @@ func (c *terraClient) doCreateResponse(
 	useComputerTool bool,
 	displayWidth int,
 	displayHeight int,
+	toolDenylist ...map[string]bool,
 ) (terraResponseResult, int, error) {
 	if displayWidth <= 0 {
 		displayWidth = 1280
@@ -167,6 +169,9 @@ func (c *terraClient) doCreateResponse(
 		}}
 	} else {
 		tools = terraVisualFunctionTools()
+		if len(toolDenylist) > 0 && len(toolDenylist[0]) > 0 {
+			tools = filterTerraVisualTools(tools, toolDenylist[0])
+		}
 		if c.cfg.azureConfigured() {
 			var schemaErr error
 			tools, schemaErr = azureStrictFunctionTools(tools)
@@ -722,6 +727,24 @@ func terraVisualFunctionTools() []any {
 		},
 	})
 	return out
+}
+
+func filterTerraVisualTools(tools []any, denied map[string]bool) []any {
+	if len(denied) == 0 {
+		return tools
+	}
+	filtered := make([]any, 0, len(tools))
+	for _, tool := range tools {
+		entry, ok := tool.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := entry["name"].(string)
+		if !denied[name] {
+			filtered = append(filtered, tool)
+		}
+	}
+	return filtered
 }
 
 // Azure Responses accepts a strict JSON Schema subset. Keep runtime validation based on

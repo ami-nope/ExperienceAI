@@ -506,6 +506,39 @@ func TestVisualDeclarationsUseNarrowActionSchemas(t *testing.T) {
 	}
 }
 
+func TestCalculatorTaskUsesOnlyRelevantValidatedVisualSchemas(t *testing.T) {
+	denied := visualToolAllowlist("Open Calculator and calculate 25 times 48")
+	if !denied["browser_dom_action"] || denied["calculator_action"] {
+		t.Fatalf("calculator task schema filter was incorrect: %#v", denied)
+	}
+	sets := filterGeminiVisualTools(nativeVisualTools(), denied)
+	foundClick, foundBrowser := false, false
+	for _, declaration := range sets[0].FunctionDeclarations {
+		switch declaration.Name {
+		case "click_at":
+			foundClick = true
+		case "browser_dom_action":
+			foundBrowser = true
+		}
+	}
+	if !foundClick || foundBrowser {
+		t.Fatalf("task-specific tools lost required visual/native actions or retained browser schema: %#v", sets)
+	}
+	foundCalculator := false
+	for _, raw := range filterTerraVisualTools(terraVisualFunctionTools(), denied) {
+		tool, _ := raw.(map[string]any)
+		if tool["name"] == "calculator_action" {
+			foundCalculator = true
+		}
+		if tool["name"] == "browser_dom_action" {
+			t.Fatal("Terra retained irrelevant browser tool for Calculator task")
+		}
+	}
+	if !foundCalculator {
+		t.Fatal("Terra omitted the semantic Calculator capability")
+	}
+}
+
 func TestVisualToolAndSystemInstructionsKeepBaselineCompact(t *testing.T) {
 	tools := nativeVisualTools()
 	encodedTools, err := json.Marshal(tools)
@@ -531,8 +564,9 @@ func TestAccessibleControlToolMapsToValidatedAgentCommand(t *testing.T) {
 	requested, err := visualCommandForFunction(geminiFunctionCall{
 		Name: "activate_accessible_control",
 		Args: map[string]json.RawMessage{
-			"element_name": json.RawMessage(`"Open"`),
-			"control_type": json.RawMessage(`"ControlType.Button"`),
+			"element_name":  json.RawMessage(`"Open"`),
+			"control_type":  json.RawMessage(`"ControlType.Button"`),
+			"automation_id": json.RawMessage(`"Calculator.OpenButton"`),
 		},
 	}, testDeviceID)
 	if err != nil {
@@ -540,6 +574,7 @@ func TestAccessibleControlToolMapsToValidatedAgentCommand(t *testing.T) {
 	}
 	if requested.Command != "visual_action" || requested.Action != "activate_accessible_control" ||
 		requested.ElementName != "Open" || requested.ControlType != "ControlType.Button" ||
+		requested.AutomationID != "Calculator.OpenButton" ||
 		!validVisualTaskCommand(requested) {
 		t.Fatalf("accessible control was not safely mapped: %#v", requested)
 	}
@@ -759,13 +794,14 @@ func TestScreenshotDiagnosticReadsJSONNumbersAndMonitorGeometry(t *testing.T) {
 
 func TestAccessibleElementCompactionExcludesValuesAndPasswordControls(t *testing.T) {
 	raw := json.RawMessage(`[
-		{"name":"Open","controlType":"ControlType.Button","enabled":true,"isPassword":false},
+		{"name":"Open","controlType":"ControlType.Button","automationId":"OpenButton","supportedPatterns":["Invoke","SelectionItem","Ignored"],"enabled":true,"isPassword":false},
 		{"name":"Document contents","controlType":"ControlType.Document","enabled":true,"isPassword":false},
 		{"name":"Password","controlType":"ControlType.Edit","enabled":true,"isPassword":true},
 		{"name":"Disabled","controlType":"ControlType.Button","enabled":false,"isPassword":false}
 	]`)
 	elements := compactAccessibleElements(raw)
-	if len(elements) != 1 || elements[0].Name != "Open" {
+	if len(elements) != 1 || elements[0].Name != "Open" || elements[0].AutomationID != "OpenButton" ||
+		len(elements[0].SupportedPatterns) != 2 || elements[0].SupportedPatterns[0] != "Invoke" || elements[0].SupportedPatterns[1] != "SelectionItem" {
 		t.Fatalf("unsafe or non-actionable UIA data was retained: %#v", elements)
 	}
 }
