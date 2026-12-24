@@ -180,6 +180,37 @@ func originHostMatches(rawURL, targetSite string) bool {
 	return h1 == h2
 }
 
+func isSearchResultsPage(data browserReplyData) bool {
+	lowerTitle := strings.ToLower(data.PageTitle)
+	lowerURL := strings.ToLower(data.PageURL)
+	if strings.Contains(lowerTitle, "search results") || strings.HasPrefix(lowerTitle, "search -") {
+		return true
+	}
+	return strings.Contains(lowerURL, "search=") || strings.Contains(lowerURL, "/search") || strings.Contains(lowerURL, "/results")
+}
+
+func isMatchingDestinationPage(data browserReplyData, query string) bool {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" || isSearchResultsPage(data) {
+		return false
+	}
+	words := strings.Fields(q)
+	if len(words) == 0 {
+		return false
+	}
+	hay := strings.ToLower(data.PageTitle + " " + data.PageURL)
+	for _, h := range data.Headings {
+		hay += " " + strings.ToLower(h.Text)
+	}
+	matched := 0
+	for _, w := range words {
+		if len(w) >= 2 && strings.Contains(hay, w) {
+			matched++
+		}
+	}
+	return matched > 0 && matched >= len(words)/2+len(words)%2
+}
+
 func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c taskClassification) {
 	status := task.snapshot()
 	taskID := status.TaskID
@@ -343,9 +374,13 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 		}
 	}
 
-	// Priority A: Deterministic browser-native execution for structured site/profile/search/click/play/glossary workflows.
-	hasDeterministicGoal := c.TargetSite != "" || c.ProfileName != "" || c.SearchQuery != "" || c.ClickTarget != "" || c.WantsPlay || c.WantsGlossary
-	hasSubAction := c.ProfileName != "" || c.SearchQuery != "" || c.ClickTarget != "" || c.WantsPlay || c.WantsGlossary || c.WantsShowPage
+	// Priority A: Deterministic browser-native execution for structured site/profile/search/click/article/play/section workflows.
+	targetSection := c.TargetSection
+	if targetSection == "" && c.WantsGlossary {
+		targetSection = "glossary"
+	}
+	hasDeterministicGoal := c.TargetSite != "" || c.ProfileName != "" || c.SearchQuery != "" || c.ClickTarget != "" || c.WantsShowPage || c.WantsPlay || targetSection != ""
+	hasSubAction := c.ProfileName != "" || c.SearchQuery != "" || c.ClickTarget != "" || c.WantsPlay || targetSection != "" || c.WantsShowPage
 	if hasDeterministicGoal {
 		// Step 1: Resolve or navigate to target site tab without stealing Windows foreground focus.
 		if c.TargetSite != "" {
@@ -491,34 +526,54 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 			task.setCheckpoint(cp, time.Now())
 		}
 
-		// Step 4: Open matching show/title details page when requested.
+		// Step 4: Open matching article/show details page when requested (individually verified).
 		if c.WantsShowPage || c.WantsPlay {
-			elements := lastData.Elements
-			if len(elements) == 0 {
-				findReply, findData, findAttempted, findErr := execStep(command{Operation: "find_elements"}, "deterministic_find_result", "none")
-				if findErr != nil && (errors.Is(findErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)) {
-					state, reason := classifyStepError(ctx, findErr, findAttempted, len(cp.CompletedSteps) > 0)
-					failTask(state, "Element lookup cancelled: "+findErr.Error(), reason, findErr)
+			if isMatchingDestinationPage(lastData, c.SearchQuery) {
+				cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:verify_destination")
+				verifiedParts = append(verifiedParts, "Opened "+firstNonEmpty(lastData.PageTitle, c.SearchQuery))
+				cp.LastVerifiedState = truncateUTF8(lastData.PageTitle+" "+lastData.PageURL, 200)
+				cp.UpdatedAt = time.Now().UTC()
+				task.setCheckpoint(cp, time.Now())
+			} else {
+				elements := lastData.Elements
+				if len(elements) == 0 {
+					findReply, findData, findAttempted, findErr := execStep(command{Operation: "find_elements"}, "deterministic_find_result", "none")
+					if findErr != nil && (errors.Is(findErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)) {
+						state, reason := classifyStepError(ctx, findErr, findAttempted, len(cp.CompletedSteps) > 0)
+						failTask(state, "Element lookup cancelled: "+findErr.Error(), reason, findErr)
+						return
+					}
+					if findErr == nil && findReply.OK {
+						elements = findData.Elements
+						lastData = findData
+					}
+				}
+				var exactMatches []string
+				var matching []string
+				lowerQ := strings.ToLower(strings.TrimSpace(c.SearchQuery))
+				for _, el := range elements {
+					if !el.Enabled || strings.TrimSpace(el.Name) == "" || containsCredentialKeyword(el.Name) {
+						continue
+					}
+					if el.Role != "link" && el.Role != "button" && el.Role != "ControlType.Hyperlink" && el.Role != "ControlType.Button" {
+						continue
+					}
+					trimmedName := strings.TrimSpace(el.Name)
+					lowerName := strings.ToLower(trimmedName)
+					if lowerQ != "" && lowerName == lowerQ {
+						exactMatches = append(exactMatches, trimmedName)
+					}
+					if lowerQ != "" && strings.Contains(lowerName, lowerQ) {
+						matching = append(matching, trimmedName)
+					}
+				}
+				if len(exactMatches) == 1 {
+					matching = exactMatches
+				}
+				if len(matching) == 0 {
+					failTask("partially_completed", "Search results loaded, but no matching article/title link was found for "+c.SearchQuery+".", "dom_element_not_found", errMissingEvidence)
 					return
 				}
-				if findErr == nil && findReply.OK {
-					elements = findData.Elements
-					lastData = findData
-				}
-			}
-			var matching []string
-			lowerQ := strings.ToLower(strings.TrimSpace(c.SearchQuery))
-			for _, el := range elements {
-				if !el.Enabled || strings.TrimSpace(el.Name) == "" || containsCredentialKeyword(el.Name) {
-					continue
-				}
-				lowerName := strings.ToLower(el.Name)
-				if lowerQ != "" && strings.Contains(lowerName, lowerQ) &&
-					(el.Role == "link" || el.Role == "button" || el.Role == "ControlType.Hyperlink" || el.Role == "ControlType.Button") {
-					matching = append(matching, el.Name)
-				}
-			}
-			if len(matching) > 0 {
 				chosen := ""
 				stepProv := "none"
 				if len(matching) == 1 {
@@ -551,6 +606,8 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 							task.setProvider("luna_decisions", time.Now())
 						}
 					}
+				} else if len(exactMatches) > 0 {
+					chosen = exactMatches[0]
 				} else {
 					chosen = matching[0]
 				}
@@ -566,6 +623,10 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 				}
 				if !clickReply.OK {
 					failTask("partially_completed", clickReply.Message, firstNonEmpty(clickReply.ErrorCode, "dom_element_not_found"), errors.New(clickReply.Message))
+					return
+				}
+				if isSearchResultsPage(clickData) {
+					failTask("partially_completed", "Clicked "+chosen+", but the browser remained on the search results page.", "action_verification_failed", errMissingEvidence)
 					return
 				}
 				lastData = clickData
@@ -605,16 +666,16 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 			task.setCheckpoint(cp, time.Now())
 		}
 
-		// Step 6: Locate and read glossary section when requested.
-		if c.WantsGlossary {
-			gReply, gData, gAttempted, gErr := execStep(command{Operation: "find_section", Target: "glossary"}, "deterministic_find_section", "none")
+		// Step 6: Locate and read requested section (e.g. history, glossary) when requested.
+		if targetSection != "" {
+			gReply, gData, gAttempted, gErr := execStep(command{Operation: "find_section", Target: targetSection}, "deterministic_find_section", "none")
 			if gErr != nil {
 				state, reason := classifyStepError(ctx, gErr, gAttempted, len(cp.CompletedSteps) > 0)
-				failTask(state, "Could not locate glossary section: "+gErr.Error(), reason, gErr)
+				failTask(state, "Could not locate "+targetSection+" section: "+gErr.Error(), reason, gErr)
 				return
 			}
 			if !gReply.OK {
-				failTask("partially_completed", "Could not locate glossary section: "+gReply.Message, firstNonEmpty(gReply.ErrorCode, "dom_element_not_found"), errMissingEvidence)
+				failTask("partially_completed", "Could not locate "+targetSection+" section: "+gReply.Message, firstNonEmpty(gReply.ErrorCode, "dom_element_not_found"), errMissingEvidence)
 				return
 			}
 			lastData = gData

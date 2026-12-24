@@ -46,12 +46,15 @@ var (
 	browserListTabs       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:list|show)\s+(?:my\s+|all\s+)?(?:open\s+|authorized\s+)?(?:browser\s+)?tabs\s*[.!?]*\s*$`)
 	browserSwitchTabName  = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:switch|go|change)\s+to\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 ._-]{1,64})\s+tab\s*[.!?]*\s*$`)
 	browserPlayPattern    = regexp.MustCompile(`(?i)\b(?:and\s+)?(?:play|watch)\s+(?:the\s+(?:requested\s+)?(?:show|movie|video|episode)|it|this)\b|\b(?:and\s+)?(?:play|watch)\s+[A-Za-z0-9]`)
-	browserShowPattern    = regexp.MustCompile(`(?i)\b(?:show(?:'s)?\s+page|open\s+the\s+show|title\s+page|details\s+page)\b`)
+	browserShowPattern    = regexp.MustCompile(`(?i)\b(?:show(?:'s)?\s+page|open\s+the\s+show|open\s+(?:the|that|this)\s+(?:matching\s+)?article|open\s+(?:the\s+)?first\s+result|title\s+page|details\s+page)\b`)
 	browserClickPattern   = regexp.MustCompile(`(?i)\bclick\s+(?:the\s+)?["']?([A-Za-z0-9][A-Za-z0-9 _-]{0,60})["']?(?:\s+(?:button|link|and|then)\b|[,.!?]|$)`)
+	browserSectionPattern = regexp.MustCompile(`(?i)\b(?:find|locate|go\s+to|jump\s+to|read|open)\s+(?:the\s+)?([A-Za-z0-9](?:[A-Za-z0-9_-]|\s+(?:the\s+)?){0,32}?)\s+section\b`)
 	multiStepGuiPattern   = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?[a-z0-9 _.-]+\s+and\s+(?:click|press|select|choose|fill|navigate|find|read|check|verify|enter|submit|type)\b`)
 	extendedTaskPattern   = regexp.MustCompile(`(?i)\b(extended|thorough|long[- ]running|keep trying|complete workflow|multi[- ]step)\b`)
 	profileSelectPattern  = regexp.MustCompile(`(?i)\b(?:select|pick|choose)\s+(?:my\s+|the\s+)?(?:profile\s+)?["']?([A-Za-z0-9_-]{2,24})["']?(?:\s+profile)?\b`)
-	searchQueryPattern    = regexp.MustCompile(`(?i)\bsearch\s+(?:for\s+)?["']?([^"',;.!?]{2,80})["']?(?:\s+(?:and|then)\b|[,.!?]|$)`)
+	searchQuotedPattern   = regexp.MustCompile(`(?i)\bsearch\s+(?:for\s+)?["']([^"']{1,100})["']`)
+	searchQueryPattern    = regexp.MustCompile(`(?i)\bsearch\s+(?:for\s+)?([^,;.\n!?]{1,120})`)
+	searchTailPattern     = regexp.MustCompile(`(?i)\s+(?:and|then)\b.*$|\s+(?:open|click|select|choose|pick|find|locate|go\s+to|jump\s+to|play|watch|read|scroll|explain|verify|check)\s+(?:the|a|an|my|this|that|first|matching|requested|it)\b.*$|\s+(?:open|play|watch|read)\s+(?:it|this|that)\b.*$`)
 	knownSiteURLs         = map[string]string{
 		"netflix":     "https://www.netflix.com/",
 		"prime video": "https://www.primevideo.com/",
@@ -79,8 +82,53 @@ type taskClassification struct {
 	WantsPlay          bool
 	WantsShowPage      bool
 	WantsGlossary      bool
+	TargetSection      string
 	CompletionCriteria string
 	ExecutionMode      string
+}
+
+func extractSearchQuery(objective string) string {
+	if qm := searchQuotedPattern.FindStringSubmatch(objective); len(qm) == 2 {
+		return strings.TrimSpace(qm[1])
+	}
+	sm := searchQueryPattern.FindStringSubmatch(objective)
+	if len(sm) != 2 {
+		return ""
+	}
+	q := strings.TrimSpace(sm[1])
+	q = searchTailPattern.ReplaceAllString(q, "")
+	q = strings.TrimSpace(strings.TrimRight(q, ",;:.!?\"'"))
+	if len(q) < 2 || len(q) > 80 {
+		return ""
+	}
+	return q
+}
+
+func extractTargetSection(objective string) string {
+	// Match the tightest/last "<verb> [the] <section> section" clause so an earlier "open the article and"
+	// cannot swallow the real section name.
+	matches := browserSectionPattern.FindAllStringSubmatch(objective, -1)
+	if len(matches) > 0 {
+		for i := len(matches) - 1; i >= 0; i-- {
+			sec := strings.TrimSpace(matches[i][1])
+			lowerSec := strings.ToLower(sec)
+			if sec == "" || containsCredentialKeyword(sec) || strings.Contains(lowerSec, " and ") || strings.Contains(lowerSec, " then ") {
+				continue
+			}
+			return sec
+		}
+	}
+	if re := regexp.MustCompile(`(?i)\b([A-Za-z0-9][A-Za-z0-9_-]{1,32})\s+section\b`).FindStringSubmatch(objective); len(re) == 2 {
+		sec := strings.TrimSpace(re[1])
+		lowerSec := strings.ToLower(sec)
+		if sec != "" && lowerSec != "the" && lowerSec != "this" && lowerSec != "first" && !containsCredentialKeyword(sec) {
+			return sec
+		}
+	}
+	if strings.Contains(strings.ToLower(objective), "glossary") {
+		return "glossary"
+	}
+	return ""
 }
 
 func parseHeadingLimit(text string) int {
@@ -338,13 +386,11 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 				profile = candidate
 			}
 		}
-		searchQuery := ""
-		if sm := searchQueryPattern.FindStringSubmatch(trimmed); len(sm) == 2 {
-			searchQuery = strings.TrimSpace(sm[1])
-		}
+		searchQuery := extractSearchQuery(trimmed)
 		wantsPlay := browserPlayPattern.MatchString(trimmed)
 		wantsShow := browserShowPattern.MatchString(trimmed)
-		wantsGlossary := strings.Contains(lower, "glossary")
+		targetSection := extractTargetSection(trimmed)
+		wantsGlossary := strings.EqualFold(targetSection, "glossary")
 		clickTarget := ""
 		if cm := browserClickPattern.FindStringSubmatch(trimmed); len(cm) == 2 {
 			cand := strings.TrimSpace(cm[1])
@@ -362,6 +408,7 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 			WantsPlay:          wantsPlay,
 			WantsShowPage:      wantsShow,
 			WantsGlossary:      wantsGlossary,
+			TargetSection:      targetSection,
 			CompletionCriteria: "Verify the requested browser page transition or target action completed.",
 		}
 	}

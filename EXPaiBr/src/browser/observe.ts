@@ -1,6 +1,38 @@
 import {allowed,site,BrowserActionError,type Settings,type Step,type Evidence,type BrowserErrorCode} from './schema.ts'
 import {check} from '../permissions/access'
 
+export type DocumentSnapshot={
+ tabId:number
+ frameId:number
+ documentId?:string
+ url:string
+ title:string
+ generation:number
+}
+
+export async function snapshotDocument(tabId:number,generation:number):Promise<DocumentSnapshot>{
+ let url='',title='',documentId:string|undefined
+ try{
+  const tab=await chrome.tabs.get(tabId)
+  url=tab.url||''
+  title=tab.title||''
+ }catch{}
+ try{
+  const frame=await chrome.webNavigation.getFrame({tabId,frameId:0})
+  if(frame){
+   documentId=frame.documentId
+   if(frame.url)url=frame.url
+  }
+ }catch{}
+ return {tabId,frameId:0,documentId,url,title,generation}
+}
+
+export function isNavChannelClosure(err:unknown):boolean{
+ if(err instanceof BrowserActionError)return false
+ const msg=String((err as Error)?.message??err)
+ return /back\/forward cache|message channel closed|message port closed|port closed|receiving end does not exist|frame .* was removed/i.test(msg)
+}
+
 export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false):Promise<Evidence>{
  const tab=p.tab,t=await check(p,tab)
  signal.throwIfAborted()
@@ -27,7 +59,233 @@ function normalizedURL(raw=''){
  }catch{return ''}
 }
 
-export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unknown>,expected?:string){
+function queryMatchesEvidence(query:string,ev:Evidence,url:string):boolean{
+ const words=query.toLowerCase().split(/\s+/).filter(w=>w.length>=2)
+ if(!words.length)return false
+ const hay=[
+  url,
+  ev.title,
+  ev.text,
+  ...(ev.headings?.map(h=>h.text)??[])
+ ].join(' ').toLowerCase()
+ return words.some(w=>hay.includes(w))
+}
+
+export async function dispatchNavigationSafe(
+ p:Settings,
+ action:Step,
+ run:string,
+ signal:AbortSignal,
+ id:string|undefined,
+ approved:boolean,
+ generation:number
+):Promise<{evidence:Evidence,navigated:boolean,transitionMs:number,documentId?:string}>{
+ const tab=p.tab
+ const started=Date.now()
+ const before=await snapshotDocument(tab,generation)
+
+ let navStarted=false
+ let navCommitted=false
+ let navCompleted=false
+ let spaNavigated=false
+ let tabComplete=false
+ let navError=''
+ let latestDocId=before.documentId
+ let latestUrl=before.url
+ let settleResolve:(()=>void)|undefined
+
+ const wake=()=>{if(settleResolve){const fn=settleResolve;settleResolve=undefined;fn()}}
+
+ const onBefore=(d:{tabId:number,frameId:number,url:string})=>{
+  if(d.tabId!==tab||d.frameId!==0)return
+  navStarted=true
+  navCompleted=false
+  tabComplete=false
+ }
+ const onCommitted=(d:{tabId:number,frameId:number,url:string,documentId?:string})=>{
+  if(d.tabId!==tab||d.frameId!==0)return
+  navStarted=true
+  navCommitted=true
+  latestUrl=d.url||latestUrl
+  if(d.documentId)latestDocId=d.documentId
+  wake()
+ }
+ const onDOMLoaded=(d:{tabId:number,frameId:number,url:string,documentId?:string})=>{
+  if(d.tabId!==tab||d.frameId!==0)return
+  if(d.documentId)latestDocId=d.documentId
+  if(d.url)latestUrl=d.url
+  wake()
+ }
+ const onCompleted=(d:{tabId:number,frameId:number,url:string,documentId?:string})=>{
+  if(d.tabId!==tab||d.frameId!==0)return
+  navCompleted=true
+  if(d.documentId)latestDocId=d.documentId
+  if(d.url)latestUrl=d.url
+  wake()
+ }
+ const onHistory=(d:{tabId:number,frameId:number,url:string})=>{
+  if(d.tabId!==tab||d.frameId!==0)return
+  spaNavigated=true
+  latestUrl=d.url||latestUrl
+  wake()
+ }
+ const onRef=(d:{tabId:number,frameId:number,url:string})=>{
+  if(d.tabId!==tab||d.frameId!==0)return
+  spaNavigated=true
+  latestUrl=d.url||latestUrl
+  wake()
+ }
+ const onErr=(d:{tabId:number,frameId:number,error:string})=>{
+  if(d.tabId!==tab||d.frameId!==0)return
+  if(d.error==='net::ERR_ABORTED')return
+  navError=d.error||'navigation_error'
+  wake()
+ }
+ const onUpdated=(tabId:number,info:chrome.tabs.OnUpdatedInfo,t:chrome.tabs.Tab)=>{
+  if(tabId!==tab)return
+  if(info.url)latestUrl=info.url
+  if(info.status==='loading'){navStarted=true;tabComplete=false}
+  if(info.status==='complete'){tabComplete=true;wake()}
+  if(t.url)latestUrl=t.url
+ }
+
+ const detach=()=>{
+  chrome.webNavigation.onBeforeNavigate.removeListener(onBefore)
+  chrome.webNavigation.onCommitted.removeListener(onCommitted)
+  chrome.webNavigation.onDOMContentLoaded.removeListener(onDOMLoaded)
+  chrome.webNavigation.onCompleted.removeListener(onCompleted)
+  chrome.webNavigation.onHistoryStateUpdated.removeListener(onHistory)
+  chrome.webNavigation.onReferenceFragmentUpdated.removeListener(onRef)
+  chrome.webNavigation.onErrorOccurred.removeListener(onErr)
+  chrome.tabs.onUpdated.removeListener(onUpdated)
+ }
+
+ chrome.webNavigation.onBeforeNavigate.addListener(onBefore)
+ chrome.webNavigation.onCommitted.addListener(onCommitted)
+ chrome.webNavigation.onDOMContentLoaded.addListener(onDOMLoaded)
+ chrome.webNavigation.onCompleted.addListener(onCompleted)
+ chrome.webNavigation.onHistoryStateUpdated.addListener(onHistory)
+ chrome.webNavigation.onReferenceFragmentUpdated.addListener(onRef)
+ chrome.webNavigation.onErrorOccurred.addListener(onErr)
+ chrome.tabs.onUpdated.addListener(onUpdated)
+
+ const waitSettlement=async(timeoutMs:number)=>{
+  const deadline=Date.now()+timeoutMs
+  while(Date.now()<deadline){
+   signal.throwIfAborted()
+   if(navError)throw new BrowserActionError('action_verification_failed','Navigation failed: '+navError)
+   let tabState:chrome.tabs.Tab|undefined
+   try{tabState=await chrome.tabs.get(tab)}catch{throw new BrowserActionError('target_tab_unavailable','Tab closed during navigation.')}
+   const urlChanged=!!tabState.url&&tabState.url!==before.url
+   const docChanged=!!latestDocId&&latestDocId!==before.documentId
+   if(tabState.status==='complete'&&(navCompleted||(navCommitted&&tabComplete)||(urlChanged||docChanged))){
+    return
+   }
+   const remain=deadline-Date.now()
+   if(remain<=0)break
+   await new Promise<void>((resolve)=>{
+    const timer=setTimeout(()=>{settleResolve=undefined;resolve()},Math.min(remain,navStarted?300:250))
+    const onAbort=()=>{clearTimeout(timer);settleResolve=undefined;resolve()}
+    settleResolve=()=>{clearTimeout(timer);signal.removeEventListener('abort',onAbort);resolve()}
+    signal.addEventListener('abort',onAbort,{once:true})
+   })
+  }
+  signal.throwIfAborted()
+ }
+
+ try{
+  let domEvidence:Evidence|undefined
+  let closedByNav=false
+  try{
+   domEvidence=await dom(p,action,run,signal,id,approved)
+  }catch(e){
+   signal.throwIfAborted()
+   if(!isNavChannelClosure(e))throw e
+   closedByNav=true
+  }
+
+  if(!closedByNav&&domEvidence){
+   // If the action triggered a full-page navigation right as the old script returned, wait and re-observe the new document.
+   if(navStarted&&!navCompleted&&!tabComplete){
+    await waitSettlement(15000)
+    const destTab=await check(p,tab)
+    p.origin=site(destTab.url)||p.origin
+    const fresh=await dom(p,{op:'status'},run,signal)
+    const afterSnap=await snapshotDocument(tab,generation)
+    fresh.transitionMs=Date.now()-started
+    fresh.tabId=tab
+    return {evidence:fresh,navigated:true,transitionMs:Date.now()-started,documentId:afterSnap.documentId}
+   }
+   domEvidence.tabId=tab
+   return {
+    evidence:domEvidence,
+    navigated:navCommitted||spaNavigated,
+    transitionMs:Date.now()-started,
+    documentId:latestDocId
+   }
+  }
+
+  // Channel closed (e.g. BFCache / full-page navigation). Never blindly re-dispatch!
+  await waitSettlement(navStarted||navCommitted?15000:2500)
+  // If a navigation started just before the short grace ended, give it full settlement time.
+  if((navStarted||navCommitted)&&!navCompleted&&!tabComplete){
+   await waitSettlement(15000)
+  }
+  const destTab=await check(p,tab)
+  p.origin=site(destTab.url)||p.origin
+  const afterSnap=await snapshotDocument(tab,generation)
+  const docChanged=(!!afterSnap.documentId&&afterSnap.documentId!==before.documentId)
+   ||afterSnap.url!==before.url
+   ||navCommitted
+   ||spaNavigated
+
+  let afterEvidence:Evidence|undefined
+  try{
+   afterEvidence=await dom(p,{op:'status'},run,signal)
+  }catch(reErr){
+   signal.throwIfAborted()
+   if(isNavChannelClosure(reErr)){
+    // Second rapid redirect/replacement — wait once more and re-observe.
+    await waitSettlement(10000)
+    const finalTab=await check(p,tab)
+    p.origin=site(finalTab.url)||p.origin
+    afterEvidence=await dom(p,{op:'status'},run,signal)
+   }else{
+    throw reErr
+   }
+  }
+  const finalSnap=await snapshotDocument(tab,generation)
+  const finalChanged=docChanged
+   ||(!!finalSnap.documentId&&finalSnap.documentId!==before.documentId)
+   ||finalSnap.url!==before.url
+
+  if(action.op==='search'){
+   const matchesQuery=queryMatchesEvidence(action.value,afterEvidence,finalSnap.url)
+   const searchRoute=/[?&](?:search|q|query)=|\/(?:search|results)\b/i.test(finalSnap.url)
+   if(!finalChanged&&!matchesQuery&&!searchRoute){
+    throw new BrowserActionError('action_outcome_unknown','Search channel closed without verified navigation or matching destination; not retrying automatically.')
+   }
+   if(finalChanged&&!matchesQuery&&!searchRoute&&afterEvidence.title===before.title){
+    throw new BrowserActionError('action_outcome_unknown','Search triggered navigation, but destination did not reflect the query; inspect tab before retrying.')
+   }
+  }else if(!finalChanged&&afterEvidence.title===before.title){
+   throw new BrowserActionError('action_outcome_unknown','Action channel closed without verified destination change; inspect tab before retrying.')
+  }
+
+  afterEvidence.tabId=tab
+  afterEvidence.transitionMs=Date.now()-started
+  return {
+   evidence:afterEvidence,
+   navigated:true,
+   transitionMs:Date.now()-started,
+   documentId:finalSnap.documentId
+  }
+ }finally{
+  detach()
+ }
+}
+
+export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unknown>,expected?:string,previousUrl?:string){
  signal.throwIfAborted()
  const started=Date.now()
  return new Promise<number>((resolve,reject)=>{
@@ -37,6 +295,7 @@ export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unk
    settled=true
    clearTimeout(timer)
    chrome.tabs.onUpdated.removeListener(updated)
+   chrome.webNavigation.onCommitted.removeListener(committed)
    chrome.webNavigation.onCompleted.removeListener(done)
    chrome.webNavigation.onHistoryStateUpdated.removeListener(historyUpdated)
    signal.removeEventListener('abort',stop)
@@ -48,23 +307,38 @@ export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unk
   const wantOrigin=expected?site(expected):''
   const wantNorm=expected?normalizedURL(expected):''
   const matches=(url?:string)=>{
+   if(!url||!site(url))return false
+   if(previousUrl&&url===previousUrl)return false
    if(!expected)return true
-   if(!url)return false
    const norm=normalizedURL(url)
    if(norm===wantNorm)return true
-   // Allow same-origin redirects from root (e.g. netflix.com -> netflix.com/browse) or Wikipedia canonical path.
    return !!wantOrigin&&site(url)===wantOrigin&&(wantNorm===wantOrigin||norm.startsWith(wantNorm+'/'))
   }
+  const failIfNonWeb=(url?:string)=>{
+   if(!expected&&previousUrl&&url&&url!==previousUrl&&!site(url)){
+    finish('History navigation left authorized web pages.')
+    return true
+   }
+   return false
+  }
   const updated=(id:number,d:chrome.tabs.OnUpdatedInfo,t:chrome.tabs.Tab)=>{
-   if(id===tab&&d.status==='complete'&&matches(t.url))finish()
+   if(id!==tab)return
+   if(d.status==='complete'&&!failIfNonWeb(t.url)&&matches(t.url))finish()
+  }
+  const committed=(d:{tabId:number,frameId:number,url:string,transitionQualifiers?:string[]})=>{
+   // Support BFCache restoration on back/forward where onCompleted may not fire.
+   if(d.tabId===tab&&!d.frameId&&!failIfNonWeb(d.url)&&matches(d.url)){
+    if(d.transitionQualifiers?.includes('forward_back')||previousUrl)finish()
+   }
   }
   const done=(d:{tabId:number,frameId:number,url:string})=>{
-   if(d.tabId===tab&&!d.frameId&&matches(d.url))finish()
+   if(d.tabId===tab&&!d.frameId&&!failIfNonWeb(d.url)&&matches(d.url))finish()
   }
   const historyUpdated=(d:{tabId:number,frameId:number,url:string})=>{
    if(d.tabId===tab&&!d.frameId&&matches(d.url))finish()
   }
   chrome.tabs.onUpdated.addListener(updated)
+  chrome.webNavigation.onCommitted.addListener(committed)
   chrome.webNavigation.onCompleted.addListener(done)
   chrome.webNavigation.onHistoryStateUpdated.addListener(historyUpdated)
   signal.addEventListener('abort',stop)

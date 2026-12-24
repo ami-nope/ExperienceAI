@@ -2,7 +2,7 @@ import {z} from 'zod'
 import {arm,check,list,hasBroadPermission,resolveTargetTab,active,describeTabStatus,findAuthorizedTabByTarget} from '../permissions/access'
 import {clean,defaults,plan,site,allowed,danger,BrowserActionError,type Step,type Phase,type Control,type Evidence} from '../browser/schema.ts'
 import {ask,send,connect,ping,probeCapabilities,type Request} from '../bridge/native'
-import {dom,transition,frame,digest} from '../browser/observe'
+import {dom,transition,dispatchNavigationSafe,frame,digest} from '../browser/observe'
 import {parse,enforce} from '../intelligence/plan'
 import {initial} from './state'
 import {Workflow} from '../intelligence/workflows'
@@ -50,7 +50,7 @@ function save(){
  ping()
 }
 
-let task:AbortController|undefined,run='',remote='',confirmAction:(()=>void)|undefined,resume:(()=>void)|undefined
+let task:AbortController|undefined,run='',remote='',generation=0,confirmAction:(()=>void)|undefined,resume:(()=>void)|undefined
 
 function phase(value:Phase){
  s.phase=value
@@ -185,7 +185,8 @@ async function execute(a:Step,signal:AbortSignal){
   if(existing?.id){
    const targetOrigin=site(a.url)
    p.tab=existing.id;p.origin=site(existing.url)||targetOrigin;save()
-   if(site(existing.url)===targetOrigin&&existing.status!=='loading'){
+   const normPath=(raw?:string)=>{try{const u=new URL(raw||'');return u.origin+u.pathname.replace(/\/+$/,'')+u.search}catch{return ''}}
+   if(site(existing.url)===targetOrigin&&existing.status!=='loading'&&normPath(existing.url)===normPath(a.url)){
     const ev=await observe({op:'status'},signal)
     ev.tabId=existing.id
     ev.alreadyCompleted=true
@@ -221,8 +222,16 @@ async function execute(a:Step,signal:AbortSignal){
   const transitionMs=await transition(navigating,signal,async()=>{
    if('url'in a)return chrome.tabs.update(navigating,{url:a.url})
    if(a.op==='reload')return chrome.tabs.reload(tab)
-   return a.op==='back'?chrome.tabs.goBack(tab):chrome.tabs.goForward(tab)
-  },'url' in a?a.url:undefined)
+   // Use history.back()/forward() on authorized pages so Chromium's History Manipulation
+   // Intervention does not skip script-initiated workflow entries (e.g. search -> article).
+   // Falls back to chrome.tabs.goBack/goForward if script injection is unavailable.
+   const dir:'back'|'forward'=a.op==='back'?'back':'forward'
+   try{
+    return await chrome.scripting.executeScript({target:{tabId:tab},func:(d:'back'|'forward')=>{d==='back'?history.back():history.forward()},args:[dir]})
+   }catch{
+    return dir==='back'?chrome.tabs.goBack(tab):chrome.tabs.goForward(tab)
+   }
+  },'url' in a?a.url:undefined,(a.op==='back'||a.op==='forward'||(a.op==='navigate'&&t.url!==a.url))?t.url:undefined)
   const dest=await check(p,navigating)
   if(['back','forward'].includes(a.op)&&t.url===dest.url)throw new BrowserActionError('action_verification_failed','History navigation did not change the URL')
   signal.throwIfAborted()
@@ -264,8 +273,11 @@ async function execute(a:Step,signal:AbortSignal){
   if(!target)throw new BrowserActionError('dom_element_not_found','No matching profile control found.')
   await boundary(signal);phase('Executing')
   const clickStep:Step={op:'click',target:a.target}
-  const after=await observe(clickStep,signal,target.id,isAutopilot())
-  after.tabId=tab
+  const navRes=await dispatchNavigationSafe(p,clickStep,run,signal,target.id,isAutopilot(),++generation)
+  await boundary(signal)
+  const after=navRes.evidence
+  if(after.url&&site(after.url)&&site(after.url)!==p.origin){p.origin=site(after.url);save()}
+  s.observed=after;s.title=after.title;after.tabId=tab;after.transitionMs=navRes.transitionMs
   s.result='Selected profile '+target.name+(after.title?' ('+after.title+')':'')
   return
  }
@@ -280,7 +292,10 @@ async function execute(a:Step,signal:AbortSignal){
    const toggle=candidates.find(c=>/^(button|link)$/.test(c.role)&&/\bsearch\b/i.test(c.name))
    if(toggle){
     await boundary(signal);phase('Executing')
-    pre=await observe({op:'click',target:toggle.name},signal,toggle.id,isAutopilot())
+    const toggleRes=await dispatchNavigationSafe(p,{op:'click',target:toggle.name},run,signal,toggle.id,isAutopilot(),++generation)
+    await boundary(signal)
+    pre=toggleRes.evidence
+    s.observed=pre;s.title=pre.title
     candidates=pre.controls
     options=candidates.filter(c=>/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
    }
@@ -302,19 +317,14 @@ async function execute(a:Step,signal:AbortSignal){
    approved=true
   }
   await boundary(signal);phase('Executing')
-  let after:Evidence
-  if(a.op==='click'&&target.link&&target.link!==t.url){
-   const expected=target.link
-   const tMs=await transition(tab,signal,async()=>{
-    try{await dom(p,a,run,signal,target.id,approved)}
-    catch(e){if(!/message channel closed|port closed/i.test(String(e)))throw e}
-   },expected)
-   after=await observe({op:'status'},signal)
-   after.transitionMs=tMs
-  }else{
-   after=await observe(a,signal,target.id,approved)
-  }
+  const navRes=await dispatchNavigationSafe(p,a,run,signal,target.id,approved,++generation)
+  await boundary(signal)
+  const after=navRes.evidence
+  const destOrigin=site(after.url)
+  if(destOrigin&&destOrigin!==p.origin){p.origin=destOrigin;save()}
+  s.observed=after;s.title=after.title
   after.tabId=tab
+  after.transitionMs=navRes.transitionMs
   s.result='Verified '+a.op+' · '+target.name+(after.title?' ('+after.title+')':'')
   if(p.capture==='Change-gated'){
    const next=await digest(after.url+after.controls.map(c=>c.name).join('|'))
@@ -506,6 +516,7 @@ chrome.tabs.onUpdated.addListener((id,d)=>{
  if(!p.armed||id!==p.tab)return
  if(task&&s.provider==='Windows capture'&&(d.url||d.status==='loading'))stop()
  if(d.url&&!allowed(p,id,d.url)){
+  if(s.running&&isAutopilot()&&!site(d.url))return
   if(isAutopilot()){p.origin='';s.observed=undefined;void refreshCurrentTabStatus().then(()=>update());return}
   stop(true);return
  }
@@ -534,12 +545,16 @@ async function handle(m:any){
  switch(m.kind){
   case 'get':
    await refreshCurrentTabStatus()
-   if(p.armed&&p.tab){
+   if(p.armed&&p.tab&&!s.running){
     try{
      const t=await check(p,p.tab)
      s.title=clean(t.title||'')
     }catch{
-     if(isAutopilot()){p.tab=0;p.origin='';save()}
+     if(isAutopilot()){
+      // Only clear p.tab when the tab was actually closed, never during transient navigation loads.
+      try{await chrome.tabs.get(p.tab)}
+      catch{p.tab=0;p.origin='';save()}
+     }
      else stop(true)
     }
    }

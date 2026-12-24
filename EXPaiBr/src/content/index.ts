@@ -391,7 +391,10 @@ async function run(m:any,signal:AbortSignal){
   let sectionText:string|undefined
   let text=''
   const pageTitle=clean(document.title)
-  if(a.op==='title'){
+  if(a.op==='status'){
+   headings=extractHeadings(8)
+   text=pageTitle
+  }else if(a.op==='title'){
    text=pageTitle
   }else if(a.op==='headings'){
    headings=extractHeadings(a.limit)
@@ -430,6 +433,12 @@ async function run(m:any,signal:AbortSignal){
 }
 if(!world.expInstalled){
  world.expInstalled=true
+ window.addEventListener('pageshow',e=>{
+  if(e.persisted){
+   refs.clear()
+   window.dispatchEvent(new Event('exp-route'))
+  }
+ })
  chrome.runtime.onMessage.addListener((m,sender,reply)=>{
   if(sender.id!==chrome.runtime.id)return
   if(m.kind==='route'){window.dispatchEvent(new Event('exp-route'));return}

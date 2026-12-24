@@ -523,3 +523,194 @@ func TestBrowserSessionAuthSyncAndDisconnect(t *testing.T) {
 		t.Fatalf("expected disconnected & unauthorized: conn=%t auth=%t mode=%q", conn, auth, mode)
 	}
 }
+
+func TestSearchIntentParsingExcludesFollowupInstructions(t *testing.T) {
+	cfg := defaultVisualAIConfig()
+	cases := []struct {
+		prompt      string
+		wantSite    string
+		wantQuery   string
+		wantShow    bool
+		wantSection string
+	}{
+		{
+			prompt:      "Open Wikipedia, search for artificial intelligence, open the article and find the history section.",
+			wantSite:    "https://en.wikipedia.org/",
+			wantQuery:   "artificial intelligence",
+			wantShow:    true,
+			wantSection: "history",
+		},
+		{
+			prompt:      "Open Wikipedia search for artificial intelligence open the article and find the history section",
+			wantSite:    "https://en.wikipedia.org/",
+			wantQuery:   "artificial intelligence",
+			wantShow:    true,
+			wantSection: "history",
+		},
+		{
+			prompt:      "Open Netflix, select my AMIYA profile, search for Breaking Bad and open the show's page.",
+			wantSite:    "https://www.netflix.com/",
+			wantQuery:   "Breaking Bad",
+			wantShow:    true,
+			wantSection: "",
+		},
+		{
+			prompt:      "Open Wikipedia, search for artificial intelligence, find the glossary and explain the first section.",
+			wantSite:    "https://en.wikipedia.org/",
+			wantQuery:   "artificial intelligence",
+			wantShow:    false,
+			wantSection: "glossary",
+		},
+	}
+	for _, tc := range cases {
+		c := classifyTask(tc.prompt, cfg)
+		if c.Kind != taskKindComplexBrowser || c.TargetSite != tc.wantSite || c.SearchQuery != tc.wantQuery || c.WantsShowPage != tc.wantShow || !strings.EqualFold(c.TargetSection, tc.wantSection) {
+			t.Fatalf("%q => got site=%q query=%q show=%t section=%q; want site=%q query=%q show=%t section=%q",
+				tc.prompt, c.TargetSite, c.SearchQuery, c.WantsShowPage, c.TargetSection,
+				tc.wantSite, tc.wantQuery, tc.wantShow, tc.wantSection)
+		}
+		if c.ClickTarget != "" {
+			t.Fatalf("%q unexpectedly set ClickTarget=%q", tc.prompt, c.ClickTarget)
+		}
+	}
+}
+
+func TestWikipediaMultiStepArticleAndHistorySectionWorkflow(t *testing.T) {
+	obj := "Open Wikipedia, search for artificial intelligence, open the article and find the history section."
+
+	t.Run("search_results_open_article_then_history", func(t *testing.T) {
+		var ops []string
+		var clickedTarget string
+		b := newBridge(testToken, testAPIToken, nil)
+		b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+			ops = append(ops, cmd.Operation)
+			switch cmd.Operation {
+			case "list_tabs":
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"execution_backend": "expaibr_dom",
+					"tabs":              []map[string]any{{"id": 5, "title": "Wikipedia", "origin": "https://en.wikipedia.org", "active": true}},
+				})}, true, nil
+			case "search":
+				if cmd.Query != "artificial intelligence" {
+					t.Errorf("malformed search query: %q", cmd.Query)
+				}
+				return commandReply{OK: true, Message: "Verified search", Data: mustMarshal(map[string]any{
+					"execution_backend": "expaibr_dom",
+					"page_title":        "artificial intelligence - Search results - Wikipedia",
+					"page_url":          "https://en.wikipedia.org/w/index.php?search=artificial+intelligence",
+					"elements": []map[string]any{
+						{"name": "Artificial intelligence", "role": "link", "enabled": true},
+						{"name": "Artificial intelligence in fiction", "role": "link", "enabled": true},
+					},
+				})}, true, nil
+			case "click_element":
+				clickedTarget = cmd.Target
+				return commandReply{OK: true, Message: "Opened article", Data: mustMarshal(map[string]any{
+					"execution_backend": "expaibr_dom",
+					"page_title":        "Artificial intelligence - Wikipedia",
+					"page_url":          "https://en.wikipedia.org/wiki/Artificial_intelligence",
+				})}, true, nil
+			case "find_section":
+				if !strings.EqualFold(cmd.Target, "history") {
+					t.Errorf("expected history section, got %q", cmd.Target)
+				}
+				return commandReply{OK: true, Message: "Found History", Data: mustMarshal(map[string]any{
+					"execution_backend": "expaibr_dom",
+					"section_text":      "History\nFounded as an academic discipline in 1956.",
+				})}, true, nil
+			}
+			return commandReply{OK: true}, true, nil
+		}
+		task, _, _ := b.visualTasks.create("owner", testDeviceID, "wiki-1", obj, time.Now())
+		b.runVisualTask(task)
+		st := task.snapshot()
+		if st.Status != "completed" || clickedTarget != "Artificial intelligence" || !strings.Contains(st.Reply, "1956") || st.TokenUsage.TotalTokens != 0 {
+			t.Fatalf("unexpected wiki result: status=%q clicked=%q reply=%q ops=%v err=%q", st.Status, clickedTarget, st.Reply, ops, st.Error)
+		}
+	})
+
+	t.Run("direct_redirect_skips_redundant_click", func(t *testing.T) {
+		var clicked atomic.Bool
+		b := newBridge(testToken, testAPIToken, nil)
+		b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+			switch cmd.Operation {
+			case "list_tabs":
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"tabs": []map[string]any{{"id": 5, "title": "Wikipedia", "origin": "https://en.wikipedia.org", "active": true}},
+				})}, true, nil
+			case "search":
+				return commandReply{OK: true, Message: "Redirected to article", Data: mustMarshal(map[string]any{
+					"page_title": "Artificial intelligence - Wikipedia",
+					"page_url":   "https://en.wikipedia.org/wiki/Artificial_intelligence",
+					"headings":   []map[string]any{{"level": 1, "text": "Artificial intelligence"}},
+				})}, true, nil
+			case "click_element":
+				clicked.Store(true)
+			case "find_section":
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{"section_text": "History\n1956 conference."})}, true, nil
+			}
+			return commandReply{OK: true}, true, nil
+		}
+		task, _, _ := b.visualTasks.create("owner", testDeviceID, "wiki-2", obj, time.Now())
+		b.runVisualTask(task)
+		st := task.snapshot()
+		if st.Status != "completed" || clicked.Load() || !strings.Contains(st.Reply, "1956") {
+			t.Fatalf("expected direct redirect completion without redundant click: status=%q clicked=%t reply=%q", st.Status, clicked.Load(), st.Reply)
+		}
+	})
+
+	t.Run("must_not_complete_on_search_results_page_without_matching_link", func(t *testing.T) {
+		b := newBridge(testToken, testAPIToken, nil)
+		b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+			switch cmd.Operation {
+			case "list_tabs":
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"tabs": []map[string]any{{"id": 5, "title": "Wikipedia", "origin": "https://en.wikipedia.org", "active": true}},
+				})}, true, nil
+			case "search":
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"page_title": "artificial intelligence - Search results - Wikipedia",
+					"page_url":   "https://en.wikipedia.org/w/index.php?search=artificial+intelligence",
+					"elements":   []map[string]any{{"name": "Unrelated Help", "role": "link", "enabled": true}},
+				})}, true, nil
+			}
+			return commandReply{OK: true}, true, nil
+		}
+		task, _, _ := b.visualTasks.create("owner", testDeviceID, "wiki-3", obj, time.Now())
+		b.runVisualTask(task)
+		st := task.snapshot()
+		if st.Status != "partially_completed" || st.TerminationReason != "dom_element_not_found" {
+			t.Fatalf("must fail partially on search results without match: %+v", st)
+		}
+	})
+
+	t.Run("must_not_complete_if_click_remains_on_search_results", func(t *testing.T) {
+		b := newBridge(testToken, testAPIToken, nil)
+		b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+			switch cmd.Operation {
+			case "list_tabs":
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"tabs": []map[string]any{{"id": 5, "title": "Wikipedia", "origin": "https://en.wikipedia.org", "active": true}},
+				})}, true, nil
+			case "search":
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"page_title": "artificial intelligence - Search results - Wikipedia",
+					"page_url":   "https://en.wikipedia.org/w/index.php?search=artificial+intelligence",
+					"elements":   []map[string]any{{"name": "Artificial intelligence", "role": "link", "enabled": true}},
+				})}, true, nil
+			case "click_element":
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"page_title": "artificial intelligence - Search results - Wikipedia",
+					"page_url":   "https://en.wikipedia.org/w/index.php?search=artificial+intelligence",
+				})}, true, nil
+			}
+			return commandReply{OK: true}, true, nil
+		}
+		task, _, _ := b.visualTasks.create("owner", testDeviceID, "wiki-4", obj, time.Now())
+		b.runVisualTask(task)
+		st := task.snapshot()
+		if st.Status != "partially_completed" || st.TerminationReason != "action_verification_failed" {
+			t.Fatalf("must not claim completion while stuck on search results: %+v", st)
+		}
+	})
+}

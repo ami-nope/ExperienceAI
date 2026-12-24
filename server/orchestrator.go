@@ -108,15 +108,13 @@ func compileExecutionPlan(objective string, c taskClassification, primaryProvide
 	switch c.Kind {
 	case taskKindComplexBrowser:
 		plan.Complexity = "multi_step_browser"
-		searchMatch := searchQueryPattern.FindStringSubmatch(objective)
-		searchQuery := ""
-		if len(searchMatch) == 2 {
-			searchQuery = strings.TrimSpace(searchMatch[1])
+		searchQuery := firstNonEmpty(c.SearchQuery, extractSearchQuery(objective))
+		targetSection := c.TargetSection
+		if targetSection == "" && c.WantsGlossary {
+			targetSection = "glossary"
 		}
-		lowerObj := strings.ToLower(objective)
-		wantsGlossary := strings.Contains(lowerObj, "glossary")
-		wantsShowPage := strings.Contains(lowerObj, "show's page") || strings.Contains(lowerObj, "open the show")
-		if searchQuery == "" && !wantsGlossary && !wantsShowPage {
+		wantsShowPage := c.WantsShowPage || browserShowPattern.MatchString(objective)
+		if searchQuery == "" && targetSection == "" && !wantsShowPage {
 			navGoal := "Navigate to the requested site when required"
 			if c.TargetSite != "" {
 				navGoal = "Navigate to " + c.TargetSite
@@ -164,11 +162,11 @@ func compileExecutionPlan(objective string, c taskClassification, primaryProvide
 			)
 			prev = "select_result"
 		}
-		if wantsGlossary {
+		if targetSection != "" {
 			plan.Steps = append(plan.Steps,
-				step("find_glossary", "Locate the Glossary section on the page", "semantic_browser", []string{"browser_dom_action"}, []string{prev}, "after_action", "section_located"),
+				step("find_section", "Locate the "+targetSection+" section on the page", "semantic_browser", []string{"browser_dom_action"}, []string{prev}, "after_action", "section_located"),
 			)
-			prev = "find_glossary"
+			prev = "find_section"
 		}
 		plan.Steps = append(plan.Steps,
 			step("read_and_verify", "Read observed content and verify completion criteria", "semantic_browser", []string{"browser_dom_action"}, []string{prev}, "on_demand", "completion_verified"),
