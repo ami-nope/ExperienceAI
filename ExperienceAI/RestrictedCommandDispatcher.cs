@@ -107,6 +107,12 @@ public sealed class RemoteCommand
     [JsonPropertyName("element_id")]
     public string? ElementId { get; set; }
 
+    [JsonPropertyName("expected_label")]
+    public string? ExpectedLabel { get; set; }
+
+    [JsonPropertyName("capture_id")]
+    public string? CaptureId { get; set; }
+
     [JsonPropertyName("observation_id")]
     public string? ObservationId { get; set; }
 
@@ -301,8 +307,27 @@ public sealed class RestrictedCommandDispatcher
                 }
                 catch (OperationCanceledException)
                 {
-                    return new CommandReply(command.Id, false, "Visual action cancelled.");
+                    return new CommandReply(command.Id, false, "Visual action cancelled.", ErrorCode: "task_cancelled");
                 }
+            case "browser_dom_action" or "calculator_action" or "calculator_read_display" when command.TaskId is { Length: > 0 } taskId:
+            {
+                if (!_visualGate.TryGetTaskToken(taskId, out var taskToken))
+                    return new CommandReply(command.Id, false, "Visual task not locally enabled.", ErrorCode: "task_cancelled");
+                using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, taskToken);
+                try
+                {
+                    var pauseToken = await _visualGate.WaitForActionTokenAsync(taskId, lifetime.Token);
+                    using var action = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, pauseToken);
+                    action.Token.ThrowIfCancellationRequested();
+                    var result = await DispatchNativeAsync(command, action.Token);
+                    action.Token.ThrowIfCancellationRequested();
+                    return result;
+                }
+                catch (OperationCanceledException)
+                {
+                    return new CommandReply(command.Id, false, "Visual task stopped.", ErrorCode: "task_cancelled");
+                }
+            }
             default:
                 return await DispatchNativeAsync(command, cancellationToken);
         }

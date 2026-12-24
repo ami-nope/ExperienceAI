@@ -64,6 +64,7 @@ type visualTaskAction struct {
 }
 
 type visualTaskStatus struct {
+	Metrics           hybridMetrics                `json:"execution"`
 	TaskID            string                       `json:"task_id"`
 	Status            string                       `json:"status"`
 	Provider          string                       `json:"provider,omitempty"`
@@ -179,6 +180,7 @@ func (machine *visualExecutionMachine) transition(next visualExecutionState, act
 }
 
 type visualTask struct {
+	planningUsage  tokenUsage
 	mu             sync.RWMutex
 	status         visualTaskStatus
 	ctx            context.Context
@@ -478,21 +480,6 @@ func (task *visualTask) setCheckpoint(cp *taskCheckpoint, now time.Time) {
 	copied.RemainingSteps = append([]string(nil), cp.RemainingSteps...)
 	copied.FailedActions = append([]string(nil), cp.FailedActions...)
 	task.status.Checkpoint = &copied
-	if task.status.Plan != nil {
-		for i := range task.status.Plan.Steps {
-			step := &task.status.Plan.Steps[i]
-			step.Status = "pending"
-			for _, done := range cp.CompletedSteps {
-				if strings.Contains(strings.ToLower(done), strings.ToLower(step.ID)) {
-					step.Status = "verified"
-					break
-				}
-			}
-			if step.Status != "verified" && len(cp.FailedActions) > 0 && step.ID == "execute" {
-				step.Status = "recovery_required"
-			}
-		}
-	}
 	task.status.UpdatedAt = now
 }
 
@@ -523,7 +510,7 @@ func (task *visualTask) addCostINR(cost float64, now time.Time) {
 func (task *visualTask) pause(now time.Time) {
 	task.mu.Lock()
 	defer task.mu.Unlock()
-	if task.status.Status == "completed" || task.status.Status == "failed" || task.status.Status == "cancelled" {
+	if task.status.FinishedAt != nil || task.status.Status == "cancelling" {
 		return
 	}
 	if !task.paused {
@@ -538,7 +525,7 @@ func (task *visualTask) pause(now time.Time) {
 func (task *visualTask) resume(now time.Time) {
 	task.mu.Lock()
 	defer task.mu.Unlock()
-	if task.paused {
+	if task.paused && task.status.FinishedAt == nil && task.status.Status != "cancelling" {
 		task.paused = false
 		if task.resumeCh != nil {
 			close(task.resumeCh)
@@ -605,18 +592,17 @@ func (task *visualTask) finish(
 	task.status.TerminationReason = terminationReason
 	task.status.Model = model
 	task.status.TokenUsage = usage
-	if task.status.Plan != nil {
-		if status == "completed" {
-			for i := range task.status.Plan.Steps {
-				task.status.Plan.Steps[i].Status = "verified"
+	task.status.Metrics.FPS = 0
+	if task.status.Plan != nil && status != "completed" {
+		for i := range task.status.Plan.Steps {
+			step := &task.status.Plan.Steps[i]
+			if step.Status == "verified" {
+				continue
 			}
-		} else {
-			for i := range task.status.Plan.Steps {
-				if task.status.Plan.Steps[i].Status == "pending" {
-					task.status.Plan.Steps[i].Status = status
-					break
-				}
+			if step.Status == "pending" || step.Status == "running" {
+				step.Status = status
 			}
+			break
 		}
 	}
 	task.status.UpdatedAt = now
@@ -627,8 +613,8 @@ func (task *visualTask) finish(
 
 func (task *visualTask) requestCancel(now time.Time) bool {
 	task.mu.Lock()
-	notifyAgent := task.status.Status == "running" && !task.cancelNotified
-	if task.status.Status == "queued" || task.status.Status == "running" {
+	notifyAgent := (task.status.Status == "running" || task.paused) && !task.cancelNotified
+	if task.status.Status == "queued" || task.status.Status == "running" || task.paused {
 		task.status.Status = "cancelling"
 		task.status.Progress = "Cancellation requested."
 		task.status.UpdatedAt = now
@@ -670,7 +656,7 @@ func (b *bridge) startVisualTask(response http.ResponseWriter, request *http.Req
 	}
 	response.Header().Set("Cache-Control", "no-store")
 	if b.ai == nil || b.ai.apiKey == "" {
-		if b.terra == nil || !b.visualAICfg.terraEnabled() {
+		if b.terra == nil || (!b.visualAICfg.terraEnabled() && !b.visualAICfg.azureConfigured()) {
 			writeAPIError(response, http.StatusServiceUnavailable, "No visual AI provider is configured")
 			return
 		}
@@ -854,6 +840,12 @@ func visualTaskTerminationReason(task *visualTask, status string, cause error) s
 }
 
 func sanitizeVisualTaskFailure(cause error) string {
+	if errors.Is(cause, errMissingEvidence) {
+		return "Fresh observations did not verify the requested result."
+	}
+	if errors.Is(cause, errInvalidDecision) || errors.Is(cause, errUncertain) {
+		return "No reliable control selection was available."
+	}
 	if cause == nil {
 		return ""
 	}
@@ -1126,6 +1118,7 @@ type visualTokenBudget struct {
 	inputUsed      int
 	totalUsed      int
 	requests       int
+	reservedOutput int
 }
 
 func (budget *visualTokenBudget) reserve(estimatedInputTokens, outputReserve int) error {
@@ -1138,6 +1131,7 @@ func (budget *visualTokenBudget) reserve(estimatedInputTokens, outputReserve int
 	if budget.totalUsed+estimatedInputTokens+outputReserve > budget.maxTotalTokens {
 		return errVisualTotalTokenBudget
 	}
+	budget.reservedOutput = outputReserve
 	budget.requests++
 	budget.inputUsed += estimatedInputTokens
 	budget.totalUsed += estimatedInputTokens + outputReserve
@@ -1153,7 +1147,7 @@ func (budget *visualTokenBudget) reconcile(estimatedInputTokens int, usage token
 	if actualTotal <= 0 {
 		actualTotal = usage.PromptTokens + usage.CandidateTokens + usage.ThoughtsTokens
 	}
-	budget.totalUsed += actualTotal - estimatedInputTokens - maxGeminiOutputTokens
+	budget.totalUsed += actualTotal - estimatedInputTokens - budget.reservedOutput
 	if budget.inputUsed < 0 {
 		budget.inputUsed = 0
 	}
@@ -1649,7 +1643,8 @@ func (c *geminiClient) runVisualTask(
 	toolCalls := 0
 	screenshots := 0
 	activeModel := c.model
-	visualTools := filterGeminiVisualTools(nativeVisualTools(), visualToolAllowlist(objective))
+	denied := visualToolAllowlist(objective, classifyTask(objective, defaultVisualAIConfig()).ExecutionMode)
+	visualTools := filterGeminiVisualTools(nativeVisualTools(), denied)
 	budget := visualTokenBudget{
 		maxInputTokens: maxInputTokens,
 		maxTotalTokens: maxTotalTokens,
@@ -1767,6 +1762,9 @@ func (c *geminiClient) runVisualTask(
 			return run, err
 		}
 		if len(calls) == 0 {
+			if (requiresFrame(objective) || denied["list_accessible_elements"]) && latestScreenshot == nil {
+				return run, errMissingEvidence
+			}
 			if pendingCoordinateRecovery {
 				recordVisualInferenceDiagnostics(recordInference, requestDiagnostics, nil)
 				return run, errors.New("visual task did not recover from the rejected coordinate prediction")
@@ -1774,6 +1772,12 @@ func (c *geminiClient) runVisualTask(
 			recordVisualInferenceDiagnostics(recordInference, requestDiagnostics, nil)
 			reply := redactThoughtSignatures(visibleText(modelContent), contents)
 			run.reply = redactSensitiveText(reply)
+			if denied["capture_screen"] && !hasAccessibleElementScan {
+				return run, errMissingEvidence
+			}
+			if requiresFrame(objective) && !validEvidence(objective, run.reply) {
+				return run, errMissingEvidence
+			}
 			if strings.TrimSpace(run.reply) == "" {
 				return run, errors.New("Gemini did not return a user-visible task summary")
 			}
@@ -1792,6 +1796,9 @@ func (c *geminiClient) runVisualTask(
 			var outcome toolOutcome
 			var image *geminiContent
 			screenshotForTool := latestScreenshot
+			if denied[call.Name] {
+				return run, errors.New("execution method prohibited")
+			}
 			switch {
 			case index > 0:
 				outcome = rejectedToolOutcome(call, "one_tool_per_observation", "Use one visual tool at a time and observe its result before acting again.")
@@ -1799,6 +1806,9 @@ func (c *geminiClient) runVisualTask(
 				outcome = rejectedToolOutcome(call, "visual_action_limit", "The configured visual tool-call limit was reached.")
 			default:
 				requested, err := visualCommandForFunction(call, taskID)
+				if err == nil && !allowResolvedCommand(&requested, denied) {
+					return run, errors.New("execution method prohibited")
+				}
 				if err != nil {
 					outcome = rejectedToolOutcome(call, "invalid_visual_tool_call", err.Error())
 				} else {
@@ -2428,6 +2438,25 @@ func nativeVisualTools() []geminiToolSet {
 }
 
 func visualToolAllowlist(objective string, modes ...string) map[string]bool {
+	denied := baseVisualRestrictions(objective, modes...)
+	if denied == nil {
+		denied = map[string]bool{}
+	}
+	if noKeys.MatchString(objective) {
+		denied["press_key"] = true
+		denied["type_text"] = true
+	}
+	if noPointer.MatchString(objective) {
+		for _, key := range []string{"click_at", "double_click_at", "right_click_at", "scroll_at", "drag_between"} {
+			denied[key] = true
+		}
+	}
+	if noArithmetic.MatchString(objective) {
+		denied["calculator_action"] = true
+	}
+	return denied
+}
+func baseVisualRestrictions(objective string, modes ...string) map[string]bool {
 	mode := ""
 	if len(modes) > 0 {
 		mode = modes[0]
@@ -2435,8 +2464,15 @@ func visualToolAllowlist(objective string, modes ...string) map[string]bool {
 	lower := strings.ToLower(objective)
 	calculatorTask := strings.Contains(lower, "calculator") || strings.Contains(lower, "calculate")
 	browserTask := strings.Contains(lower, "browser") || strings.Contains(lower, "website") ||
-		strings.Contains(lower, "webpage") || strings.Contains(lower, "chrome") || strings.Contains(lower, "edge")
+		strings.Contains(lower, "page") || strings.Contains(lower, "chrome") || strings.Contains(lower, "edge")
 
+	if mode == "" {
+		if noSemantic.MatchString(objective) {
+			mode = "visual_only"
+		} else if noVisual.MatchString(objective) {
+			mode = "semantic"
+		}
+	}
 	if mode == "visual_only" {
 		denied := map[string]bool{
 			"calculator_action":            true,
@@ -2444,6 +2480,11 @@ func visualToolAllowlist(objective string, modes ...string) map[string]bool {
 			"activate_accessible_control":  true,
 			"activate_accessible_sequence": true,
 			"list_accessible_elements":     true,
+		}
+		if negativeAction.MatchString(objective) || requiresFrame(objective) && !actionVerb.MatchString(objective) {
+			for _, k := range []string{"click_at", "right_click_at", "double_click_at", "scroll_at", "drag_between", "type_text", "press_key", "close_window", "minimize_window", "maximize_window"} {
+				denied[k] = true
+			}
 		}
 		if calculatorTask && !browserTask {
 			denied["drag_between"] = true
@@ -2457,7 +2498,7 @@ func visualToolAllowlist(objective string, modes ...string) map[string]bool {
 		return denied
 	}
 	if mode == "semantic" {
-		denied := map[string]bool{"calculator_action": true}
+		denied := map[string]bool{"calculator_action": true, "capture_screen": true, "click_at": true, "double_click_at": true, "right_click_at": true, "scroll_at": true, "drag_between": true, "type_text": true, "press_key": true, "browser_dom_action": true}
 		if calculatorTask && !browserTask {
 			denied["browser_dom_action"] = true
 			denied["drag_between"] = true
@@ -2752,6 +2793,12 @@ func validScreenshotPoint(x, y int) bool {
 func validCoordinatePrediction(x, y int) bool { return x >= 0 && y >= 0 && x < 32768 && y < 32768 }
 
 func validVisualTaskCommand(requested command) bool {
+	if requested.CaptureID != "" && (len(requested.CaptureID) > 128 || requested.Command != "visual_action" || !isPointerVisualAction(requested.Action)) {
+		return false
+	}
+	if requested.ExpectedLabel != "" && (requested.CaptureID == "" || requested.Action != "click" || !buttonLabel.MatchString(requested.ExpectedLabel)) {
+		return false
+	}
 	if requested.Command != "visual_action" || requested.Action != "activate_accessible_control" {
 		if requested.AutomationID != "" || requested.ElementID != "" || requested.ObservationID != "" || requested.Interaction != "" {
 			return false
@@ -3116,7 +3163,7 @@ func executeVisualFunctionCall(
 			outcome.action.Outcome = "unknown"
 			return outcome, nil, errors.New("desktop action result is unknown; stopped without retry")
 		}
-		if reply.ErrorCode == "task_cancelled" || strings.Contains(reply.Message, "not locally enabled") {
+		if reply.ErrorCode == "local_authorization_required" || reply.ErrorCode == "task_cancelled" || strings.Contains(reply.Message, "not locally enabled") {
 			return outcome, nil, errVisualAuthorizationLost
 		}
 		switch reply.ErrorCode {
@@ -3310,6 +3357,7 @@ func executeVisualFunctionCallObserved(
 	if !valid {
 		return coordinateRejectionOutcome(call, requested, screenshot, "invalid_coordinates_pre_dispatch", "No input was sent. Coordinates must be inside the current screenshot dimensions."), nil, nil
 	}
+	requested.CaptureID = screenshot.CaptureID
 	outcome, image, err := executeVisualFunctionCall(ctx, deviceID, call, requested, execute)
 	if isCoordinatePreDispatchFailure(outcome) && screenshot != nil {
 		addVisualScreenshotMetadata(outcome.result, screenshot)
@@ -3357,7 +3405,7 @@ func acquireFreshVisualObservation(
 	execute visualCommandExecutor,
 	previous *visualScreenshotDiagnostic,
 ) (*visualScreenshotDiagnostic, *geminiContent, error) {
-	requested := command{Command: "capture_screen", TaskID: taskID, Action: "desktop"}
+	requested := command{Command: "capture_screen", TaskID: taskID, Action: ""}
 	args := map[string]json.RawMessage{"target": json.RawMessage(`"desktop"`)}
 	if previous != nil && strings.TrimSpace(previous.WindowTitle) != "" {
 		requested.Action = "window"
@@ -3366,6 +3414,7 @@ func acquireFreshVisualObservation(
 		args["window_title"], _ = json.Marshal(previous.WindowTitle)
 	}
 	call := geminiFunctionCall{ID: "local_observation", Name: "capture_screen", Args: args}
+
 	outcome, image, err := executeVisualFunctionCall(ctx, deviceID, call, requested, execute)
 	if err != nil {
 		return nil, nil, err

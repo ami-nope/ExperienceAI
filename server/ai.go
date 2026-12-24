@@ -213,6 +213,7 @@ type chatAction struct {
 }
 
 type chatResponse struct {
+	TaskID           string            `json:"task_id,omitempty"`
 	Reply            string            `json:"reply"`
 	Actions          []chatAction      `json:"actions"`
 	SessionID        string            `json:"session_id"`

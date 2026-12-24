@@ -25,6 +25,13 @@ const (
 )
 
 var (
+	noKeys                = regexp.MustCompile(`(?i)\b(?:do not|don['\x{2019}]?t|never|avoid|without|no|must not)\s+(?:(?:use|using|the|any)\s+)*(?:keyboard|keys?|hotkeys?|shortcuts?|typing|type text)\b`)
+	noPointer             = regexp.MustCompile(`(?i)\b(?:do not|don['\x{2019}]?t|never|avoid|without|no|must not)\s+(?:(?:use|using|the|any|physical)\s+)*(?:mouse|pointer|clicks?|clicking)\b`)
+	noArithmetic          = regexp.MustCompile(`(?i)\b(?:do not|don['\x{2019}]?t|never|avoid|without|no|must not)\s+(?:(?:use|using|the|any)\s+)*(?:native arithmetic|calculator_action|native calculator|native calculation)\b`)
+	liveRead              = regexp.MustCompile(`(?i)\b(?:read|tell|check|verify|report|what|value|number|inspect|confirm|find|identify|describe)\b`)
+	noSemantic            = regexp.MustCompile(`(?i)\b(?:do not|don['\x{2019}]?t|never|avoid|without|no|must not|cannot|forbid)\b[^.;\n]{0,65}?\b(?:ui[- ]?automation|uia|accessibility|accessible controls?|semantic(?: controls?)?|element ids?)\b`)
+	noVisual              = regexp.MustCompile(`(?i)\b(?:do not|don['\x{2019}]?t|never|avoid|without|no|must not)\b(?:\s+(?:use|using|take|taking|any|the|a))*\s+(?:screenshots?|screen capture|visual grounding|pixel coordinates?)\b`)
+	screenshotQuery       = regexp.MustCompile(`(?i)\bscreenshots?\b`)
 	calculatorReadPattern = regexp.MustCompile(`(?i)^\s*(?:read\s+(?:the\s+)?calculator|tell\s+me\s+(?:the\s+)?number\s+displayed\s+in\s+(?:the\s+)?calculator|observe\s+(?:the\s+)?calculator(?:\s+without\s+clicking\s+anything)?)\s*[.!?]*\s*$`)
 	visualOnlyPattern     = regexp.MustCompile(`(?i)\b(visual[- ]only|pure\s+visual|screenshots?\s+only|using\s+screenshots?|without\s+native\s+arithmetic|visual\s+diagnostic)\b`)
 	semanticOnlyPattern   = regexp.MustCompile(`(?i)\b(semantic\s+(?:controls?|interaction|calculator|mode|workflow|execution|task|steps?|grounding|elements?)|accessible\s+controls?|ui\s+automation|uia|element[_\s-]?ids?|select\s+the\s+actual\s+.+\s+controls?)\b`)
@@ -132,7 +139,7 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 	if visualDeadline > maxVisualTaskTimeout {
 		visualDeadline = maxVisualTaskTimeout
 	}
-	if visualOnlyPattern.MatchString(trimmed) {
+	if noSemantic.MatchString(trimmed) || noArithmetic.MatchString(trimmed) && !semanticOnlyPattern.MatchString(trimmed) && !noVisual.MatchString(trimmed) || (!noVisual.MatchString(trimmed) && (visualOnlyPattern.MatchString(trimmed) || screenshotQuery.MatchString(trimmed) && liveRead.MatchString(trimmed))) {
 		app, _ := inferVisualTargetApp(trimmed)
 		return taskClassification{
 			Kind:               taskKindVisualAutopilot,
@@ -142,7 +149,7 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 			CompletionCriteria: "Verify the final requested UI state from screenshots without native arithmetic.",
 		}
 	}
-	if semanticOnlyPattern.MatchString(trimmed) {
+	if noVisual.MatchString(trimmed) || semanticOnlyPattern.MatchString(trimmed) {
 		app, _ := inferVisualTargetApp(trimmed)
 		return taskClassification{
 			Kind:               taskKindVisualAutopilot,
@@ -153,6 +160,11 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 		}
 	}
 
+	if labels := controlList(trimmed); len(labels) > 0 {
+		if app, _ := inferVisualTargetApp(trimmed); app != "" {
+			return taskClassification{Kind: taskKindVisualAutopilot, ExecutionMode: "semantic", TargetApp: app, Deadline: visualDeadline, CompletionCriteria: "Verify requested controls and fresh display"}
+		}
+	}
 	// 2. Explicit Calculator arithmetic (0 AI calls, verified display result).
 	if calculatorReadPattern.MatchString(trimmed) {
 		return taskClassification{Kind: taskKindNativeCommand,

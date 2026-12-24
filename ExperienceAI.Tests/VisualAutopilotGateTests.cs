@@ -7,6 +7,21 @@ namespace ExperienceAI.Tests;
 
 public sealed class VisualAutopilotGateTests
 {
+    [Theory]
+    [InlineData("browser_dom_action")]
+    [InlineData("calculator_action")]
+    [InlineData("calculator_read_display")]
+    public async Task TaskScopedNativeOperationsRequireLocalAuthorization(string capability)
+    {
+        var dispatcher = new RestrictedCommandDispatcher();
+        var reply = await dispatcher.DispatchAsync(new RemoteCommand
+        {
+            Id = "blocked", Command = capability, TaskId = "no-active-session"
+        }, CancellationToken.None);
+        Assert.False(reply.Ok);
+        Assert.Equal("task_cancelled", reply.ErrorCode);
+    }
+
     [Fact]
     public void ForegroundRecoveryUsesBoundedTwoPointFiveSecondDeadline()
     {

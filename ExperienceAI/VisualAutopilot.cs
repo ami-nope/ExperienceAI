@@ -1001,6 +1001,16 @@ public sealed class VisualDesktopController
             return await FocusWindowAsync(command, token).ConfigureAwait(false);
 
         var isPointerAction = command.Action is "click" or "double_click" or "right_click" or "drag" or "scroll";
+        if (isPointerAction && command.CaptureId is not null)
+        {
+            lock (_captureRegions)
+            {
+                if (!_screenCaptures.TryGetValue(command.TaskId!, out var frame) ||
+                    frame.CaptureId != command.CaptureId ||
+                    !frame.Monitors.SequenceEqual(ReadMonitorGeometry()))
+                    return new CommandReply(command.Id, false, "Capture changed before input.", ErrorCode: "stale_observation");
+            }
+        }
         var isDesktopObservation = IsDesktopObservation(command.TaskId!);
         if (requiresObservation && Selected(command.TaskId!) is { } selected && !DesktopWindows.IsForeground(selected))
         {
@@ -1243,7 +1253,8 @@ public sealed class VisualDesktopController
                 else
                     expandCollapse.Collapse();
             }
-            else if (TryClickElementBounds(id, selectedWindow, target, elementName, controlType, automationId, token, out pointerDiag))
+            else if (command.Interaction != "invoke" &&
+                     TryClickElementBounds(id, selectedWindow, target, elementName, controlType, automationId, token, out pointerDiag))
             {
                 interactionUsed = "pointer_click_fallback";
                 activationStarted = true;
@@ -2370,6 +2381,11 @@ public sealed class VisualDesktopController
             throw new InvalidOperationException("The pointer or target changed before the click. A fresh capture is required.");
 
         var liveTarget = GetElementAt(x, y);
+        if (command.ExpectedLabel is { } expected &&
+            (!string.Equals(liveTarget.ControlType, "ControlType.Button", StringComparison.OrdinalIgnoreCase) ||
+             !(string.Equals(liveTarget.Name, expected, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(liveTarget.Name, expected + " by", StringComparison.OrdinalIgnoreCase))))
+            throw new InvalidOperationException("The button changed before input. Capture the target again.");
         if (RequiresApproval(command, liveTarget.Name, liveTarget.ControlType))
             throw new InvalidOperationException("A sensitive control appeared under the cursor before clicking; capture again.");
 

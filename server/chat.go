@@ -96,7 +96,30 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 	}
 
 	intentStarted := time.Now()
-	call, matched := deterministicNativeIntent(body.Message)
+	classified := classifyTask(body.Message, b.visualAICfg)
+	if classified.Kind == taskKindVisualAutopilot || classified.Kind == taskKindComplexBrowser {
+		if len(body.Message) > maxVisualObjectiveBytes {
+			writeAPIError(response, http.StatusBadRequest, "visual objective exceeds 4096 bytes")
+			return
+		}
+		task, created, e := b.visualTasks.create(callerID, body.DeviceID, "chat-"+fingerprintChatRequest(requestID, body.DeviceID, body.SessionID), body.Message, time.Now())
+		if e != nil {
+			writeAPIError(response, http.StatusConflict, "unable to reserve visual task")
+			return
+		}
+		if created {
+			if e = b.visualTasks.enqueue(task, b.runVisualTask); e != nil {
+				b.visualTasks.discard(task)
+				writeAPIError(response, http.StatusTooManyRequests, "visual task queue is full")
+				return
+			}
+		}
+		result := chatResponse{TaskID: task.snapshot().TaskID, Reply: "Queued a visual task for local authorization.", SessionID: body.SessionID, RequestID: requestID, Model: "hybrid-router", Actions: []chatAction{}}
+		b.aiSessions.cacheReply(entry, idempotencyKey, fingerprint, result, time.Now())
+		writeChatResponse(response, result)
+		return
+	}
+	call, matched := classified.NativeCall, classified.HasNativeCall
 	intentParseMS := time.Since(intentStarted).Milliseconds()
 	if matched {
 		started := time.Now()

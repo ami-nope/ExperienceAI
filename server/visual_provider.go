@@ -29,28 +29,32 @@ const (
 var visualModelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,128}$`)
 
 type visualAIConfig struct {
-	azureEnabled            bool
-	azureBaseURL            string
-	azureAPIKey             string
-	azureModel              string
-	azureTimeout            time.Duration
-	primaryProvider         string
-	fallbackProvider        string
-	provider                string
-	baseURL                 string
-	apiKey                  string
-	model                   string
-	reasoningEffort         string
-	useComputerTool         bool
-	storeResponses          bool
-	dailyBudgetINR          float64
-	taskBudgetINR           float64
-	inputCostINRPer1M       float64
-	outputCostINRPer1M      float64
-	cachedInputCostINRPer1M float64
-	requestTimeout          time.Duration
-	taskTimeout             time.Duration
-	extendedTaskTimeout     time.Duration
+	lunaEnabled, decisionsEnabled, escalationEnabled             bool
+	lunaModel, decisionsModel, escalationModel                   string
+	observationFPS                                               int
+	decisionThreshold, usdINR, lunaInput, lunaOutput, lunaCached float64
+	azureEnabled                                                 bool
+	azureBaseURL                                                 string
+	azureAPIKey                                                  string
+	azureModel                                                   string
+	azureTimeout                                                 time.Duration
+	primaryProvider                                              string
+	fallbackProvider                                             string
+	provider                                                     string
+	baseURL                                                      string
+	apiKey                                                       string
+	model                                                        string
+	reasoningEffort                                              string
+	useComputerTool                                              bool
+	storeResponses                                               bool
+	dailyBudgetINR                                               float64
+	taskBudgetINR                                                float64
+	inputCostINRPer1M                                            float64
+	outputCostINRPer1M                                           float64
+	cachedInputCostINRPer1M                                      float64
+	requestTimeout                                               time.Duration
+	taskTimeout                                                  time.Duration
+	extendedTaskTimeout                                          time.Duration
 }
 
 type dashboardConfig struct {
@@ -60,6 +64,8 @@ type dashboardConfig struct {
 
 func defaultVisualAIConfig() visualAIConfig {
 	return visualAIConfig{
+		lunaModel: "openai/gpt-6-luna", decisionsModel: "openai/gpt-6-luna-decisions", escalationModel: defaultVisualAIModel,
+		observationFPS: 1, decisionThreshold: .85, usdINR: 97.46, lunaInput: 9.746, lunaOutput: 48.73, lunaCached: 9.746,
 		azureBaseURL:            defaultAzureAIBaseURL,
 		azureModel:              defaultAzureAIModel,
 		azureTimeout:            30 * time.Second,
@@ -198,6 +204,30 @@ func loadVisualAIConfig(aiTimeout time.Duration) (visualAIConfig, error) {
 	if err != nil {
 		return visualAIConfig{}, err
 	}
+	for key, dest := range map[string]*string{"VISUAL_LUNA_MODEL": &cfg.lunaModel, "VISUAL_DECISIONS_MODEL": &cfg.decisionsModel, "VISUAL_TERRA_MODEL": &cfg.escalationModel} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			if !visualModelNamePattern.MatchString(v) {
+				return cfg, fmt.Errorf("invalid %s", key)
+			}
+			*dest = v
+		}
+	}
+	for key, dest := range map[string]*bool{"VISUAL_LUNA_ENABLED": &cfg.lunaEnabled, "VISUAL_DECISIONS_ENABLED": &cfg.decisionsEnabled, "VISUAL_TERRA_ESCALATION": &cfg.escalationEnabled} {
+		if *dest, err = envBool(key, false); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.observationFPS, err = envBoundedInt("VISUAL_OBSERVATION_FPS", 1, 1, 5); err != nil {
+		return cfg, err
+	}
+	if cfg.decisionThreshold, err = envBoundedFloat("VISUAL_DECISION_THRESHOLD", .85, .5, 1); err != nil {
+		return cfg, err
+	}
+	for key, dest := range map[string]*float64{"VISUAL_USD_INR": &cfg.usdINR, "VISUAL_LUNA_INPUT_INR_PER_1M": &cfg.lunaInput, "VISUAL_LUNA_CACHED_INR_PER_1M": &cfg.lunaCached, "VISUAL_LUNA_OUTPUT_INR_PER_1M": &cfg.lunaOutput} {
+		if *dest, err = envBoundedFloat(key, *dest, .001, 100000); err != nil {
+			return cfg, err
+		}
+	}
 	cfg.taskTimeout = time.Duration(taskSecs) * time.Second
 	extSecs, err := envBoundedInt("VISUAL_EXTENDED_TASK_TIMEOUT_SECONDS", int(maxVisualTaskTimeout.Seconds()), 300, int(maxVisualTaskTimeout.Seconds()))
 	if err != nil {
@@ -211,6 +241,9 @@ func (c visualAIConfig) azureConfigured() bool {
 	return c.azureEnabled && strings.TrimSpace(c.azureAPIKey) != ""
 }
 func (c visualAIConfig) visualPrimary() string {
+	if c.primaryProvider == "gemini" {
+		return "gemini"
+	}
 	if c.azureConfigured() && c.primaryProvider == "azure" {
 		return "azure"
 	}
@@ -255,8 +288,17 @@ func envBoundedFloat(key string, fallback, minVal, maxVal float64) (float64, err
 		return fallback, nil
 	}
 	val, err := strconv.ParseFloat(raw, 64)
-	if err != nil || val < minVal || val > maxVal {
+	if err != nil || val != val || val < minVal || val > maxVal {
 		return 0, fmt.Errorf("%s must be a number from %.2f to %.2f", key, minVal, maxVal)
 	}
 	return val, nil
+}
+
+func (c visualAIConfig) inferencePrice(provider string, u terraUsage) float64 {
+	input, cached, output := c.inputCostINRPer1M, c.cachedInputCostINRPer1M, c.outputCostINRPer1M
+	if provider == "luna" {
+		input, cached, output = c.lunaInput, c.lunaCached, c.lunaOutput
+	}
+	hit := max(0, min(u.InputTokens, u.CachedInputTokens))
+	return (float64(u.InputTokens-hit)*input + float64(hit)*cached + float64(u.OutputTokens)*output) / 1e6
 }

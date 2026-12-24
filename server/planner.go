@@ -73,7 +73,7 @@ func (c *geminiClient) planComplexTask(ctx context.Context, objective string) (e
 		return empty, model, tokenUsage{}, fmt.Errorf("Gemini planner returned an invalid plan: %w", err)
 	}
 	plan := executionPlan{
-		Objective:          truncateUTF8(strings.TrimSpace(objective), 240),
+		Objective:          strings.TrimSpace(objective),
 		CompletionCriteria: "Verify the requested outcome using the returned native capability results and current UI state.",
 		ObservationMode:    "on_demand", Complexity: "gemini_planned", EstimatedCost: "recorded_from_provider_usage",
 		RequiredPermissions: []string{"existing_local_capability_authorization"}, Source: "gemini_structured_plan",
@@ -86,7 +86,7 @@ func (c *geminiClient) planComplexTask(ctx context.Context, objective string) (e
 			provider = "semantic_browser"
 		}
 		plan.Steps = append(plan.Steps, plannedStep{
-			ID: step.ID, Goal: "Execute the validated " + step.Command + " capability.", DependsOn: append([]string(nil), step.DependsOn...),
+			validated: step.validated, Control: step.Command, TargetApp: step.validated.App, Preconditions: []string{"authorized dependencies"}, Postconditions: []string{"validated_reply"}, ID: step.ID, Goal: "Execute the validated " + step.Command + " capability.", DependsOn: append([]string(nil), step.DependsOn...),
 			RequiredCapabilities: []string{capability}, PreferredProvider: provider,
 			Verification: "Require a successful validated native capability result.", Observation: "none",
 			TimeoutSeconds: 30, RetryPolicy: "retry only confirmed pre-dispatch failures; never retry unknown outcomes",
@@ -410,7 +410,7 @@ func (c *geminiClient) planRecovery(
 	}
 	cpBytes, _ := json.Marshal(checkpoint)
 	prompt := fmt.Sprintf("Objective: %s\nCheckpoint: %s\nDiagnostic: %s",
-		truncateUTF8(objective, 400), truncateUTF8(string(cpBytes), 1200), truncateUTF8(diagnostic, 400))
+		objective, truncateUTF8(string(cpBytes), 1200), truncateUTF8(diagnostic, 400))
 	response, model, _, err := c.generateWithToolSetMeasuredLimit(
 		ctx, c.model, []geminiContent{textContent("user", prompt)},
 		false, recoveryPlanningInstruction, nil, 160, nil, nil,
@@ -482,24 +482,15 @@ func (t *planExecutionTracker) MarkPostconditionVerified(postcondition string) b
 	if t == nil || postcondition == "" {
 		return false
 	}
-	updated := false
-	for i := range t.plan.Steps {
-		step := &t.plan.Steps[i]
-		if step.Status == "verified" {
-			continue
-		}
+	if step := t.ActiveStep(); step != nil {
 		for _, pc := range step.Postconditions {
 			if pc == postcondition {
 				step.Status = "verified"
-				updated = true
-				break
+				return true
 			}
 		}
-		if updated {
-			break
-		}
 	}
-	return updated
+	return false
 }
 
 func (t *planExecutionTracker) MarkRecoveryRequired(reason string) {

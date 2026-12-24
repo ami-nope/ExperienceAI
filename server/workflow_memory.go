@@ -32,6 +32,7 @@ type workflowStep struct {
 }
 
 type savedWorkflow struct {
+	Plan             *executionPlan `json:"plan,omitempty"`
 	ID               string         `json:"id"`
 	Name             string         `json:"name"`
 	ObjectivePattern string         `json:"objective_pattern"`
@@ -123,6 +124,8 @@ func sanitizeWorkflowSteps(steps []workflowStep) []workflowStep {
 		case "browser_dom_action":
 			allowed = action == "navigate" || action == "select_profile" || action == "click_element" || action == "wait_transition" ||
 				step.Operation == "navigate" || step.Operation == "select_profile" || step.Operation == "click_element" || step.Operation == "wait_transition"
+		case "named_button":
+			allowed = buttonLabel.MatchString(step.SelectorName) && step.VerifyRule == "fresh_observation"
 		case "visual_action":
 			allowed = action == "focus_window" || action == "activate_accessible_control"
 		}
@@ -188,11 +191,27 @@ func (s *workflowStore) SaveFromRun(objective, targetApp string, steps []workflo
 
 	now := time.Now().UTC()
 	id := workflowIDForPattern(pattern)
+	var template *executionPlan
+	if labels := controlList(objective); len(labels) > 0 && len(labels) == len(sanitized) && redactSensitiveText(objective) == objective {
+		valid := true
+		for i, step := range sanitized {
+			if step.Command != "named_button" || step.SelectorName != labels[i] {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			c := classifyTask(objective, defaultVisualAIConfig())
+			plan := controlPlan(objective, c.TargetApp, labels, c.ExecutionMode == "semantic")
+			template = &plan
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.workflows {
 		if s.workflows[i].ID == id || s.workflows[i].ObjectivePattern == pattern {
+			s.workflows[i].Plan = template
 			s.workflows[i].Steps = sanitized
 			s.workflows[i].TargetApp = truncateUTF8(targetApp, 64)
 			s.workflows[i].SuccessCount++
@@ -205,6 +224,7 @@ func (s *workflowStore) SaveFromRun(objective, targetApp string, steps []workflo
 	}
 
 	wf := savedWorkflow{
+		Plan:             template,
 		ID:               id,
 		Name:             truncateUTF8(strings.TrimSpace(redactSensitiveText(objective)), 80),
 		ObjectivePattern: pattern,
@@ -329,6 +349,11 @@ func (s *workflowStore) Delete(id string) bool {
 
 func cloneWorkflow(wf savedWorkflow) savedWorkflow {
 	copied := wf
+	if wf.Plan != nil {
+		plan := newPlanExecutionTracker(*wf.Plan).Plan()
+		plan.RequiredPermissions = append([]string(nil), wf.Plan.RequiredPermissions...)
+		copied.Plan = &plan
+	}
 	copied.Steps = append([]workflowStep(nil), wf.Steps...)
 	copied.Parameters = append([]string(nil), wf.Parameters...)
 	if wf.LastUsedAt != nil {

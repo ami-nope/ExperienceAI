@@ -539,7 +539,7 @@ func TestComplexBrowserWorkflowRoutesToTerraContinuesAndSavesMemory(t *testing.T
 			return commandReply{OK: true, Message: "ok"}, true, nil
 		case "browser_dom_action":
 			if cmd.Operation == "find_elements" {
-				return commandReply{OK: true, Data: json.RawMessage(`[{"name":"Ami","role":"ControlType.Button"}]`)}, true, nil
+				return commandReply{OK: true, Data: json.RawMessage(`[{"name":"Ami","role":"ControlType.Button","enabled":true}]`)}, true, nil
 			}
 			return commandReply{OK: true, Message: "Completed " + cmd.Operation}, true, nil
 		default:

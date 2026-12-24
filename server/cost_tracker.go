@@ -310,7 +310,7 @@ func (l *costLedger) RecordUsage(rec usageRecord) {
 	}
 	l.data.Models[mKey] = mTotals
 
-	if provider == "aicredits" && cost > 0 {
+	if (provider == "aicredits" || provider == "luna" || provider == "decisions" || provider == "terra") && cost > 0 {
 		l.data.DailySpentINR = math.Round((l.data.DailySpentINR+cost)*1_000_000) / 1_000_000
 		if l.data.BalanceINR != nil {
 			updated := *l.data.BalanceINR - cost

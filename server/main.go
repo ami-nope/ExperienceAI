@@ -201,48 +201,50 @@ func envInt(key string, fallback int) (int, error) {
 }
 
 type command struct {
-	ID           string `json:"id"`
-	Command      string `json:"command"`
-	App          string `json:"app,omitempty"`
-	Operation    string `json:"operation,omitempty"`
-	Browser      string `json:"browser,omitempty"`
-	URL          string `json:"url,omitempty"`
-	Engine       string `json:"engine,omitempty"`
-	Query        string `json:"query,omitempty"`
-	Target       string `json:"target,omitempty"`
-	Value        int    `json:"value"`
-	EndpointID   string `json:"endpoint_id,omitempty"`
-	DisplayIdx   int    `json:"display_index"`
-	Folder       string `json:"folder,omitempty"`
-	Title        string `json:"title,omitempty"`
-	Content      string `json:"content,omitempty"`
-	Format       string `json:"format,omitempty"`
-	TaskID       string `json:"task_id,omitempty"`
-	Objective    string `json:"objective,omitempty"`
-	Progress     string `json:"progress,omitempty"`
-	Action       string `json:"action,omitempty"`
-	X            int    `json:"x,omitempty"`
-	Y            int    `json:"y,omitempty"`
-	ToX          int    `json:"to_x,omitempty"`
-	ToY          int    `json:"to_y,omitempty"`
-	ScrollX      int    `json:"scroll_x,omitempty"`
-	ScrollY      int    `json:"scroll_y,omitempty"`
-	Text         string `json:"text,omitempty"`
-	Key          string `json:"key,omitempty"`
-	WindowTitle  string `json:"window_title,omitempty"`
+	ID            string `json:"id"`
+	Command       string `json:"command"`
+	App           string `json:"app,omitempty"`
+	Operation     string `json:"operation,omitempty"`
+	Browser       string `json:"browser,omitempty"`
+	URL           string `json:"url,omitempty"`
+	Engine        string `json:"engine,omitempty"`
+	Query         string `json:"query,omitempty"`
+	Target        string `json:"target,omitempty"`
+	Value         int    `json:"value"`
+	EndpointID    string `json:"endpoint_id,omitempty"`
+	DisplayIdx    int    `json:"display_index"`
+	Folder        string `json:"folder,omitempty"`
+	Title         string `json:"title,omitempty"`
+	Content       string `json:"content,omitempty"`
+	Format        string `json:"format,omitempty"`
+	TaskID        string `json:"task_id,omitempty"`
+	Objective     string `json:"objective,omitempty"`
+	Progress      string `json:"progress,omitempty"`
+	Action        string `json:"action,omitempty"`
+	X             int    `json:"x,omitempty"`
+	Y             int    `json:"y,omitempty"`
+	ToX           int    `json:"to_x,omitempty"`
+	ToY           int    `json:"to_y,omitempty"`
+	ScrollX       int    `json:"scroll_x,omitempty"`
+	ScrollY       int    `json:"scroll_y,omitempty"`
+	Text          string `json:"text,omitempty"`
+	Key           string `json:"key,omitempty"`
+	WindowTitle   string `json:"window_title,omitempty"`
 	ElementName   string `json:"element_name,omitempty"`
 	ControlType   string `json:"control_type,omitempty"`
 	AutomationID  string `json:"automation_id,omitempty"`
 	ElementID     string `json:"element_id,omitempty"`
+	ExpectedLabel string `json:"expected_label,omitempty"`
+	CaptureID     string `json:"capture_id,omitempty"`
 	ObservationID string `json:"observation_id,omitempty"`
 	Interaction   string `json:"interaction,omitempty"`
 	Annotate      bool   `json:"annotate,omitempty"`
-	Position     string `json:"position,omitempty"`
-	Width        int    `json:"width,omitempty"`
-	Height       int    `json:"height,omitempty"`
-	Direction    string `json:"direction,omitempty"`
-	Shortcut     string `json:"shortcut,omitempty"`
-	Refresh      bool   `json:"refresh,omitempty"`
+	Position      string `json:"position,omitempty"`
+	Width         int    `json:"width,omitempty"`
+	Height        int    `json:"height,omitempty"`
+	Direction     string `json:"direction,omitempty"`
+	Shortcut      string `json:"shortcut,omitempty"`
+	Refresh       bool   `json:"refresh,omitempty"`
 }
 
 type commandReply struct {
@@ -350,6 +352,9 @@ func configuredBridge(cfg config, logger *jsonLineLogger) *bridge {
 	b.visualAICfg = cfg.visualAI
 	if cfg.visualAI.terraEnabled() || cfg.visualAI.azureConfigured() {
 		providerCfg := cfg.visualAI
+		if cfg.visualAI.visualPrimary() != "azure" {
+			providerCfg.azureEnabled = false
+		}
 		if cfg.visualAI.visualPrimary() == "azure" {
 			providerCfg.model = cfg.visualAI.azureModel
 			providerCfg.requestTimeout = cfg.visualAI.azureTimeout

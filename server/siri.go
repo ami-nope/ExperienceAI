@@ -311,8 +311,8 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 	}
 
 	if (classified.Kind == taskKindComplexBrowser || classified.Kind == taskKindVisualAutopilot) &&
-		((b.terra != nil && b.visualAICfg.terraEnabled()) || (b.ai != nil && b.ai.apiKey != "")) {
-		if b.terra != nil && b.visualAICfg.terraEnabled() && b.costLedger != nil {
+		((b.terra != nil && (b.visualAICfg.terraEnabled() || b.visualAICfg.azureConfigured())) || (b.ai != nil && b.ai.apiKey != "")) {
+		if b.terra != nil && b.visualAICfg.visualPrimary() == "aicredits" && b.costLedger != nil && !(classified.ExecutionMode == "semantic" && len(controlList(message)) > 0) {
 			if err := b.costLedger.CanSpendVisual(0); err != nil {
 				msg := "Visual AI budget reached, try later."
 				if errors.Is(err, errVisualCreditsExhausted) {
