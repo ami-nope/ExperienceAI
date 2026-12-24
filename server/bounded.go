@@ -13,16 +13,19 @@ import (
 )
 
 type hybridMetrics struct {
-	Step       string  `json:"step"`
-	Mode       string  `json:"mode"`
-	FPS        int     `json:"fps"`
-	Captured   int     `json:"captured"`
-	Sent       int     `json:"transmitted"`
-	Verified   int     `json:"verified"`
-	Removed    int     `json:"context_items_removed"`
-	Confidence float64 `json:"confidence,omitempty"`
-	Fallback   string  `json:"fallback,omitempty"`
-	Evidence   string  `json:"evidence,omitempty"`
+	DecisionReason   string  `json:"decision_reason,omitempty"`
+	DecisionRequests int     `json:"decision_requests"`
+	Deduplicated     int     `json:"inventories_deduplicated"`
+	Step             string  `json:"step"`
+	Mode             string  `json:"mode"`
+	FPS              int     `json:"fps"`
+	Captured         int     `json:"captured"`
+	Sent             int     `json:"transmitted"`
+	Verified         int     `json:"verified"`
+	Removed          int     `json:"context_items_removed"`
+	Confidence       float64 `json:"confidence,omitempty"`
+	Fallback         string  `json:"fallback,omitempty"`
+	Evidence         string  `json:"evidence,omitempty"`
 }
 
 func (t *visualTask) metrics(update func(*hybridMetrics)) {
@@ -42,8 +45,9 @@ func requiresFrame(s string) bool {
 	return !noVisual.MatchString(s) && (screenshotQuery.MatchString(s) || readFrame.MatchString(s))
 }
 
-var buttonList = regexp.MustCompile(`(?i)\b(?:click|press|activate)\s+(?:the buttons?\s+)?([a-z0-9 ,_-]+)`)
-var separator = regexp.MustCompile(`(?i)\s*(?:,\s*(?:and\s+|then\s+)?|\s+and\s+|\s+then\s+)\s*(?:(?:click|press|activate)\s+)?`)
+var buttonList = regexp.MustCompile(`(?i)\b(?:click|press|activate|select|tap)\s+(?:the\s+)?(?:buttons?\s*[:\-]?\s*)?([a-z0-9 ,_>\x{2192}"'-]+)`)
+var listTail = regexp.MustCompile(`(?i)(?:,\s*|\s+)(?:(?:and|then)\s+)*(?:using|via|with|in|on|to verify|verify|confirm|read|report|check|observe|without|and report)\b.*$`)
+var separator = regexp.MustCompile(`(?i)\s*(?:,\s*(?:and\s+|then\s+)?|\s+and\s+|\s+then\s+|->|\x{2192})\s*(?:(?:click|press|activate|select|tap)\s+)?`)
 var buttonLabel = regexp.MustCompile(`^[A-Za-z0-9_-]{1,24}$`)
 var negativeAction = regexp.MustCompile(`(?i)\b(?:avoid|never|don['\x{2019}]?t|do not|without|no)\s+(?:click|press|activate|input|mouse|pointer|physical)`)
 var expectedValue = regexp.MustCompile(`(?i)\b(?:verify|expect|confirm|displays?|shows?|result)\s+(?:(?:the|a|that|is|of|equals|display|shows|result|value)\s+)*([0-9]+(?:\.[0-9]+)?)\b`)
@@ -53,11 +57,13 @@ func controlList(s string) []string {
 	if len(m) != 2 || negativeAction.MatchString(s) || noPointer.MatchString(s) {
 		return nil
 	}
-	labels := separator.Split(strings.TrimSpace(m[1]), -1)
+	labels := separator.Split(strings.TrimSpace(listTail.ReplaceAllString(m[1], "")), -1)
 	if len(labels) < 2 || len(labels) > 8 {
 		return nil
 	}
-	for _, l := range labels {
+	for i, l := range labels {
+		l = strings.Trim(l, "\u0022\u0027")
+		labels[i] = l
 		if !buttonLabel.MatchString(l) || containsCredentialKeyword(l) {
 			return nil
 		}
@@ -255,7 +261,7 @@ func (b *bridge) boundedControls(ctx context.Context, t *visualTask, cp *taskChe
 	if len(labels) > b.aiConfig.maxVisualCalls {
 		return errVisualModelRequestBudget
 	}
-	semantic := cp.ExecutionMode == "semantic"
+	semantic := cp.ExecutionMode == "semantic" || cp.ExecutionMode == "mixed"
 	if semantic {
 		run.model = "ui_automation"
 		if inventory == nil {
@@ -290,7 +296,7 @@ func (b *bridge) boundedControls(ctx context.Context, t *visualTask, cp *taskChe
 			return err
 		}
 	}
-	var priorDisplay string
+
 	for i := 0; i <= len(labels); i++ {
 		step := tracker.ActiveStep()
 		if step == nil || step.ID != plan.Steps[i].ID {
@@ -315,25 +321,11 @@ func (b *bridge) boundedControls(ctx context.Context, t *visualTask, cp *taskChe
 			}
 			if i == len(labels) {
 				if semantic {
-					evidence := semanticDisplaySummary(inventory.Elements)
-					if !validEvidence(status.Objective, evidence) {
-						return errMissingEvidence
-					}
-					if b.visualAICfg.decisionsEnabled && expectedValue.FindString(status.Objective) == "" {
-						answers, e := b.decide(stepCtx, t, budget, run, status.Objective+"\nBefore: "+priorDisplay+"\nObserved: "+evidence, map[string]choiceQuestion{
-							"completion": {"choice", "Does observed text prove completion?", map[string]string{"verified": "yes", "stop": "unclear or incomplete"}},
-							"transition": {"choice", "Classify change", map[string]string{"changed": "new display", "same": "no change"}},
-						})
-						if e != nil {
-							return e
-						}
-						if answers["completion"].Choice != "verified" || answers["transition"].Choice != "changed" || priorDisplay == evidence {
-							return errMissingEvidence
-						}
-					}
-					run.reply = redactSensitiveText(evidence)
+					return b.verifyRead(stepCtx, t, run, budget, inventory, nil)
 				} else {
+					started := time.Now()
 					run.reply, _, err = b.frameRead(stepCtx, t, run, budget, frame, nil)
+					t.recordPhaseTiming("final_verification", time.Since(started).Milliseconds())
 					if err != nil {
 						return err
 					}
@@ -342,7 +334,6 @@ func (b *bridge) boundedControls(ctx context.Context, t *visualTask, cp *taskChe
 			}
 			label := labels[i]
 			if semantic {
-				priorDisplay = semanticDisplaySummary(inventory.Elements)
 				id, e := b.resolveControl(stepCtx, t, budget, run, label, inventory)
 				if e != nil {
 					return e
@@ -351,7 +342,7 @@ func (b *bridge) boundedControls(ctx context.Context, t *visualTask, cp *taskChe
 				t.setProvider("ui_automation", time.Now())
 				tc := terraToolCall{CallID: step.ID, Args: mustMarshal(map[string]any{"observation_id": before, "element_ids": []string{id}})}
 				var recorded []workflowStep
-				result, e := b.executeAccessibleSequence(stepCtx, t, cp, nil, newVisualProgressTracker(), run, &recorded, &inventory, tc, execute)
+				result, e := b.executeAccessibleSequence(stepCtx, t, cp, nil, newVisualProgressTracker(), run, &recorded, &inventory, tc, execute, i == len(labels)-1)
 				if e != nil {
 					return e
 				}
@@ -408,20 +399,23 @@ func matchesLabel(name, label string) bool {
 
 func (b *bridge) resolveControl(ctx context.Context, t *visualTask, budget *visualTokenBudget, run *visualTaskRun, label string, inv *accessibleObservationState) (string, error) {
 	candidates := map[string]string{}
+	var exact []string
 	for _, el := range inv.Elements {
 		if !el.Enabled || el.IsPassword || (el.Actionable != nil && !*el.Actionable) || !visualElementIDPattern.MatchString(el.ElementID) || el.ObservationID != "" && el.ObservationID != inv.ObservationID {
 			continue
+		}
+		if matchesLabel(el.Name, label) {
+			exact = append(exact, el.ElementID)
 		}
 		if matchesLabel(el.Name, label) || strings.HasPrefix(strings.ToLower(el.Name), strings.ToLower(label)+" ") {
 			candidates[el.ElementID] = el.Name
 		}
 	}
-	if len(candidates) == 1 {
-		for id, name := range candidates {
-			if matchesLabel(name, label) {
-				return id, nil
-			}
-		}
+	if len(exact) == 1 {
+		return exact[0], nil
+	}
+	if len(exact) > 1 {
+		return "", errUncertain
 	}
 	if len(candidates) == 0 {
 		return "", errMissingEvidence

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -108,7 +109,7 @@ func TestAcceptancePathB_SemanticCalculatorUsesElementIDsAndVerifies56(t *testin
 		switch {
 		case int(n-1) < len(seq):
 			id := seq[int(n-1)]
-			body := `{"id":"r` + id + `","output":[{"type":"function_call","call_id":"act_` + id + `","name":"activate_accessible_control","arguments":"{\"element_id\":\"` + id + `\",\"observation_id\":\"obs_calc_1\"}"}],"usage":{"input_tokens":120,"output_tokens":15,"total_tokens":135}}`
+			body := `{"id":"r` + id + `","output":[{"type":"function_call","call_id":"act_` + id + `","name":"activate_accessible_control","arguments":"{\"element_id\":\"` + id + `\",\"observation_id\":\"obs_calc_` + fmt.Sprint(n) + `\"}"}],"usage":{"input_tokens":120,"output_tokens":15,"total_tokens":135}}`
 			_, _ = w.Write([]byte(body))
 		default:
 			_, _ = w.Write([]byte(`{"id":"r_done","output":[{"type":"message","content":[{"type":"output_text","text":"Calculated 7 * 8 = 56 using semantic controls."}]}],"usage":{"input_tokens":120,"output_tokens":15,"total_tokens":135}}`))
@@ -136,7 +137,7 @@ func TestAcceptancePathB_SemanticCalculatorUsesElementIDsAndVerifies56(t *testin
 			t.Fatalf("native calculator_action must never be called in semantic mode")
 			return commandReply{}, true, nil
 		case "list_accessible_elements":
-			payload := `{"observationId":"obs_calc_1","elements":[` +
+			payload := `{"observationId":"obs_calc_` + fmt.Sprint(step+1) + `","elements":[` +
 				`{"elementId":"el_1","name":"Clear","controlType":"ControlType.Button","supportedPatterns":["Invoke"],"x":10,"y":10,"width":50,"height":40,"enabled":true,"isPassword":false},` +
 				`{"elementId":"el_2","name":"Seven","controlType":"ControlType.Button","supportedPatterns":["Invoke"],"x":10,"y":60,"width":50,"height":40,"enabled":true,"isPassword":false},` +
 				`{"elementId":"el_3","name":"Multiply by","controlType":"ControlType.Button","supportedPatterns":["Invoke"],"x":70,"y":60,"width":50,"height":40,"enabled":true,"isPassword":false},` +
@@ -149,12 +150,12 @@ func TestAcceptancePathB_SemanticCalculatorUsesElementIDsAndVerifies56(t *testin
 			if cmd.Action == "focus_window" {
 				return commandReply{OK: true, Message: "Focused Calculator."}, true, nil
 			}
-			if cmd.Action != "activate_accessible_control" || cmd.ElementID == "" || cmd.ObservationID != "obs_calc_1" {
+			if cmd.Action != "activate_accessible_control" || cmd.ElementID == "" || cmd.ObservationID != fmt.Sprintf("obs_calc_%d", step+1) {
 				t.Fatalf("expected element_id activation, got %#v", cmd)
 			}
 			step++
 			disp := displays[min(step, len(displays)-1)]
-			payload := `{"observationId":"obs_calc_1","elements":[` +
+			payload := `{"observationId":"obs_calc_` + fmt.Sprint(step+1) + `","elements":[` +
 				`{"elementId":"el_1","name":"Clear","controlType":"ControlType.Button","supportedPatterns":["Invoke"],"x":10,"y":10,"width":50,"height":40,"enabled":true,"isPassword":false},` +
 				`{"elementId":"el_2","name":"Seven","controlType":"ControlType.Button","supportedPatterns":["Invoke"],"x":10,"y":60,"width":50,"height":40,"enabled":true,"isPassword":false},` +
 				`{"elementId":"el_3","name":"Multiply by","controlType":"ControlType.Button","supportedPatterns":["Invoke"],"x":70,"y":60,"width":50,"height":40,"enabled":true,"isPassword":false},` +
@@ -268,12 +269,12 @@ func TestCloudSemanticAzurePipeline_AutoInventoryOutboundBodyAndLocalSequence(t 
 		}
 	}
 
-	obj := "Open Calculator, select Clear, Seven, Multiply, Eight and Equals using accessible controls and verify 56"
+	obj := "Use accessible controls in Calculator to compute 7 times 8 and verify 56"
 	task, _, _ := b.visualTasks.create("owner", testDeviceID, "cloud-sem-1", obj, time.Now())
 	b.runVisualTask(task)
 	st := task.snapshot()
 
-	if st.Status != "completed" || step != 5 || calls.Load() != 2 {
+	if st.Status != "completed" || step != 5 || calls.Load() != 1 || st.Reply != "Display is 56" {
 		t.Fatalf("cloud semantic pipeline failed: status=%q step=%d azureCalls=%d err=%q", st.Status, step, calls.Load(), st.Error)
 	}
 	if !listExecutedBeforeFirstAI.Load() || autoListCalls.Load() < 1 {
@@ -292,9 +293,8 @@ func TestCloudSemanticAzurePipeline_AutoInventoryOutboundBodyAndLocalSequence(t 
 			t.Fatalf("outbound Turn 1 Azure body missing %q: %s", want, turn1)
 		}
 	}
-	// Inspect Turn 2 outbound body confirms Display is 56.
-	if !strings.Contains(outboundBodies[1], "Display is 56") {
-		t.Fatalf("outbound Turn 2 Azure body missing verified Display is 56: %s", outboundBodies[1])
+	if len(outboundBodies) != 1 || autoListCalls.Load() != 1 {
+		t.Fatal("redundant verification inventory")
 	}
 }
 
@@ -547,7 +547,7 @@ func TestAcceptancePathC_PureVisualCalculatorUsesScreenshotsAndBoundsContext(t *
 			jpegB64 := makeTestJPEG(t, 320, 480, shade)
 			data, _ := json.Marshal(map[string]any{
 				"mimeType": "image/jpeg", "imageBase64": jpegB64,
-				"captureId": "cap_" + string(rune('a'+shade)),
+				"captureId":  "cap_" + string(rune('a'+shade)),
 				"imageWidth": 320, "imageHeight": 480,
 				"screenLeft": 0, "screenTop": 0, "screenWidth": 320, "screenHeight": 480,
 				"windowTitle": "Calculator",

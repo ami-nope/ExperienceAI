@@ -737,6 +737,7 @@ func terraVisualFunctionTools() []any {
 			"type": "object",
 			"properties": map[string]any{
 				"observation_id": map[string]any{"type": "string"},
+				"final":          map[string]any{"type": "boolean", "description": "True only if this completes every requested action and only reading the result remains."},
 				"element_ids": map[string]any{
 					"type":  "array",
 					"items": map[string]any{"type": "string"},

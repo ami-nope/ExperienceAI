@@ -121,6 +121,7 @@ func (b *visualTokenBreakdown) add(other visualTokenBreakdown) {
 }
 
 type visualPhaseTiming struct {
+	TotalMS  int64 `json:"total_ms"`
 	Count    int   `json:"count"`
 	MedianMS int64 `json:"median_ms"`
 	P95MS    int64 `json:"p95_ms"`
@@ -448,7 +449,7 @@ func (task *visualTask) recordPhaseTiming(phase string, durationMS int64) {
 	}
 	p95Index := int(math.Ceil(float64(len(sorted))*.95)) - 1
 	task.status.PhaseTimings = ensurePhaseTimings(task.status.PhaseTimings)
-	task.status.PhaseTimings[phase] = visualPhaseTiming{Count: len(sorted), MedianMS: median, P95MS: sorted[p95Index]}
+	task.status.PhaseTimings[phase] = visualPhaseTiming{TotalMS: task.status.PhaseTimings[phase].TotalMS + durationMS, Count: len(sorted), MedianMS: median, P95MS: sorted[p95Index]}
 }
 
 func ensurePhaseTimings(values map[string]visualPhaseTiming) map[string]visualPhaseTiming {
@@ -585,6 +586,9 @@ func (task *visualTask) finish(
 ) {
 	task.mu.Lock()
 	defer task.mu.Unlock()
+	task.status.PhaseTimings = ensurePhaseTimings(task.status.PhaseTimings)
+	elapsed := now.Sub(task.status.CreatedAt).Milliseconds()
+	task.status.PhaseTimings["task_elapsed"] = visualPhaseTiming{TotalMS: elapsed, Count: 1, MedianMS: elapsed, P95MS: elapsed}
 	task.status.Status = status
 	task.status.Progress = truncateUTF8(progress, 512)
 	task.status.Reply = redactSensitiveText(truncateUTF8(reply, maxChatReplyBytes))
@@ -972,6 +976,7 @@ func (b *bridge) logVisualTask(task *visualTask) {
 }
 
 type visualTaskRun struct {
+	read    finalRead
 	reply   string
 	actions []chatAction
 	model   string
@@ -1112,6 +1117,7 @@ type visualInferenceDiagnostic struct {
 }
 
 type visualTokenBudget struct {
+	held           int
 	maxInputTokens int
 	maxTotalTokens int
 	maxRequests    int
@@ -1635,6 +1641,7 @@ func (c *geminiClient) runVisualTask(
 	progress visualProgressFunc,
 	record visualActionSink,
 	recordInference visualInferenceSink,
+	sessions ...*semanticSession,
 ) (visualTaskRun, error) {
 	run := visualTaskRun{actions: []chatAction{}, model: c.model}
 	contents := []geminiContent{textContent("user", objective)}
@@ -1658,6 +1665,18 @@ func (c *geminiClient) runVisualTask(
 	screenshotTimingPending := false
 	needsFreshObservation := false
 	var latestAccessibleElements []visualAccessibleElement
+	var current *accessibleObservationState
+	var session *semanticSession
+	if len(sessions) > 0 {
+		session = sessions[0]
+		cfg := session.bridge.visualAICfg
+		if cfg.decisionsEnabled && cfg.terraEnabled() && !denied["list_accessible_elements"] && resultRequest.MatchString(objective) {
+			if e := budget.holdVerification(objective); e != nil {
+				return run, e
+			}
+		}
+	}
+	repeatedScan := false
 	coordinateAttempts := make(map[string]int)
 	pendingCoordinateRecovery := false
 	hasAccessibleElementScan := false
@@ -1772,7 +1791,12 @@ func (c *geminiClient) runVisualTask(
 			recordVisualInferenceDiagnostics(recordInference, requestDiagnostics, nil)
 			reply := redactThoughtSignatures(visibleText(modelContent), contents)
 			run.reply = redactSensitiveText(reply)
-			if denied["capture_screen"] && !hasAccessibleElementScan {
+			if session != nil && run.read.before != nil && current != nil && resultRequest.MatchString(objective) {
+				run.reply = ""
+				e := session.bridge.verifyRead(ctx, session.task, &run, &budget, current, nil)
+				return run, e
+			}
+			if denied["capture_screen"] && (!hasAccessibleElementScan || actionVerb.MatchString(objective) && run.read.before == nil) {
 				return run, errMissingEvidence
 			}
 			if requiresFrame(objective) && !validEvidence(objective, run.reply) {
@@ -1840,9 +1864,43 @@ func (c *geminiClient) runVisualTask(
 						if progress != nil {
 							progress(requested.Command)
 						}
+						if requested.Command == "list_accessible_elements" && repeatedScan {
+							return run, errVisualNoProgress
+						}
+						final := false
+						if session != nil && requested.Action == "activate_accessible_control" && current != nil {
+							run.read = finalRead{before: current}
+							final = terminalControl(objective, firstNonEmpty(observedLabel(current, requested.ElementID), requested.ElementName))
+							if final {
+								run.read.prepare(&requested, current)
+							}
+						}
 						executionStarted := time.Now()
 						outcome, image, err = executeVisualFunctionCallObserved(ctx, deviceID, call, requested, latestScreenshot, execute)
 						outcome.durationMS = time.Since(executionStarted).Milliseconds()
+						if visualCommandMutatesDesktop(requested) {
+							current = nil
+							repeatedScan = false
+						}
+						if err == nil && outcome.result["ok"] == true {
+							if id := stringResult(outcome.result["observation_id"]); id != "" {
+								elems, _ := outcome.result["elements"].([]visualAccessibleElement)
+								current = &accessibleObservationState{ObservationID: id, Elements: elems}
+							}
+							if session != nil && requested.Action == "activate_accessible_control" && current != nil {
+								session.task.metrics(func(m *hybridMetrics) { m.Verified++ })
+							}
+							if final {
+								run.read.readbackMS = session.run.read.readbackMS
+								run.actions = append(run.actions, outcome.action)
+								if record != nil {
+									record(outcome.action, time.Now())
+								}
+								recordVisualInferenceDiagnostics(recordInference, requestDiagnostics, toolDiagnostics)
+								e := session.bridge.verifyRead(ctx, session.task, &run, &budget, current, nil)
+								return run, e
+							}
+						}
 						if requested.Command == "capture_screen" && outcome.action.OK != nil && *outcome.action.OK {
 							if observed, ok := outcome.result["capture_id"].(string); ok {
 								captureID = observed
@@ -1892,6 +1950,8 @@ func (c *geminiClient) runVisualTask(
 						if requested.Command == "list_accessible_elements" && outcome.action.OK != nil && *outcome.action.OK {
 							elements, _ := outcome.result["elements"].([]visualAccessibleElement)
 							if hasAccessibleElementScan && sameVisualAccessibleElements(latestAccessibleElements, elements) {
+								repeatedScan = true
+								latestAccessibleElements = append([]visualAccessibleElement(nil), elements...)
 								outcome.result["elements"] = []visualAccessibleElement{}
 								outcome.result["unchanged"] = true
 								includeCachedUIA = len(latestAccessibleElements) > 0
@@ -2793,6 +2853,9 @@ func validScreenshotPoint(x, y int) bool {
 func validCoordinatePrediction(x, y int) bool { return x >= 0 && y >= 0 && x < 32768 && y < 32768 }
 
 func validVisualTaskCommand(requested command) bool {
+	if requested.ResultAutomationID != "" && (requested.Action != "activate_accessible_control" || requested.ElementID == "" || len(requested.ResultAutomationID) > 256) {
+		return false
+	}
 	if requested.CaptureID != "" && (len(requested.CaptureID) > 128 || requested.Command != "visual_action" || !isPointerVisualAction(requested.Action)) {
 		return false
 	}

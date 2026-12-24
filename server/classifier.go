@@ -25,6 +25,7 @@ const (
 )
 
 var (
+	mixedIntent           = regexp.MustCompile(`(?i)\b(?:mixed[- ]mode|hybrid[- ]mode|using (?:the )?(?:buttons|controls)|on[- ]screen buttons)\b`)
 	noKeys                = regexp.MustCompile(`(?i)\b(?:do not|don['\x{2019}]?t|never|avoid|without|no|must not)\s+(?:(?:use|using|the|any)\s+)*(?:keyboard|keys?|hotkeys?|shortcuts?|typing|type text)\b`)
 	noPointer             = regexp.MustCompile(`(?i)\b(?:do not|don['\x{2019}]?t|never|avoid|without|no|must not)\s+(?:(?:use|using|the|any|physical)\s+)*(?:mouse|pointer|clicks?|clicking)\b`)
 	noArithmetic          = regexp.MustCompile(`(?i)\b(?:do not|don['\x{2019}]?t|never|avoid|without|no|must not)\s+(?:(?:use|using|the|any)\s+)*(?:native arithmetic|calculator_action|native calculator|native calculation)\b`)
@@ -161,7 +162,7 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 	}
 
 	if labels := controlList(trimmed); len(labels) > 0 {
-		if app, _ := inferVisualTargetApp(trimmed); app != "" {
+		if app, _ := inferVisualTargetApp(trimmed); app != "" || !complexBrowserPattern.MatchString(trimmed) {
 			return taskClassification{Kind: taskKindVisualAutopilot, ExecutionMode: "semantic", TargetApp: app, Deadline: visualDeadline, CompletionCriteria: "Verify requested controls and fresh display"}
 		}
 	}
@@ -238,7 +239,7 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 	}
 
 	// 5. Visual Autopilot / multi-step desktop GUI objective (workflow memory -> native/UIA -> Terra).
-	if visualOrchestrationPattern.MatchString(trimmed) || multiStepGuiPattern.MatchString(trimmed) {
+	if visualOrchestrationPattern.MatchString(trimmed) || multiStepGuiPattern.MatchString(trimmed) || mixedIntent.MatchString(trimmed) && actionVerb.MatchString(trimmed) {
 		app, _ := inferVisualTargetApp(trimmed)
 		return taskClassification{
 			Kind:               taskKindVisualAutopilot,

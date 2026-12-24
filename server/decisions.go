@@ -119,6 +119,7 @@ func (c decisionsClient) choose(ctx context.Context, q decisionRequest) (decisio
 func (b *bridge) decide(ctx context.Context, t *visualTask, budget *visualTokenBudget, run *visualTaskRun, state string, questions map[string]choiceQuestion) (map[string]choiceAnswer, error) {
 	cfg := b.visualAICfg
 	if !cfg.decisionsEnabled || !cfg.terraEnabled() {
+		t.metrics(func(m *hybridMetrics) { m.DecisionReason = "Decisions disabled or AICredits unavailable" })
 		return nil, errUncertain
 	}
 	if err := t.waitIfPaused(ctx); err != nil {
@@ -136,6 +137,7 @@ func (b *bridge) decide(ctx context.Context, t *visualTask, budget *visualTokenB
 	if err := budget.reserve(estimate, 0); err != nil {
 		return nil, err
 	}
+	t.metrics(func(m *hybridMetrics) { m.DecisionRequests++; m.DecisionReason = "interpretation requested" })
 	t.setProvider("decisions", time.Now())
 	started := time.Now()
 	d, err := (decisionsClient{cfg, &http.Client{Timeout: cfg.requestTimeout}}).choose(ctx, q)

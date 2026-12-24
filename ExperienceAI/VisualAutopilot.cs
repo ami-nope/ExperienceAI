@@ -1138,6 +1138,7 @@ public sealed class VisualDesktopController
         string automationId;
         string requestedElementId = (command.ElementId ?? string.Empty).Trim();
         AccessibleElement? observedElement = null;
+        string? readbackId = null;
 
         if (requestedElementId.Length > 0)
         {
@@ -1156,6 +1157,12 @@ public sealed class VisualDesktopController
             if (!state.Elements.TryGetValue(requestedElementId, out observedElement) || observedElement.IsPassword || !observedElement.Actionable)
                 return new CommandReply(command.Id, false, $"Element ID '{requestedElementId}' is not a valid actionable control in the current observation.",
                     ErrorCode: "invalid_element_id");
+            if (command.ResultAutomationId is { Length: > 0 } resultId)
+            {
+                if (!IsSafeReadbackTarget(state.Ordered, resultId))
+                    return new CommandReply(command.Id, false, "Result control is not unique or safe.", ErrorCode: "stale_observation");
+                readbackId = resultId;
+            }
             elementName = observedElement.Name;
             controlType = observedElement.ControlType;
             automationId = observedElement.AutomationId;
@@ -1265,6 +1272,23 @@ public sealed class VisualDesktopController
                 return new CommandReply(command.Id, false, "The accessible control activation result is unknown; stop without retry.");
             token.ThrowIfCancellationRequested();
             ClearTypedText(command.TaskId!);
+            if (readbackId is not null)
+            {
+                // The final invocation consumes its observation. Never retry the input
+                // when the selected window or result control disappears.
+                var timer = Stopwatch.StartNew();
+                await Task.Delay(75, token).ConfigureAwait(false);
+                var result = ReadResultControl(id, selectedWindow, readbackId, token);
+                if (result is null)
+                    return new CommandReply(command.Id, false, "Activation result is unknown; stop without retry.");
+                return new CommandReply(command.Id, true, "Activated control and read the result.",
+                    JsonSerializer.SerializeToElement(new
+                    {
+                        observationId = result.ObservationId,
+                        elements = new[] { result },
+                        readbackMs = timer.ElapsedMilliseconds
+                    }, JsonOptions));
+            }
             var refreshedElements = RefreshAccessibleObservation(id, selectedWindow, token, out var nextObservationId);
             var activatedMeta = new
             {
@@ -1338,6 +1362,46 @@ public sealed class VisualDesktopController
         var uiTarget = new UiTarget(elementName, controlType, automationId,
             new Rectangle((int)rect.X, (int)rect.Y, (int)rect.Width, (int)rect.Height));
         return SendMouseClick(clickCommand, -1, -1, cx, cy, uiTarget, token, out diagnostic, bypassScreenshotFreshCheck: true);
+    }
+
+    internal static bool IsSafeReadbackTarget(IEnumerable<AccessibleElement> elements, string automationId)
+    {
+        if (string.IsNullOrWhiteSpace(automationId) || automationId.Length > 256 || ContainsCredentialLabel(automationId))
+            return false;
+        var matches = elements.Where(e => e.AutomationId == automationId).Take(2).ToArray();
+        return matches.Length == 1 && matches[0] is
+            { ControlType: "ControlType.Text", IsPassword: false, Enabled: true, Actionable: false }
+            && !ContainsCredentialLabel(matches[0].Name);
+    }
+
+    private AccessibleElement? ReadResultControl(string taskId, DesktopWindow window, string automationId, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!IsSelectedTargetForeground(taskId, window)) return null;
+        try
+        {
+            var root = AutomationElement.FromHandle(window.Root.Handle);
+            var matches = root.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.AutomationIdProperty, automationId));
+            if (matches.Count != 1) return null;
+            var element = matches[0];
+            var current = element.Current;
+            if (current.ControlType != ControlType.Text || current.IsPassword || !current.IsEnabled ||
+                current.IsOffscreen || current.BoundingRectangle.IsEmpty) return null;
+            var name = SanitizeLabel(current.Name);
+            var value = element.TryGetCurrentPattern(ValuePattern.Pattern, out var p) && p is ValuePattern vp
+                ? SanitizeLabel(vp.Current.Value) : string.Empty;
+            token.ThrowIfCancellationRequested();
+            if (!IsSelectedTargetForeground(taskId, window) || name.Length > 160 || value.Length > 120 ||
+                ContainsCredentialLabel(name) || ContainsCredentialLabel(value) ||
+                CredentialTextPattern.IsMatch(name) || CredentialTextPattern.IsMatch(value)) return null;
+            return new AccessibleElement(name, "ControlType.Text", 0, 0, 0, 0, true, false,
+                automationId, [], "el_1", "obs_" + Guid.NewGuid().ToString("N")[..12], value, false);
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or ExternalException)
+        {
+            return null;
+        }
     }
 
     private AccessibleElement[]? RefreshAccessibleObservation(

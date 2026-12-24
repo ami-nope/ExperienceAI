@@ -7,6 +7,19 @@ namespace ExperienceAI.Tests;
 
 public sealed class VisualAutopilotGateTests
 {
+    [Fact]
+    public void ReadbackMustBeAnObservedUniqueSafeTextControl()
+    {
+        var result = new AccessibleElement("Output", "ControlType.Text", 0, 0, 10, 10,
+            true, false, "OutputText", [], Actionable: false);
+        Assert.True(VisualDesktopController.IsSafeReadbackTarget([result], "OutputText"));
+        Assert.False(VisualDesktopController.IsSafeReadbackTarget([result], "Unobserved"));
+        Assert.False(VisualDesktopController.IsSafeReadbackTarget([result, result], "OutputText"));
+        Assert.False(VisualDesktopController.IsSafeReadbackTarget([result with { IsPassword = true }], "OutputText"));
+        Assert.False(VisualDesktopController.IsSafeReadbackTarget([result with { Name = "Password" }], "OutputText"));
+        Assert.False(VisualDesktopController.IsSafeReadbackTarget([result with { Actionable = true }], "OutputText"));
+    }
+
     [Theory]
     [InlineData("browser_dom_action")]
     [InlineData("calculator_action")]

@@ -245,6 +245,9 @@ type command struct {
 	Direction     string `json:"direction,omitempty"`
 	Shortcut      string `json:"shortcut,omitempty"`
 	Refresh       bool   `json:"refresh,omitempty"`
+
+	// Only the bridge may derive this selector from the current UIA observation.
+	ResultAutomationID string `json:"result_automation_id,omitempty"`
 }
 
 type commandReply struct {

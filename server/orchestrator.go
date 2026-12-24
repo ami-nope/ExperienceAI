@@ -174,6 +174,14 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	}
 	taskKindStr := string(planClassification.Kind)
 	task.setTaskKind(taskKindStr, time.Now())
+	task.metrics(func(m *hybridMetrics) {
+		m.DecisionReason = "no interpretation needed"
+		if !b.visualAICfg.decisionsEnabled {
+			m.DecisionReason = "Decisions disabled"
+		} else if !b.visualAICfg.terraEnabled() {
+			m.DecisionReason = "AICredits unavailable"
+		}
+	})
 	if noVisual.MatchString(status.Objective) && noSemantic.MatchString(status.Objective) {
 		b.finishVisualTask(task, "failed", "Conflicting observation restrictions.", nil, errMissingEvidence)
 		return
@@ -379,7 +387,9 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	var run visualTaskRun
 	var terraSteps []workflowStep
 	var runErr error
-	if useTerra {
+	if labels := controlList(status.Objective); checkpoint.ExecutionMode == "semantic" && len(labels) > 0 {
+		runErr = b.runNamedControls(ctx, task, checkpoint, &run, labels, &recordedSteps)
+	} else if useTerra {
 		client := b.terra
 		if b.visualAICfg.lunaEnabled && b.visualAICfg.terraEnabled() && (checkpoint.ExecutionMode != "semantic" || providerName != "azure") {
 			cfg := b.visualAICfg
@@ -401,21 +411,8 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 		progress := func(name string) {
 			task.setStatus("running", "Executing "+name+".", time.Now())
 		}
-		execute := func(execCtx context.Context, deviceID string, requested command) (commandReply, bool, error) {
-			requested.TaskID = status.TaskID
-			requested.Progress = "Executing " + requested.Command + "."
-			if e := task.waitIfPaused(execCtx); e != nil {
-				return commandReply{}, false, e
-			}
-			r, a, e := b.execVisual(execCtx, deviceID, requested)
-			if r.ErrorCode == "local_authorization_required" || r.ErrorCode == "task_cancelled" {
-				return r, a, errVisualAuthorizationLost
-			}
-			if r.OK && requested.Command == "capture_screen" {
-				task.metrics(func(m *hybridMetrics) { m.Captured++ })
-			}
-			return r, a, e
-		}
+		var lastCapture time.Time
+		execute := b.measuredVisualExecutor(task, &run, &lastCapture)
 		recordInference := func(diagnostic visualInferenceDiagnostic) {
 			diagnostic.Provider = "gemini"
 			task.metrics(func(m *hybridMetrics) { m.Sent += diagnostic.AttachedScreenshots })
@@ -438,7 +435,7 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 			ctx, status.Objective, task.deviceID, status.TaskID,
 			b.aiConfig.maxVisualCalls, b.aiConfig.maxVisualInputTokens,
 			b.aiConfig.maxVisualTotalTokens, b.aiConfig.maxVisualRequests,
-			execute, progress, task.addAction, recordInference,
+			execute, progress, task.addAction, recordInference, &semanticSession{bridge: b, task: task, run: &run},
 		)
 	}
 
@@ -487,6 +484,7 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 		return
 	}
 
+	completionStarted := time.Now()
 	// 4. Save sanitized reusable workflow sequence on verified completion.
 	if b.workflows != nil && len(recordedSteps) > 0 {
 		if saved, ok := b.workflows.SaveFromRun(status.Objective, checkpoint.CurrentWindow, recordedSteps); ok {
@@ -503,6 +501,7 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	reply := redactSensitiveText(run.reply)
 	task.metrics(func(m *hybridMetrics) { m.Evidence = reply; m.Step = "completed"; m.FPS = 0 })
 	b.notifyVisualTaskEnd(task, "visual_task_complete", reply)
+	task.recordPhaseTiming("task_completion", time.Since(completionStarted).Milliseconds())
 	task.finish("completed", "Task completed.", reply, "", "completed", run.model, run.usage, b.visualTasks.ttl, time.Now())
 	b.logVisualTask(task)
 }
@@ -724,6 +723,17 @@ func (b *bridge) runTerraVisualLoop(
 	if status.Plan != nil {
 		planTracker = newPlanExecutionTracker(*status.Plan)
 	}
+	mixed := checkpoint.ExecutionMode == "" && status.Plan != nil && checkpoint.TaskKind == string(taskKindVisualAutopilot) && !requiresFrame(status.Objective) && actionVerb.MatchString(status.Objective)
+	if mixed {
+		checkpoint.ExecutionMode = "mixed"
+		task.metrics(func(m *hybridMetrics) { m.Mode = "accessibility" })
+	}
+	semanticRoute := mixed || checkpoint.ExecutionMode == "semantic"
+	if semanticRoute && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled() {
+		if err := budget.holdVerification(status.Objective); err != nil {
+			return run, recordedSteps, err
+		}
+	}
 	deniedTools := visualToolAllowlist(status.Objective, checkpoint.ExecutionMode)
 	if checkpoint.ExecutionMode != "" || noPointer.MatchString(status.Objective) || noKeys.MatchString(status.Objective) {
 		// Restrict even providers that offer an untyped computer tool.
@@ -735,23 +745,7 @@ func (b *bridge) runTerraVisualLoop(
 	}
 	activeTools := filterTerraVisualTools(terraVisualFunctionTools(), deniedTools)
 
-	execute := func(execCtx context.Context, deviceID string, requested command) (commandReply, bool, error) {
-		if err := task.waitIfPaused(execCtx); err != nil {
-			return commandReply{}, false, err
-		}
-		requested.TaskID = status.TaskID
-		requested.Progress = "Executing " + requested.Command + "."
-		reply, attempted, err := b.execVisual(execCtx, deviceID, requested)
-		if reply.ErrorCode == "local_authorization_required" || reply.ErrorCode == "task_cancelled" {
-			return reply, attempted, errVisualAuthorizationLost
-		}
-		if requested.Command == "capture_screen" && reply.OK {
-			lastCapture = time.Now()
-			task.metrics(func(m *hybridMetrics) { m.Captured++ })
-		}
-		return reply, attempted, err
-	}
-
+	execute := b.measuredVisualExecutor(task, &run, &lastCapture)
 	labels := controlList(status.Objective)
 	if (checkpoint.ExecutionMode == "visual_only" || requiresFrame(status.Objective)) && checkpoint.TargetWindow != "" && checkpoint.CurrentWindow == "" {
 		title := checkpoint.TargetWindow
@@ -801,7 +795,7 @@ func (b *bridge) runTerraVisualLoop(
 	}
 	// Automatic semantic bootstrap: resolve/focus target window and collect accessibility inventory
 	// BEFORE the first inference call so the model never has to guess element IDs.
-	if checkpoint.ExecutionMode == "semantic" {
+	if semanticRoute {
 		if err := b.bootstrapSemanticObservation(ctx, task, checkpoint, planTracker, &run, &latestAccessible, execute); err != nil {
 			if errors.Is(err, errVisualForeground) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVisualAuthorizationLost) {
 				return run, recordedSteps, err
@@ -812,20 +806,24 @@ func (b *bridge) runTerraVisualLoop(
 			}}})
 		}
 		if latestAccessible != nil {
+			if mixed {
+				instructions += " Use the provided controls first. Execute the requested actions in one validated activate_accessible_sequence when possible. Never request the same inventory again."
+			}
+			deniedTools["list_accessible_elements"] = true
+			activeTools = filterTerraVisualTools(terraVisualFunctionTools(), deniedTools)
 			input = append(input, formatAccessibilityInventoryMessage(latestAccessible))
 			input = compactTerraInput(input, maxStatelessRecentTurns)
 		}
 	}
 
-	if len(labels) > 0 && ((providerName == "luna" && checkpoint.ExecutionMode == "visual_only" && checkpoint.CurrentWindow != "") || (checkpoint.ExecutionMode == "semantic" && latestAccessible != nil)) {
-		err := b.boundedControls(ctx, task, checkpoint, &run, &budget, labels, latestAccessible, execute)
+	if len(labels) > 0 && providerName == "luna" && checkpoint.ExecutionMode == "visual_only" && checkpoint.CurrentWindow != "" {
+		err := b.boundedControls(ctx, task, checkpoint, &run, &budget, labels, nil, execute)
 		if err == nil {
-			for _, label := range labels {
-				recordedSteps = append(recordedSteps, workflowStep{Command: "named_button", SelectorName: label, VerifyRule: "fresh_observation"})
-			}
+			recordedSteps = namedSteps(labels)
 		}
 		return run, recordedSteps, err
 	}
+	lastInventory := inventorySignature(latestAccessible)
 	for reqIdx := 0; reqIdx < maxReqs; reqIdx++ {
 		if planTracker != nil {
 			if active := planTracker.ActiveStep(); active != nil {
@@ -1081,11 +1079,15 @@ func (b *bridge) runTerraVisualLoop(
 			if unrecoveredFailure {
 				return run, recordedSteps, errors.New("Terra could not verify completion after a failed or rejected action")
 			}
+			if semanticRoute && latestAccessible != nil && resultRequest.MatchString(status.Objective) && run.read.before != nil {
+				err := b.verifyRead(ctx, task, &run, &budget, latestAccessible, planTracker)
+				return run, recordedSteps, err
+			}
 			reply := redactSensitiveText(strings.TrimSpace(res.Text))
 			if (requiresFrame(status.Objective) || checkpoint.ExecutionMode == "visual_only") && (latestScreenshot == nil || !validEvidence(status.Objective, reply)) {
 				return run, recordedSteps, errMissingEvidence
 			}
-			if checkpoint.ExecutionMode == "semantic" && (latestAccessible == nil || liveRead.MatchString(status.Objective) && numericRead.MatchString(status.Objective) && !validEvidence(status.Objective, reply) || expectedValue.MatchString(status.Objective) && !validEvidence(status.Objective, semanticDisplaySummary(latestAccessible.Elements))) {
+			if checkpoint.ExecutionMode == "semantic" && latestAccessible == nil {
 				return run, recordedSteps, errMissingEvidence
 			}
 			if reply == "" {
@@ -1102,7 +1104,7 @@ func (b *bridge) runTerraVisualLoop(
 			machine.transition(visualStateComplete, "", machine.FrameID, "completed", "", reply)
 			return run, recordedSteps, nil
 		}
-		if checkpoint.ExecutionMode != "" && len(res.Calls) > 0 {
+		if checkpoint.ExecutionMode != "" && len(res.Calls) > 0 && (!semanticRoute || res.Calls[0].Name != "activate_accessible_sequence" && res.Calls[0].Name != "activate_accessible_control") {
 			// Before dispatch, retain a request and enough context for a final read.
 			reserve := 256
 			if latestScreenshot != nil {
@@ -1147,6 +1149,13 @@ func (b *bridge) runTerraVisualLoop(
 		processed := 0
 		for i := 0; i < batchLimit; i++ {
 			tc := res.Calls[i]
+			if tc.Name == "list_accessible_elements" && latestAccessible != nil {
+				task.metrics(func(m *hybridMetrics) { m.Deduplicated++ })
+				return run, recordedSteps, errVisualNoProgress
+			}
+			if tc.Name == "list_accessible_elements" && latestAccessible == nil {
+				delete(deniedTools, tc.Name)
+			}
 			if deniedTools[tc.Name] || tc.Type == "computer_call" && checkpoint.ExecutionMode == "semantic" {
 				return run, recordedSteps, errors.New("execution method prohibited")
 			}
@@ -1158,9 +1167,18 @@ func (b *bridge) runTerraVisualLoop(
 			}
 
 			if tc.Type == "function_call" && tc.Name == "activate_accessible_sequence" {
+				var seq struct {
+					IDs   []string `json:"element_ids"`
+					Final bool     `json:"final"`
+				}
+				_ = json.Unmarshal(tc.Args, &seq)
+				final := false
+				if n := len(seq.IDs); n > 0 && latestAccessible != nil {
+					final = terminalControl(status.Objective, observedLabel(latestAccessible, seq.IDs[n-1])) || seq.Final && resultRequest.MatchString(status.Objective)
+				}
 				seqOut, seqErr := b.executeAccessibleSequence(
 					ctx, task, checkpoint, planTracker, progressTracker, &run, &recordedSteps,
-					&latestAccessible, tc, execute,
+					&latestAccessible, tc, execute, final,
 				)
 				if seqErr != nil {
 					if errors.Is(seqErr, errMissingEvidence) || numericResult(seqOut["executed_count"]) > 0 {
@@ -1180,6 +1198,10 @@ func (b *bridge) runTerraVisualLoop(
 				}
 				if okVal, _ := seqOut["ok"].(bool); okVal {
 					task.metrics(func(m *hybridMetrics) { m.Verified += numericResult(seqOut["executed_count"]) })
+					if final {
+						err := b.verifyRead(ctx, task, &run, &budget, latestAccessible, planTracker)
+						return run, recordedSteps, err
+					}
 					consecutiveMalformed = 0
 					unrecoveredFailure = false
 				} else {
@@ -1311,6 +1333,13 @@ func (b *bridge) runTerraVisualLoop(
 				}
 				machine.transition(visualStateActionDispatch, tc.CallID, captureID, "pending", requested.Action, "")
 			}
+			final := requested.Action == "activate_accessible_control" && latestAccessible != nil && terminalControl(status.Objective, firstNonEmpty(observedLabel(latestAccessible, requested.ElementID), requested.ElementName))
+			if requested.Action == "activate_accessible_control" {
+				run.read = finalRead{before: latestAccessible}
+			}
+			if final {
+				run.read.prepare(&requested, latestAccessible)
+			}
 			executionStarted := time.Now()
 			outcome, image, execErr := executeVisualFunctionCallObserved(ctx, task.deviceID, gCall, requested, latestScreenshot, execute)
 			outcome.durationMS = time.Since(executionStarted).Milliseconds()
@@ -1415,6 +1444,11 @@ func (b *bridge) runTerraVisualLoop(
 							WindowTitle:   firstNonEmpty(checkpoint.CurrentWindow, checkpoint.TargetWindow),
 							Elements:      elems,
 							CollectedAt:   time.Now().UTC(),
+						}
+						if planTracker != nil && checkpoint.ExecutionMode == "mixed" {
+							planTracker.MarkPostconditionVerified("window_foreground")
+							planTracker.MarkPostconditionVerified("observation_fresh")
+							task.setPlan(planTracker.Plan(), time.Now())
 						}
 						if planTracker != nil && planTracker.MarkPostconditionVerified("accessibility_inventory_fresh") {
 							task.setPlan(planTracker.Plan(), time.Now())
@@ -1538,6 +1572,10 @@ func (b *bridge) runTerraVisualLoop(
 				}
 			}
 
+			if final {
+				err := b.verifyRead(ctx, task, &run, &budget, latestAccessible, planTracker)
+				return run, recordedSteps, err
+			}
 			var imageDataURL string
 			if image != nil && len(image.Parts) > 0 {
 				if w, ok := outcome.result["image_width"].(int); ok && w > 0 {
@@ -1603,7 +1641,7 @@ func (b *bridge) runTerraVisualLoop(
 
 			// In semantic mode, ensure the model always has a fresh, currently valid accessibility inventory
 			// after focus/launch or any mutating action that did not return refreshed elements.
-			if checkpoint.ExecutionMode == "semantic" &&
+			if semanticRoute &&
 				(requested.Command == "launch_visual_app" || requested.Action == "focus_window" ||
 					(visualCommandMutatesDesktop(requested) && latestAccessible == nil)) {
 				if refreshed, refErr := b.refreshAccessibleInventory(ctx, task, checkpoint, planTracker, &run, &latestAccessible, execute); refErr == nil && refreshed != nil {
@@ -1627,10 +1665,17 @@ func (b *bridge) runTerraVisualLoop(
 			nextInput = append(nextInput, formatTerraToolOutput(tc,
 				map[string]any{"ok": false, "error": "not_executed", "reason": "batch_interrupted; request a fresh observation before retrying"}, nil))
 		}
-		if !unrecoveredFailure && latestAccessible != nil && checkpoint.ExecutionMode == "semantic" && !client.cfg.storeResponses {
+		if !unrecoveredFailure && latestAccessible != nil && semanticRoute && !client.cfg.storeResponses {
 			// A new stateless observation replaces the entire previous call/output group.
 			task.metrics(func(m *hybridMetrics) { m.Removed += max(0, len(nextInput)-2) })
-			nextInput = []any{input[0], formatAccessibilityInventoryMessage(latestAccessible)}
+			sig := inventorySignature(latestAccessible)
+			if sig == lastInventory {
+				task.metrics(func(m *hybridMetrics) { m.Deduplicated++ })
+				nextInput = []any{input[0], compactControlReferences(latestAccessible)}
+			} else {
+				nextInput = []any{input[0], formatAccessibilityInventoryMessage(latestAccessible)}
+			}
+			lastInventory = sig
 		}
 		if !client.cfg.storeResponses {
 			cpBytes, _ := json.Marshal(compactCheckpoint(checkpoint))
@@ -2132,6 +2177,11 @@ func (b *bridge) refreshAccessibleInventory(
 		CollectedAt:   time.Now().UTC(),
 	}
 	*latestAccessible = state
+	if planTracker != nil && checkpoint.ExecutionMode == "mixed" {
+		planTracker.MarkPostconditionVerified("window_foreground")
+		planTracker.MarkPostconditionVerified("observation_fresh")
+		task.setPlan(planTracker.Plan(), time.Now())
+	}
 	if planTracker != nil && planTracker.MarkPostconditionVerified("accessibility_inventory_fresh") {
 		task.setPlan(planTracker.Plan(), time.Now())
 		if active := planTracker.ActiveStep(); active != nil && len(active.Postconditions) > 0 {
@@ -2155,7 +2205,7 @@ func (b *bridge) executeAccessibleSequence(
 	recordedSteps *[]workflowStep,
 	latestAccessible **accessibleObservationState,
 	tc terraToolCall,
-	execute visualCommandExecutor,
+	execute visualCommandExecutor, final bool,
 ) (map[string]any, error) {
 	var args struct {
 		ObservationID string   `json:"observation_id"`
@@ -2293,6 +2343,10 @@ func (b *bridge) executeAccessibleSequence(
 			ElementID:     curElID,
 			ObservationID: curObs, Interaction: "invoke",
 		}
+		run.read = finalRead{before: *latestAccessible}
+		if final && idx == len(targets)-1 {
+			run.read.prepare(&req, *latestAccessible)
+		}
 		gCall := geminiFunctionCall{ID: fmt.Sprintf("%s_%d", tc.CallID, idx), Name: "activate_accessible_control"}
 		outcome, _, err := executeVisualFunctionCall(ctx, task.deviceID, gCall, req, execute)
 		run.actions = append(run.actions, outcome.action)
@@ -2358,6 +2412,9 @@ func (b *bridge) executeAccessibleSequence(
 		}
 	}
 
+	if *latestAccessible == nil && final {
+		return nil, errMissingEvidence
+	}
 	if *latestAccessible == nil {
 		_, _ = b.refreshAccessibleInventory(ctx, task, checkpoint, planTracker, run, latestAccessible, execute)
 	}
@@ -2382,7 +2439,7 @@ func (b *bridge) executeAccessibleSequence(
 		"steps":           stepResults,
 		"display_summary": displaySummary,
 	}
-	if *latestAccessible != nil {
+	if !final && *latestAccessible != nil {
 		resp["observation_id"] = (*latestAccessible).ObservationID
 		resp["valid_elements"] = compactSemanticInventoryPayload(*latestAccessible)
 	}
@@ -2441,4 +2498,37 @@ func compactCheckpoint(cp *taskCheckpoint) taskCheckpoint {
 		c.FailedActions = c.FailedActions[n-2:]
 	}
 	return c
+}
+
+func (b *bridge) measuredVisualExecutor(task *visualTask, run *visualTaskRun, lastCapture *time.Time) visualCommandExecutor {
+	taskID := task.snapshot().TaskID
+	return func(execCtx context.Context, deviceID string, requested command) (commandReply, bool, error) {
+		if err := task.waitIfPaused(execCtx); err != nil {
+			return commandReply{}, false, err
+		}
+		requested.TaskID = taskID
+		requested.Progress = "Executing " + requested.Command + "."
+		started := time.Now()
+		reply, attempted, err := b.execVisual(execCtx, deviceID, requested)
+		if requested.Action == "activate_accessible_control" || isPointerVisualAction(requested.Action) {
+			var timing struct {
+				ReadbackMS int64 `json:"readbackMs"`
+			}
+			if requested.ResultAutomationID != "" {
+				_ = json.Unmarshal(reply.Data, &timing)
+			}
+			elapsed := time.Since(started).Milliseconds()
+			run.read.readbackMS = max(0, min(elapsed, timing.ReadbackMS))
+			task.recordPhaseTiming("action_execution", elapsed-run.read.readbackMS)
+		}
+		if reply.ErrorCode == "local_authorization_required" || reply.ErrorCode == "task_cancelled" {
+			return reply, attempted, errVisualAuthorizationLost
+		}
+		if requested.Command == "capture_screen" && reply.OK {
+			*lastCapture = time.Now()
+			task.metrics(func(m *hybridMetrics) { m.Captured++ })
+		}
+		return reply, attempted, err
+	}
+
 }

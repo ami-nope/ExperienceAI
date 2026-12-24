@@ -107,6 +107,9 @@ public sealed class RemoteCommand
     [JsonPropertyName("element_id")]
     public string? ElementId { get; set; }
 
+    [JsonPropertyName("result_automation_id")]
+    public string? ResultAutomationId { get; set; }
+
     [JsonPropertyName("expected_label")]
     public string? ExpectedLabel { get; set; }
 
