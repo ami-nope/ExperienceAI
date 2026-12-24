@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Artificial Intelligence — EXPaiBr Lab</title>
+<main>
+  <h1>Field notes</h1>
+  <nav aria-label="Contents"><a href="#glossary">Jump to Glossary</a></nav>
+  <dialog open>
+    <button onclick="this.parentElement.close();load('AMIYA')">Choose AMIYA</button>
+    <button onclick="this.parentElement.close();load('Ada')">Choose Ada</button>
+  </dialog>
+  <article>
+    <h2>Overview</h2>
+    <p>Artificial intelligence studies systems that perceive, plan, and act reliably.</p>
+    <h2>Blue hour</h2>
+    <p>Night skies over the bay.</p>
+    <h2>Equipment</h2>
+    <p>Browser DOM observers verify dynamic transitions before continuing.</p>
+    <h2 id="glossary">Glossary</h2>
+    <p>Agent: An automated component that observes state and takes bounded actions.</p>
+    <p>Postcondition: The verified state required after an action completes.</p>
+  </article>
+  <label for="quality">Mode</label>
+  <select id="quality"><option>Standard</option><option>High</option></select>
+  <table><tr><th>Station</th><td>North</td></tr></table>
+  <a href="/more">More notes</a>
+  <button id="stale" onclick="this.remove()">Swap</button>
+  <button>Inert action</button>
+  <details><summary>Details</summary>More information</details>
+  <div id="results" data-results></div>
+  <div style="height:140vh"></div>
+</main>
+<script>
+function load(profile){
+  document.body.setAttribute('aria-busy','true')
+  setTimeout(()=>{
+    document.body.removeAttribute('aria-busy')
+    const badge=document.createElement('div')
+    badge.setAttribute('role','status')
+    badge.textContent='Profile: '+profile
+    const form=document.createElement('form')
+    form.innerHTML='<input aria-label="Search" type="search"><button>Go</button>'
+    form.onsubmit=e=>{
+      e.preventDefault()
+      const q=form.firstChild.value
+      history.pushState({},'', '/results')
+      document.body.setAttribute('aria-busy','true')
+      setTimeout(()=>{
+        document.body.removeAttribute('aria-busy')
+        results.innerHTML='Results for '+q+' <a href="/show" id="showLink">'+q+' Show Page</a>'
+        document.getElementById('showLink').onclick=ev=>{
+          ev.preventDefault()
+          history.pushState({},'', '/show')
+          document.querySelector('main h1').textContent=q+' — Show Details'
+        }
+      },160)
+    }
+    document.querySelector('main').prepend(badge,form)
+  },220)
+}
+addEventListener('scroll',()=>{
+  if(!document.querySelector('#lazy'))
+    document.body.insertAdjacentHTML('beforeend','<button id="lazy">Lazy item</button>')
+})
+</script>

@@ -7,6 +7,10 @@ namespace ExperienceAI;
 
 internal sealed record BrowserElementInfo(string Name, string Role, string AutomationId, bool Enabled);
 
+internal sealed record BrowserHeadingInfo(int Level, string Text);
+
+internal sealed record BrowserTabInfo(int Id, string Title, string Origin, bool Active);
+
 internal sealed record BrowserDomResult(
     bool Success,
     string Message,
@@ -15,7 +19,12 @@ internal sealed record BrowserDomResult(
     IReadOnlyList<BrowserElementInfo>? Elements = null,
     string? PageURL = null,
     string? ErrorCode = null,
-    long? WindowActivationMs = null);
+    long? WindowActivationMs = null,
+    IReadOnlyList<BrowserHeadingInfo>? Headings = null,
+    string? SectionText = null,
+    IReadOnlyList<BrowserTabInfo>? Tabs = null,
+    IReadOnlyDictionary<string, double>? Timings = null,
+    bool Loading = false);
 
 internal interface IBrowserAutomationBackend
 {
@@ -404,14 +413,17 @@ internal sealed class NativeBrowserAutomationCapability(
     internal async Task<CommandReply> ExecuteAsync(RemoteCommand command, CancellationToken cancellationToken)
     {
         var op = command.Operation?.Trim().ToLowerInvariant();
-        if (op is not ("navigate" or "find_elements" or "click_element" or "select_profile" or "search" or "wait_transition" or "read_visible_text"))
+        if (op is not (
+            "navigate" or "find_elements" or "click_element" or "select_profile" or "search" or "wait_transition" or "read_visible_text" or
+            "read_article" or "read_headings" or "find_section" or "list_tabs" or "switch_tab" or "open_tab" or
+            "scroll" or "select_option" or "insert_text" or "go_back" or "go_forward" or "read_tables" or "read_links"))
         {
             return Failure(command,
-                "operation must be navigate, find_elements, click_element, select_profile, search, wait_transition, or read_visible_text.",
+                "operation is not on the browser_dom_action allowlist.",
                 "invalid_browser_operation");
         }
 
-        if (op == "navigate")
+        if (op is "navigate" or "open_tab")
         {
             if (!Uri.TryCreate(command.Url, UriKind.Absolute, out var uri) ||
                 uri.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(uri.UserInfo))
@@ -419,10 +431,15 @@ internal sealed class NativeBrowserAutomationCapability(
         }
         if (op == "search" && ContainsCredentialTerm(command.Query ?? command.Text))
             return Failure(command, "Credential-related queries are blocked.", "sensitive_field_blocked");
-        if (op is "click_element" or "select_profile" && ContainsCredentialTerm(command.ElementName ?? command.Target))
+        if (op is "click_element" or "select_profile" or "find_section" && ContainsCredentialTerm(command.ElementName ?? command.Target))
             return Failure(command, "Interacting with credential fields is blocked.", "sensitive_field_blocked");
+        if (op is "insert_text" or "select_option" &&
+            (ContainsCredentialTerm(command.ElementName ?? command.Target) || ContainsCredentialTerm(command.Text ?? command.Query)))
+            return Failure(command, "Credential-related text or option inputs are blocked.", "sensitive_field_blocked");
 
-        var res = await _backend.ExecuteAsync(command, cancellationToken).ConfigureAwait(false);
+        var companion = _backend is Win32BrowserAutomationBackend
+            ? await BrowserCompanion.TryExecute(command, cancellationToken).ConfigureAwait(false) : null;
+        var res = companion ?? await _backend.ExecuteAsync(command, cancellationToken).ConfigureAwait(false);
         if (!res.Success)
         {
             return new CommandReply(command.Id, false, res.Message,
@@ -439,6 +456,11 @@ internal sealed class NativeBrowserAutomationCapability(
                 page_url = res.PageURL,
                 navigation_status = res.Message,
                 visible_text = res.VisibleText,
+                section_text = res.SectionText,
+                headings = res.Headings,
+                tabs = res.Tabs,
+                timings = res.Timings,
+                loading = res.Loading,
                 elements = res.Elements
             }),
             WindowActivationMs: res.WindowActivationMs);

@@ -1,0 +1,39 @@
+@import "tailwindcss";
+:root{color-scheme:dark;font:14px "Segoe UI Variable","Segoe UI",sans-serif;color:#f6f5ff;background:#0c0b19;--muted:#aaaac7;--cyan:#74eee8;--line:#b9b5ff22}
+body{margin:0}main{padding:18px;min-height:100vh;background:radial-gradient(ellipse 75% 260px at 50% 120px,#392e6f80,transparent),radial-gradient(ellipse 65% 300px at 5% 5%,#14446635,transparent),linear-gradient(155deg,#14112a,#0b0b18 75%);overflow-wrap:anywhere}
+.popup{width:398px;max-height:595px;overflow:auto}.panel{max-width:660px;margin:auto}
+button,select{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:#aaaaff0c;border:1px solid var(--line);border-radius:11px;padding:9px 12px;font-size:12px;cursor:pointer;transition:background .2s,opacity .2s,transform .2s}
+button:hover:enabled,summary:hover{background:#938fff24}button:active:enabled{transform:scale(.95)}button:disabled{opacity:.46;cursor:default}
+button:focus-visible,summary:focus-visible{outline:2px solid var(--cyan)}svg{width:16px;height:16px;flex-shrink:0}
+strong{font-size:18px;letter-spacing:-.6px;font-weight:650}.mark{font-size:26px;line-height:1;color:#94ecff;text-shadow:0 0 14px #5cafffb0}
+.icon{background:none;padding:6px;border:0;color:#ccc9e8}.icon svg{width:18px;height:18px}
+.connection{border-radius:20px;padding:5px 9px;color:#c5bfd9;font-size:11px}.live,.line,.done{color:var(--cyan)}.connection.warn{color:#ffc495}
+.hero{text-align:center;padding:20px 0 16px;overflow:hidden}.panel .hero{padding-block:26px}
+h1{font-size:23px;font-weight:580;letter-spacing:-.65px;margin:14px 0 3px}
+.caption,p,small{color:var(--muted);font-size:13px;line-height:1.5}.caption{max-height:3.1em;overflow:auto}small{font-size:11px;letter-spacing:.4px;color:#b7aff1}
+.glass,article,details,pre,.notice{background:linear-gradient(115deg,#ffffff09,#9388ff08);border:1px solid var(--line);box-shadow:inset 0 1px #ffffff05;border-radius:17px;padding:14px;margin-bottom:12px}
+.glyph{padding:10px;color:#aebfff;background:#9586ff19;border-radius:12px}.glyph svg{width:20px;height:20px}h3{font-size:14px;font-weight:550}.glass p{font-size:12px}.line{font-size:11px;border-top:1px solid var(--line);margin-top:12px;padding-top:10px}
+.status-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;border-top:1px solid var(--line);margin-top:12px;padding-top:10px;font-size:11px}
+.status-grid div{display:flex;justify-content:space-between;gap:6px;min-width:0}
+.status-grid span{color:var(--muted);white-space:nowrap}
+.status-grid b{font-weight:550;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ok{color:#5ef2d6}.warn{color:#ffc495}.bad{color:#ff9494}.muted{color:var(--muted)}
+.diag-note{display:flex;align-items:flex-start;gap:7px;margin-top:10px;padding:8px 10px;border-radius:10px;background:#ff9f5018;border:1px solid #ffba6033;color:#ffd2a8;font-size:11px;line-height:1.4}
+.pending-mode{color:#ffd2a8;font-size:12px}
+.toggle{padding:3px;width:40px;flex-shrink:0;background:#414058;justify-content:start;border-radius:24px}.toggle i{height:16px;width:16px;background:#fff;border-radius:50%;transition:transform .3s cubic-bezier(.2,1.4,.4,1)}.toggle[aria-checked=true]{background:#6954dc}.toggle[aria-checked=true] i{transform:translateX(16px)}
+form{display:flex;gap:8px;align-items:center;border-radius:16px;background:linear-gradient(#16152c,#16152c) padding-box,linear-gradient(110deg,#66dce797,#968bff9c,#e585db80) border-box;border:1px solid transparent;padding:7px;margin-bottom:12px}form:focus-within{box-shadow:0 0 0 2px #747bde4a}
+form input{min-width:0;flex:1;padding-left:8px;outline:none}form button,form button:hover:enabled{background:linear-gradient(135deg,#87eaff,#b2a0ff);color:#16132f;padding:9px}form button svg{width:18px;height:18px}
+nav{margin:12px 0}nav button{flex:1;padding:9px 5px}.stop{color:#ffaaa9;background:#f0748210;border-color:#ff859733}
+article{margin-top:14px}h2,summary{display:flex;gap:9px;align-items:center;font-weight:570}h2 svg,summary svg{color:#b7afff}summary{cursor:pointer}summary svg:last-child,.step small{margin-left:auto}details[open] summary svg:last-child{transform:rotate(90deg)}
+article p,.step{margin-top:10px}.stack,.notice{display:grid;gap:12px}.stack{margin-top:15px}label,.step{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px}select,option{background:#201d38}input{accent-color:#9488ff}.notice{color:#ffc495;font-size:13px}pre{white-space:pre-wrap;max-height:220px;overflow:auto;color:#c9ecff;font:13px/1.55 "Segoe UI",sans-serif}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}.chips span{padding:4px 8px;border-radius:8px;background:#7875f01a;color:#c8bcff;font-size:11px}
+.orb{--color:#9287ff;--speed:17s;width:104px;height:104px;margin:auto;position:relative;isolation:isolate;will-change:transform}
+.orb div,.spin i,.spin b{position:absolute;inset:0;border-radius:50%}
+.aura{box-shadow:0 0 42px var(--color);background:var(--color);animation:breathe 4s ease-in-out infinite alternate;will-change:transform,opacity}
+.well{overflow:hidden;background:radial-gradient(circle at 45% 40%,#6555b1 0,#2a2055 42%,#0f102c 70%);box-shadow:inset 3px 3px 9px #7decff91,inset -3px -4px 12px #d75df8b3,0 0 0 1px #d4ceff68}
+.spin,.spark{animation:spin var(--speed) linear infinite;will-change:transform}.spin i{inset:10% 22%;border:solid;border-width:7px 2px 1px;border-radius:70% 30% 60% 40%}.spin b{inset:31%;background:radial-gradient(ellipse at 32% 29%,white,#85f0ff 14%,var(--color) 44%,#150e41 80%);box-shadow:0 0 16px var(--color)}
+.spark{inset:-7px!important;border:1px solid #b8b9ff27;animation-direction:reverse}.spark:before,.spark:after{content:'';position:absolute;width:4px;height:4px;left:20%;top:8%;background:#74f1fd;box-shadow:0 0 8px cyan;border-radius:100%}.spark:after{left:94%;top:67%;background:#ffabef}
+.Thinking{--speed:2.4s}.Thinking b{animation:pulse 1.2s infinite alternate}.Observing{--color:#5cebf8;--speed:7s}.Observing .wave{border:1px solid var(--color);animation:wave 2s infinite}.Observing .scan{background:linear-gradient(transparent 48%,#4eebff90,transparent 52%);animation:scan 2s infinite}
+.Executing{--speed:1.5s}.Waiting{--color:#ffba60;--speed:25s}.Completed{--color:#38f6ce}.Completed .wave{animation:wave .75s;border:1px solid var(--color)}.Failed,.Partially,.Budget{--color:#ff827b}.Paused *{animation-play-state:paused!important}.hidden-ui *{animation-play-state:paused!important}
+@keyframes spin{to{transform:rotate(1turn)}}@keyframes breathe{from{opacity:.22;transform:scale(.84)}to{opacity:.5;transform:scale(1.05)}}@keyframes pulse{to{transform:scale(1.18)}}@keyframes wave{to{transform:scale(1.48);opacity:0}}@keyframes scan{from{transform:translateY(-55%)}to{transform:translateY(55%)}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.aura{opacity:.35}}

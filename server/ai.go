@@ -1034,14 +1034,17 @@ func nativeGeminiTools() []geminiToolSet {
 			Parameters: objectSchema(map[string]any{
 				"expression": stringSchema("Arithmetic expression (digits, ., +, -, *, /, %, parentheses)."),
 			}, "expression")},
-		{Name: "browser_dom_action", Description: "Perform scoped semantic browser automation (navigate, find elements, click, select profile, search, wait for transition, read visible text) without accessing cookies or passwords.",
+		{Name: "browser_dom_action", Description: "Perform scoped semantic browser automation via EXPaiBr (navigate, tabs, find/click elements, select profile, search, insert text, select option, scroll, history, wait for transition, read visible text/article/headings/section/tables/links) without accessing cookies or passwords.",
 			Parameters: objectSchema(map[string]any{
-				"operation":    stringSchema("Browser automation operation.", "navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text"),
+				"operation":    stringSchema("Browser automation operation.", "navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text", "read_article", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab", "scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links"),
 				"browser":      stringSchema("Optional browser.", browsers...),
-				"url":          stringSchema("HTTP/HTTPS URL for navigate."),
-				"target":       stringSchema("Profile or control label for click_element or select_profile."),
+				"url":          stringSchema("HTTP/HTTPS URL for navigate or open_tab."),
+				"target":       stringSchema("Profile, section, or control label."),
 				"element_name": stringSchema("Optional semantic control name."),
 				"query":        stringSchema("Search phrase for search."),
+				"text":         stringSchema("Exact text or option value for insert_text or select_option."),
+				"direction":    stringSchema("Scroll direction.", "up", "down", "top", "bottom"),
+				"value":        map[string]any{"type": "INTEGER", "description": "Tab ID for switch_tab."},
 			}, "operation")},
 		{Name: "power_action", Description: "Lock, sleep, restart, or shut down Windows. Lock and sleep run automatically; restart and shutdown require explicit local approval.",
 			Parameters: objectSchema(map[string]any{
@@ -1889,10 +1892,13 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 		}
 		return command{Command: call.Name}, args, nil
 	case "browser_dom_action":
-		if err := validateKeys([]string{"operation"}, "browser", "url", "target", "element_name", "query"); err != nil {
+		if err := validateKeys([]string{"operation"}, "browser", "url", "target", "element_name", "query", "text", "direction", "value"); err != nil {
 			return command{}, args, err
 		}
-		operation, err := stringValue("operation", "navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text")
+		operation, err := stringValue("operation",
+			"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text",
+			"read_article", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab",
+			"scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links")
 		if err != nil {
 			return command{}, args, errors.New("browser_dom_action operation is not allowlisted")
 		}
@@ -1925,6 +1931,23 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			requested.Query, err = stringValue("query")
 			if err != nil {
 				return command{}, args, errors.New("query must be a string")
+			}
+		}
+		if _, exists := call.Args["text"]; exists {
+			requested.Text, err = stringValue("text")
+			if err != nil {
+				return command{}, args, errors.New("text must be a string")
+			}
+		}
+		if _, exists := call.Args["direction"]; exists {
+			requested.Direction, err = stringValue("direction", "up", "down", "top", "bottom")
+			if err != nil {
+				return command{}, args, errors.New("direction must be up, down, top, or bottom")
+			}
+		}
+		if _, exists := call.Args["value"]; exists {
+			if err := json.Unmarshal(call.Args["value"], &requested.Value); err != nil {
+				return command{}, args, errors.New("value must be an integer")
 			}
 		}
 		if !validCommand(requested) {

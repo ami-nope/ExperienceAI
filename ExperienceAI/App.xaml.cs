@@ -18,6 +18,7 @@ public partial class App : System.Windows.Application
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
         _mainWindow = new MainWindow();
         _mainWindow.Show();
+        _ = Task.Run(() => BrowserCompanion.ListenAsync(CancellationToken.None));
 
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Open", null, (_, _) => ShowMainWindow());

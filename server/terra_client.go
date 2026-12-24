@@ -703,16 +703,19 @@ func terraVisualFunctionTools() []any {
 	out = append(out, map[string]any{
 		"type":        "function",
 		"name":        "browser_dom_action",
-		"description": "Preferred semantic browser automation (navigate, find_elements, click_element, select_profile, search, wait_transition, read_visible_text) before taking screenshots. Never accesses cookies or passwords.",
+		"description": "Preferred semantic browser automation via EXPaiBr (navigate, open_tab, list_tabs, switch_tab, find_elements, click_element, select_profile, search, insert_text, select_option, scroll, go_back, go_forward, wait_transition, read_visible_text, read_article, read_headings, find_section, read_tables, read_links) before taking screenshots. Never accesses cookies or passwords.",
 		"parameters": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"operation":    map[string]any{"type": "string", "enum": []string{"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text"}},
+				"operation":    map[string]any{"type": "string", "enum": []string{"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text", "read_article", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab", "scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links"}},
 				"browser":      map[string]any{"type": "string", "enum": []string{"default", "chrome", "brave", "edge", "firefox"}},
 				"url":          map[string]any{"type": "string"},
 				"target":       map[string]any{"type": "string"},
 				"element_name": map[string]any{"type": "string"},
 				"query":        map[string]any{"type": "string"},
+				"text":         map[string]any{"type": "string"},
+				"direction":    map[string]any{"type": "string", "enum": []string{"up", "down", "top", "bottom"}},
+				"value":        map[string]any{"type": "integer"},
 			},
 			"required": []string{"operation"},
 		},

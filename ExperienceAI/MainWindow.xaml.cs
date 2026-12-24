@@ -88,8 +88,17 @@ public partial class MainWindow : Window
                 TaskProgressText.Text = status.Active ? "Running native desktop action…" : "";
             }
         });
+        var browserActive = false;
+        BrowserCompanion.CanSample = () => _visualGate.IsEnabled;
+        BrowserCompanion.Status += (state, running) => Dispatcher.BeginInvoke(() =>
+        {
+            if (!_nativeActionActive && _activeTask is null && (running || browserActive))
+                _actionHud.UpdateStatus(new NativeActionStatus(running, "EXPaiBr", state));
+            browserActive = running;
+        });
         _actionHud.CancelRequested += () =>
         {
+            if (browserActive) BrowserCompanion.Stop();
             _borderHoldTimer.Stop();
             _nativeActionActive = false;
             _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty), immediateHide: true);
@@ -390,6 +399,7 @@ public partial class MainWindow : Window
 
     private void EmergencyStop()
     {
+        BrowserCompanion.Stop();
         _diagnostics?.Reset();
         var wasEnabled = _visualGate.IsEnabled;
         _visualGate.EmergencyStop();

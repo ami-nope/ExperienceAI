@@ -37,10 +37,15 @@ var (
 	visualOnlyPattern     = regexp.MustCompile(`(?i)\b(visual[- ]only|pure\s+visual|screenshots?\s+only|using\s+screenshots?|without\s+native\s+arithmetic|visual\s+diagnostic)\b`)
 	semanticOnlyPattern   = regexp.MustCompile(`(?i)\b(semantic\s+(?:controls?|interaction|calculator|mode|workflow|execution|task|steps?|grounding|elements?)|accessible\s+controls?|ui\s+automation|uia|element[_\s-]?ids?|select\s+the\s+actual\s+.+\s+controls?)\b`)
 	calculatorExprPattern = regexp.MustCompile(`(?i)(?:(?:open|launch|start|use)\s+(?:the\s+)?calculator\s+(?:and|to)\s+(?:calculate|compute|solve|evaluate|type)\s+([0-9.\s+\-*/%()x×÷]+)|(?:calculate|compute|evaluate)\s+([0-9.\s+\-*/%()x×÷]+)\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)`)
-	complexBrowserPattern = regexp.MustCompile(`(?i)\b(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|chatgpt)\b.*\b(and|profile|select|pick|choose|click|play|search|watch|continue|scroll|navigate|sign)\b|\b(in\s+(?:chrome|edge|brave|firefox)|open\s+(?:a\s+)?(?:website|webpage|page)\s+and|go\s+to\s+\S+\s+and)\b|\bselect\s+(?:the\s+)?profile\b|\bwho'?s\s+watching\b`)
+	complexBrowserPattern = regexp.MustCompile(`(?i)\b(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|chatgpt|wikipedia)\b.*\b(and|profile|select|pick|choose|click|play|search|watch|continue|scroll|navigate|sign|find|glossary|section|show)\b|\b(in\s+(?:chrome|edge|brave|firefox)|open\s+(?:a\s+)?(?:website|webpage|page)\s+and|go\s+to\s+\S+\s+and)\b|\bselect\s+(?:my\s+|the\s+)?(?:[A-Za-z0-9 _-]{2,24}\s+)?profile\b|\bwho'?s\s+watching\b`)
+	browserReadHeadings   = regexp.MustCompile(`(?i)\bread\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page)\b.*\b(?:title|headings?|sections?)\b|\b(?:report|list|get)\s+(?:the\s+)?(?:page\s+)?title\s+and\s+(?:first\s+(?:three|3)\s+)?(?:section\s+)?headings?\b`)
+	browserReadArticle    = regexp.MustCompile(`(?i)^\s*(?:please\s+)?read\s+(?:the\s+|this\s+)?(?:current\s+)?(?:article|webpage|web\s*page|page)(?:\s+text)?\s*[.!?]*\s*$`)
+	browserFindSection    = regexp.MustCompile(`(?i)^\s*(?:please\s+)?find\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 _-]{1,48})\s+section\s+(?:of|on|in)\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page)\s*[.!?]*\s*$`)
+	browserListTabs       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:list|show)\s+(?:my\s+|all\s+)?(?:open\s+|authorized\s+)?browser\s+tabs\s*[.!?]*\s*$`)
 	multiStepGuiPattern   = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?[a-z0-9 _.-]+\s+and\s+(?:click|press|select|choose|fill|navigate|find|read|check|verify|enter|submit|type)\b`)
 	extendedTaskPattern   = regexp.MustCompile(`(?i)\b(extended|thorough|long[- ]running|keep trying|complete workflow|multi[- ]step)\b`)
-	profileSelectPattern  = regexp.MustCompile(`(?i)\b(?:select|pick|choose|open)\s+(?:the\s+)?(?:profile\s+)?["']?([A-Za-z0-9 _-]{2,32})["']?(?:\s+profile)?\b`)
+	profileSelectPattern  = regexp.MustCompile(`(?i)\b(?:select|pick|choose)\s+(?:my\s+|the\s+)?(?:profile\s+)?["']?([A-Za-z0-9_-]{2,24})["']?(?:\s+profile)?\b`)
+	searchQueryPattern    = regexp.MustCompile(`(?i)\bsearch\s+(?:for\s+)?["']?([^"',;.!?]{2,80})["']?(?:\s+(?:and|then)\b|[,.!?]|$)`)
 	knownSiteURLs         = map[string]string{
 		"netflix":     "https://www.netflix.com/",
 		"prime video": "https://www.primevideo.com/",
@@ -49,6 +54,7 @@ var (
 		"twitch":      "https://www.twitch.tv/",
 		"chatgpt":     "https://chatgpt.com/",
 		"google":      "https://www.google.com/",
+		"wikipedia":   "https://en.wikipedia.org/",
 	}
 )
 
@@ -166,7 +172,46 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 			return taskClassification{Kind: taskKindVisualAutopilot, ExecutionMode: "semantic", TargetApp: app, Deadline: visualDeadline, CompletionCriteria: "Verify requested controls and fresh display"}
 		}
 	}
-	// 2. Explicit Calculator arithmetic (0 AI calls, verified display result).
+	// 2. Deterministic current-page EXPaiBr reads (0 AI calls, verbatim result).
+	if browserReadHeadings.MatchString(trimmed) {
+		return taskClassification{
+			Kind:          taskKindNativeCommand,
+			NativeCall:    nativeCall("browser_dom_action", map[string]any{"operation": "read_headings"}),
+			HasNativeCall: true,
+			Cacheable:     false,
+			Deadline:      nativeRoutineDeadline,
+		}
+	}
+	if fm := browserFindSection.FindStringSubmatch(trimmed); len(fm) == 2 {
+		section := strings.TrimSpace(fm[1])
+		return taskClassification{
+			Kind:          taskKindNativeCommand,
+			NativeCall:    nativeCall("browser_dom_action", map[string]any{"operation": "find_section", "target": section}),
+			HasNativeCall: true,
+			Cacheable:     false,
+			Deadline:      nativeRoutineDeadline,
+		}
+	}
+	if browserReadArticle.MatchString(trimmed) {
+		return taskClassification{
+			Kind:          taskKindNativeCommand,
+			NativeCall:    nativeCall("browser_dom_action", map[string]any{"operation": "read_article"}),
+			HasNativeCall: true,
+			Cacheable:     false,
+			Deadline:      nativeRoutineDeadline,
+		}
+	}
+	if browserListTabs.MatchString(trimmed) {
+		return taskClassification{
+			Kind:          taskKindNativeCommand,
+			NativeCall:    nativeCall("browser_dom_action", map[string]any{"operation": "list_tabs"}),
+			HasNativeCall: true,
+			Cacheable:     false,
+			Deadline:      nativeRoutineDeadline,
+		}
+	}
+
+	// 2b. Explicit Calculator arithmetic (0 AI calls, verified display result).
 	if calculatorReadPattern.MatchString(trimmed) {
 		return taskClassification{Kind: taskKindNativeCommand,
 			NativeCall: nativeCall("calculator_read_display", map[string]any{}), HasNativeCall: true,
@@ -225,7 +270,8 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 		profile := ""
 		if pm := profileSelectPattern.FindStringSubmatch(trimmed); len(pm) == 2 {
 			candidate := strings.TrimSpace(pm[1])
-			if candidate != "" && !strings.EqualFold(candidate, "netflix") && !strings.EqualFold(candidate, "youtube") {
+			lowerCand := strings.ToLower(candidate)
+			if candidate != "" && lowerCand != "netflix" && lowerCand != "youtube" && lowerCand != "wikipedia" && lowerCand != "the" && lowerCand != "this" && lowerCand != "my" {
 				profile = candidate
 			}
 		}

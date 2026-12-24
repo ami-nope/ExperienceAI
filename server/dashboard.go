@@ -80,7 +80,30 @@ func (b *bridge) dashboardOverview(response http.ResponseWriter, request *http.R
 	}
 	tasks := b.visualTasks.listAll()
 
+	b.sessionsM.RLock()
+	var browser []string
+	var browserDetails []browserSessionStatus
+	for _, s := range b.sessions {
+		s.browserMu.Lock()
+		if s.browserState != "" {
+			label := s.browserState
+			if s.browserMode != "" {
+				label += " (" + s.browserMode + ")"
+			}
+			browser = append(browser, label)
+			browserDetails = append(browserDetails, browserSessionStatus{
+				Phase:     s.browserState,
+				Mode:      s.browserMode,
+				Autopilot: s.browserAutopilot,
+				UpdatedAt: s.browserUpdatedAt,
+			})
+		}
+		s.browserMu.Unlock()
+	}
+	b.sessionsM.RUnlock()
 	payload := map[string]any{
+		"expaibr":        browser,
+		"expaibr_status": browserDetails,
 		"generated_at": time.Now().UTC(),
 		"routing": map[string]any{
 			"native_enabled":    true,
@@ -228,6 +251,7 @@ button{cursor:pointer}
   <div><input id="tok" type="password" placeholder="Dashboard Bearer Token"> <button onclick="loadAll()">Load</button></div>
 </div>
 <div id="err" class="muted" style="color:#ffa8b3;margin-bottom:12px"></div>
+<div id="expaibr" class="muted"></div>
 <div class="grid">
   <div class="card"><div class="muted">AICredits INR Balance</div><div class="val" id="bal">—</div><div class="muted" id="balMeta"></div></div>
   <div class="card"><div class="muted">Today Visual Spend</div><div class="val" id="spend">—</div><div class="muted" id="budgetMeta"></div></div>
@@ -248,6 +272,7 @@ async function loadAll(){
   el('err').textContent='';
   try{
     const d=await api('/api/v1/dashboard/overview');
+    el('expaibr').textContent=(d.expaibr||[]).length?'EXPaiBr · '+d.expaibr.join(' · '):'';
     const u=d.usage||{},r=d.routing||{};
     el('bal').textContent=u.balance_inr!=null?('₹'+u.balance_inr.toFixed(2)):'N/A';
     el('balMeta').textContent=u.credits_exhausted?'Credits exhausted':'Cached live wallet balance';

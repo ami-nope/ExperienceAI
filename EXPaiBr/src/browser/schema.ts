@@ -1,0 +1,62 @@
+import {z} from 'zod'
+export const sensitive=/(?:password|passcode|secret|one.time.code|token|sessionid|credit.card|card.number|authorization|api.?key|cvv|otp\b|cookie|sign.in|log.in|billing|payment|bank.account|\d(?:[ -]?\d){12,})/i
+export const danger=/\b(delete|remove|buy|send|purchase|pay|order|transfer|checkout|confirm|submit|save|publish|subscribe|agree|account|install|upload|grant|allow|accept|reset|unsubscribe)\b/i
+export function site(raw=''){
+ try{const u=new URL(raw);if(/^https?:$/.test(u.protocol)&&!u.username&&!u.password&&!sensitive.test(decodeURIComponent(raw))&&!['chromewebstore.google.com','microsoftedge.microsoft.com'].includes(u.hostname))return u.origin}catch{}
+ return ''
+}
+export function clean(s:string,n=100){return sensitive.test(s)?'':s.replace(/https?:\/\/\S+/g,'[link]').replace(/\S+@\S+\.\S+/g,'[email]').replace(/[\w-]{32,}/g,'[redacted]').replace(/\s+/g,' ').trim().slice(0,n)}
+const name=z.string().min(1).max(160).refine(v=>!sensitive.test(v))
+const url=z.string().max(512).refine(v=>!!site(v))
+export const step=z.union([
+ z.strictObject({op:z.enum(['read','article','headings','paragraphs','tables','links','controls','status','tabs','reload','back','forward','close','snapshot'])}),
+ z.strictObject({op:z.enum(['navigate','open']),url}),
+ z.strictObject({op:z.literal('switch'),tab:z.number().int().positive()}),
+ z.strictObject({op:z.literal('scroll'),value:z.enum(['up','down','top','bottom'])}),
+ z.strictObject({op:z.enum(['click','expand','focus','play','pause','wait','section']),target:name}),
+ z.strictObject({op:z.enum(['insert','select']),target:name,value:name}),
+ z.strictObject({op:z.literal('search'),value:name})
+])
+export const plan=z.array(step).min(1).max(8)
+export type Step=z.infer<typeof step>
+export type Control={id:string,name:string,role:string,link?:string}
+export type Heading={level:number,text:string}
+export type TabSummary={id:number,title:string,origin:string,active:boolean}
+export type Evidence={
+ controls:Control[],
+ text:string,
+ url:string,
+ title:string,
+ headings?:Heading[],
+ sectionText?:string,
+ tabs?:TabSummary[],
+ readyMs:number,
+ queryMs:number,
+ actionMs:number,
+ verifyMs:number,
+ transitionMs?:number,
+ loading:boolean,
+ dialogs:number
+}
+export const phases=['Idle','Queued','Thinking','Observing','Executing','Waiting for page','Waiting for user','Recovering','Paused','Completed','Partially completed','Failed','Cancelled','Budget exhausted'] as const
+export type Phase=typeof phases[number]
+export type AccessMode='Restricted'|'Trusted sites'|'Browser Autopilot'
+export const defaults={
+ armed:false,
+ mode:'Restricted' as AccessMode,
+ autopilotGranted:false,
+ origins:[] as string[],
+ tab:0,
+ origin:'',
+ overlay:true,
+ capture:'Off' as 'Off'|'On demand'|'Change-gated',
+ share:true
+}
+export type Settings=typeof defaults
+export function allowed(p:Settings,id:number,raw:string,privateTab=false){
+ const origin=site(raw)
+ if(!p.armed||privateTab||!origin)return false
+ if(p.mode==='Browser Autopilot')return !!p.autopilotGranted
+ if(p.mode==='Trusted sites')return p.origins.includes(origin)
+ return p.tab===id&&origin===p.origin
+}

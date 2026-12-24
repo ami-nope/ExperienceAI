@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "EXPaiBr",
+  "icons": {"128":"orb.png"},
+  "version": "1.0.0",
+  "minimum_chrome_version": "116",
+  "description": "ExperienceAI companion for authorized browser tasks.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr/MsIsiz4KvlYoNcs9vfd1Rq0BHhhg4DGNmCTyohtk6w2lQM/ds8bhIFjf6+Y0KmXB6/O0TBaqCD4mHEWfctHTwHEpnAqlUKxvqwQWp/sXs2JXl0Mj2R2R7Ehyq60MDWiEi59whjJloPpzMiPLdK0HmSCEDyZQjN8SWFITVaLGcYZNnTu1/4Zg0IprDQoHyRJoC2I/ugFFTDDjSrq4p46Vi+Y5W5jTey/W687RtifpLaiycQuWOeQSWoFO2nXBdw4qLihs2HlW6/5fH3MAGWWB2aierr799Ay3WLdqaCFf+iS+qUDS+odWvrjHnywGyfJFg+zDsSQFwFVmi9mrFOxQIDAQAB",
+  "incognito": "not_allowed",
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "panel.html"
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "sidePanel",
+    "storage",
+    "nativeMessaging",
+    "webNavigation",
+    "alarms"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "commands": {
+    "stop": {
+      "suggested_key": {
+        "default": "Alt+Shift+X"
+      },
+      "description": "Emergency stop and disarm EXPaiBr"
+    }
+  }
+}

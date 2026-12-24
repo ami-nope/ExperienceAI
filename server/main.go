@@ -251,6 +251,7 @@ type command struct {
 }
 
 type commandReply struct {
+	BrowserEvent       *browserEvent   `json:"expaibr,omitempty"`
 	ID                 string          `json:"id"`
 	OK                 bool            `json:"ok"`
 	Message            string          `json:"message"`
@@ -297,14 +298,22 @@ type pendingCommand struct {
 }
 
 type deviceSession struct {
-	deviceID   string
-	connection *websocket.Conn
-	writeMu    sync.Mutex
-	commandMu  sync.Mutex
-	pendingMu  sync.Mutex
-	pending    map[string]pendingCommand
-	done       chan struct{}
-	stopOnce   sync.Once
+	browserMu        sync.Mutex
+	browserState     string
+	browserMode      string
+	browserAutopilot bool
+	browserUpdatedAt time.Time
+	browserRun       *browserRun
+	browserID        string
+	cancelBrowser    func()
+	deviceID         string
+	connection    *websocket.Conn
+	writeMu       sync.Mutex
+	commandMu     sync.Mutex
+	pendingMu     sync.Mutex
+	pending       map[string]pendingCommand
+	done          chan struct{}
+	stopOnce      sync.Once
 }
 
 func newDeviceSession(deviceID string, connection *websocket.Conn) *deviceSession {
@@ -703,6 +712,10 @@ func (b *bridge) readMessages(session *deviceSession) {
 			b.unregister(session, err)
 			return
 		}
+		if reply.BrowserEvent != nil {
+			b.handleBrowser(session, *reply.BrowserEvent)
+			continue
+		}
 		session.pendingMu.Lock()
 		pending, exists := session.pending[reply.ID]
 		if exists {
@@ -942,26 +955,45 @@ func validCommand(requested command) bool {
 		return requested.App == "" && requested.Operation == "" && requested.Query == "" && requested.Text == ""
 	case "browser_dom_action":
 		op := strings.ToLower(requested.Operation)
-		if !oneOf(op, "navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text") {
+		if !oneOf(op,
+			"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text",
+			"read_article", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab",
+			"scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links") {
 			return false
 		}
 		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox") {
 			return false
 		}
-		if op == "navigate" {
+		switch op {
+		case "navigate", "open_tab":
 			return safeHTTPURL(requested.URL)
-		}
-		if op == "search" {
-			return strings.TrimSpace(requested.Query) != "" && len(requested.Query) <= 512
-		}
-		if op == "click_element" || op == "select_profile" {
+		case "search":
+			return strings.TrimSpace(requested.Query) != "" && len(requested.Query) <= 512 && !containsCredentialKeyword(requested.Query)
+		case "click_element", "select_profile", "find_section":
 			label := strings.TrimSpace(requested.Target)
 			if label == "" {
 				label = strings.TrimSpace(requested.ElementName)
 			}
-			return label != "" && len(label) <= 160
+			return label != "" && len(label) <= 160 && !containsCredentialKeyword(label)
+		case "select_option", "insert_text":
+			label := strings.TrimSpace(requested.Target)
+			if label == "" {
+				label = strings.TrimSpace(requested.ElementName)
+			}
+			val := strings.TrimSpace(requested.Text)
+			if val == "" {
+				val = strings.TrimSpace(requested.Query)
+			}
+			return label != "" && len(label) <= 160 && val != "" && len(val) <= 512 &&
+				!containsCredentialKeyword(label) && !containsCredentialKeyword(val)
+		case "scroll":
+			dir := strings.ToLower(strings.TrimSpace(firstNonEmpty(requested.Direction, firstNonEmpty(requested.Target, requested.Query))))
+			return oneOf(dir, "", "up", "down", "top", "bottom")
+		case "switch_tab":
+			return requested.Value > 0
+		default:
+			return true
 		}
-		return true
 	case "power_action":
 		return oneOf(strings.ToLower(requested.Operation), "lock", "sleep", "restart", "shutdown")
 	default:

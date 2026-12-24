@@ -79,6 +79,15 @@ public sealed class WebSocketConnection
         });
         var dispatchWorker = DispatchQueueAsync(
             socket, dispatchQueue.Reader, dispatchCancellation.Token, sendLock);
+        Func<byte[], Task> forwardBrowser = async data =>
+        {
+            using var doc = JsonDocument.Parse(data);
+            var body = JsonSerializer.SerializeToUtf8Bytes(new { expaibr = doc.RootElement });
+            await sendLock.WaitAsync(dispatchCancellation.Token);
+            try { await socket.SendAsync(body, WebSocketMessageType.Text, true, dispatchCancellation.Token); }
+            finally { sendLock.Release(); }
+        };
+        BrowserCompanion.SetVpsForward(forwardBrowser);
         try
         {
             while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
@@ -91,6 +100,14 @@ public sealed class WebSocketConnection
                     break;
                 }
 
+                using (var envelope = JsonDocument.Parse(payload))
+                {
+                    if (envelope.RootElement.TryGetProperty("expaibr", out var answer))
+                    {
+                        await BrowserCompanion.ReceiveFromVpsAsync(answer.Clone());
+                        continue;
+                    }
+                }
                 var command = DeserializeCommand(payload);
                 if (command is null)
                     continue;
@@ -117,6 +134,7 @@ public sealed class WebSocketConnection
         }
         finally
         {
+            BrowserCompanion.ClearVpsForward(forwardBrowser);
             dispatchCancellation.Cancel();
             dispatchQueue.Writer.TryComplete();
             await dispatchWorker;

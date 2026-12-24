@@ -108,11 +108,70 @@ func compileExecutionPlan(objective string, c taskClassification, primaryProvide
 	switch c.Kind {
 	case taskKindComplexBrowser:
 		plan.Complexity = "multi_step_browser"
+		searchMatch := searchQueryPattern.FindStringSubmatch(objective)
+		searchQuery := ""
+		if len(searchMatch) == 2 {
+			searchQuery = strings.TrimSpace(searchMatch[1])
+		}
+		lowerObj := strings.ToLower(objective)
+		wantsGlossary := strings.Contains(lowerObj, "glossary")
+		wantsShowPage := strings.Contains(lowerObj, "show's page") || strings.Contains(lowerObj, "open the show")
+		if searchQuery == "" && !wantsGlossary && !wantsShowPage {
+			navGoal := "Navigate to the requested site when required"
+			if c.TargetSite != "" {
+				navGoal = "Navigate to " + c.TargetSite
+			}
+			interactGoal := "Complete the requested browser interaction"
+			if c.ProfileName != "" {
+				interactGoal = "Select profile " + c.ProfileName + " and wait for page transition"
+			}
+			plan.Steps = append(plan.Steps,
+				step("resolve_target", "Resolve the authorized browser tab", "native", []string{"window_resolution"}, nil, "none", "window_foreground"),
+				step("navigate", navGoal, "semantic_browser", []string{"browser_dom_action"}, []string{"resolve_target"}, "after_action", "page_transition"),
+				step("interact", interactGoal, visualProvider, []string{"ui_automation", "visual_grounding"}, []string{"navigate"}, "on_demand", "ui_state_progressed"),
+				step("verify", "Verify the requested page or application state", "native", []string{"browser_state", "ui_automation"}, []string{"interact"}, "on_demand", "completion_verified"),
+			)
+			break
+		}
+		prev := "resolve_tab"
 		plan.Steps = append(plan.Steps,
-			step("resolve_target", "Resolve the authorized browser window", "native", []string{"window_resolution"}, nil, "none", "window_foreground"),
-			step("navigate", "Navigate to the requested site when required", "semantic_browser", []string{"browser_dom_action"}, []string{"resolve_target"}, "after_action", "page_transition"),
-			step("interact", "Complete the requested browser interaction", visualProvider, []string{"ui_automation", "visual_grounding"}, []string{"navigate"}, "on_demand", "ui_state_progressed"),
-			step("verify", "Verify the requested page or application state", "native", []string{"browser_state", "ui_automation"}, []string{"interact"}, "on_demand", "completion_verified"),
+			step("resolve_tab", "Resolve or create an authorized browser tab", "semantic_browser", []string{"browser_dom_action"}, nil, "none", "window_foreground"),
+		)
+		if c.TargetSite != "" {
+			plan.Steps = append(plan.Steps,
+				step("navigate", "Navigate to "+c.TargetSite+" if not already open", "semantic_browser", []string{"browser_dom_action"}, []string{prev}, "after_action", "page_transition"),
+				step("wait_ready", "Wait for initial page readiness", "semantic_browser", []string{"browser_dom_action"}, []string{"navigate"}, "after_action", "page_ready"),
+			)
+			prev = "wait_ready"
+		}
+		if c.ProfileName != "" {
+			plan.Steps = append(plan.Steps,
+				step("select_profile", "Select profile "+c.ProfileName, "semantic_browser", []string{"browser_dom_action"}, []string{prev}, "after_action", "profile_selected"),
+				step("wait_browse_ready", "Wait for profile chooser to close and main UI to load", "semantic_browser", []string{"browser_dom_action"}, []string{"select_profile"}, "after_action", "page_transition"),
+			)
+			prev = "wait_browse_ready"
+		}
+		if searchQuery != "" {
+			plan.Steps = append(plan.Steps,
+				step("search", "Search for "+searchQuery, "semantic_browser", []string{"browser_dom_action"}, []string{prev}, "after_action", "search_submitted"),
+				step("wait_results", "Wait for search results to stabilize", "semantic_browser", []string{"browser_dom_action"}, []string{"search"}, "after_action", "results_ready"),
+			)
+			prev = "wait_results"
+		}
+		if wantsShowPage {
+			plan.Steps = append(plan.Steps,
+				step("select_result", "Open the matching result page", "semantic_browser", []string{"browser_dom_action"}, []string{prev}, "after_action", "ui_state_progressed"),
+			)
+			prev = "select_result"
+		}
+		if wantsGlossary {
+			plan.Steps = append(plan.Steps,
+				step("find_glossary", "Locate the Glossary section on the page", "semantic_browser", []string{"browser_dom_action"}, []string{prev}, "after_action", "section_located"),
+			)
+			prev = "find_glossary"
+		}
+		plan.Steps = append(plan.Steps,
+			step("read_and_verify", "Read observed content and verify completion criteria", "semantic_browser", []string{"browser_dom_action"}, []string{prev}, "on_demand", "completion_verified"),
 		)
 	case taskKindVisualAutopilot:
 		if c.ExecutionMode == "semantic" {

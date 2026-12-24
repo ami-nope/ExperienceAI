@@ -3246,7 +3246,20 @@ func executeVisualFunctionCall(
 				PageURL          string `json:"page_url"`
 				NavigationStatus string `json:"navigation_status"`
 				VisibleText      string `json:"visible_text"`
-				Elements         []struct {
+				SectionText      string `json:"section_text"`
+				Loading          bool   `json:"loading"`
+				Headings         []struct {
+					Level int    `json:"level"`
+					Text  string `json:"text"`
+				} `json:"headings"`
+				Tabs []struct {
+					ID     int    `json:"id"`
+					Title  string `json:"title"`
+					Origin string `json:"origin"`
+					Active bool   `json:"active"`
+				} `json:"tabs"`
+				Timings  map[string]float64 `json:"timings"`
+				Elements []struct {
 					Name    string `json:"name"`
 					Role    string `json:"role"`
 					Enabled bool   `json:"enabled"`
@@ -3264,8 +3277,39 @@ func executeVisualFunctionCall(
 					}
 				}
 				if browser.VisibleText != "" {
-					outcome.result["visible_text"] = truncateUTF8(redactSensitiveText(browser.VisibleText), 1200)
+					outcome.result["visible_text"] = truncateUTF8(redactSensitiveText(browser.VisibleText), 1800)
 				}
+				if browser.SectionText != "" {
+					outcome.result["section_text"] = truncateUTF8(redactSensitiveText(browser.SectionText), 1800)
+				}
+				if len(browser.Headings) > 0 {
+					hs := make([]map[string]any, 0, min(len(browser.Headings), 20))
+					for _, h := range browser.Headings {
+						text := strings.TrimSpace(redactSensitiveText(h.Text))
+						if text == "" {
+							continue
+						}
+						hs = append(hs, map[string]any{"level": h.Level, "text": truncateUTF8(text, 160)})
+						if len(hs) == 20 {
+							break
+						}
+					}
+					outcome.result["headings"] = hs
+				}
+				if len(browser.Tabs) > 0 {
+					ts := make([]map[string]any, 0, min(len(browser.Tabs), 20))
+					for _, tb := range browser.Tabs {
+						ts = append(ts, map[string]any{"id": tb.ID, "title": truncateUTF8(redactSensitiveText(tb.Title), 120), "origin": truncateUTF8(tb.Origin, 120), "active": tb.Active})
+						if len(ts) == 20 {
+							break
+						}
+					}
+					outcome.result["tabs"] = ts
+				}
+				if len(browser.Timings) > 0 {
+					outcome.result["timings"] = browser.Timings
+				}
+				outcome.result["loading"] = browser.Loading
 				if len(browser.Elements) > 0 {
 					items := make([]map[string]any, 0, min(len(browser.Elements), 60))
 					for _, element := range browser.Elements {
@@ -3517,7 +3561,12 @@ func visualCommandMutatesDesktop(requested command) bool {
 	case "visual_action", "launch_visual_app":
 		return true
 	case "browser_dom_action":
-		return requested.Operation != "find_elements" && requested.Operation != "read_visible_text" && requested.Operation != "wait_transition"
+		switch requested.Operation {
+		case "find_elements", "read_visible_text", "read_article", "read_headings", "find_section", "list_tabs", "read_tables", "read_links", "wait_transition":
+			return false
+		default:
+			return true
+		}
 	case "calculator_action":
 		return true
 	default:
