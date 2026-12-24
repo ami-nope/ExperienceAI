@@ -39,6 +39,7 @@ type logRecord struct {
 	OK                 *bool                      `json:"ok,omitempty"`
 	Message            string                     `json:"message,omitempty"`
 	Model              string                     `json:"model,omitempty"`
+	Provider           string                     `json:"provider,omitempty"`
 	LatencyMS          int64                      `json:"latency_ms,omitempty"`
 	IntentParseMS      int64                      `json:"intent_parse_ms,omitempty"`
 	WebSocketMS        int64                      `json:"websocket_ms,omitempty"`

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -167,7 +168,11 @@ func (c *terraClient) doCreateResponse(
 	} else {
 		tools = terraVisualFunctionTools()
 		if c.cfg.azureConfigured() {
-			tools = azureStrictFunctionTools(tools)
+			var schemaErr error
+			tools, schemaErr = azureStrictFunctionTools(tools)
+			if schemaErr != nil {
+				return terraResponseResult{}, 0, &providerError{status: http.StatusBadRequest, code: "invalid_function_parameters", stage: "local_schema_validation", cause: schemaErr}
+			}
 		}
 	}
 
@@ -719,66 +724,510 @@ func terraVisualFunctionTools() []any {
 	return out
 }
 
-// Azure Responses requires strict function schemas. The generated declarations already
-// constrain every value; mark optional fields nullable and require every declared key.
-func azureStrictFunctionTools(tools []any) []any {
+// Azure Responses accepts a strict JSON Schema subset. Keep runtime validation based on
+// the original declarations and normalize only the provider-facing copies.
+func azureStrictFunctionTools(tools []any) ([]any, error) {
 	out := make([]any, len(tools))
 	for i, raw := range tools {
 		tool, ok := raw.(map[string]any)
 		if !ok {
-			out[i] = raw
-			continue
+			return nil, fmt.Errorf("tool %d is not an object", i)
 		}
-		copyTool := make(map[string]any, len(tool)+1)
-		for k, v := range tool {
-			copyTool[k] = v
+		name, ok := tool["name"].(string)
+		if !ok || strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("tool %d has no name", i)
 		}
-		copyTool["strict"] = true
-		if schema, ok := copyTool["parameters"].(map[string]any); ok {
-			copyTool["parameters"] = strictAzureSchema(schema)
+		parameters, ok := tool["parameters"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("tool %q has no parameter schema", name)
 		}
-		out[i] = copyTool
+		normalized, err := normalizeAzureSchema(parameters, false)
+		if err != nil {
+			return nil, fmt.Errorf("tool %q: %w", name, err)
+		}
+		if err := validateAzureStrictSchema(normalized, "parameters"); err != nil {
+			return nil, fmt.Errorf("tool %q: %w", name, err)
+		}
+		out[i] = map[string]any{
+			"type": "function", "name": name,
+			"description": tool["description"],
+			"parameters":  normalized, "strict": true,
+		}
 	}
-	return out
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return nil, fmt.Errorf("serialize Azure tools: %w", err)
+	}
+	var serialized []any
+	if err := json.Unmarshal(encoded, &serialized); err != nil {
+		return nil, fmt.Errorf("inspect serialized Azure tools: %w", err)
+	}
+	for i, raw := range serialized {
+		tool := raw.(map[string]any)
+		if tool["strict"] != true {
+			return nil, fmt.Errorf("serialized tool %d is not strict", i)
+		}
+		if err := validateAzureStrictSchema(tool["parameters"].(map[string]any), "parameters"); err != nil {
+			return nil, fmt.Errorf("serialized tool %q: %w", tool["name"], err)
+		}
+	}
+	return serialized, nil
 }
 
-func strictAzureSchema(schema map[string]any) map[string]any {
-	out := make(map[string]any, len(schema)+2)
-	for k, v := range schema {
-		out[k] = v
+var azureSchemaKeywords = map[string]bool{
+	"type": true, "description": true, "properties": true, "required": true,
+	"additionalProperties": true, "items": true, "enum": true, "anyOf": true,
+}
+
+func normalizeAzureSchema(schema map[string]any, optional bool) (map[string]any, error) {
+	out := make(map[string]any)
+	for key, value := range schema {
+		if !azureSchemaKeywords[key] {
+			continue
+		}
+		out[key] = value
 	}
-	if props, ok := schema["properties"].(map[string]any); ok {
-		required := make([]string, 0, len(props))
-		for key, value := range props {
-			required = append(required, key)
-			if child, ok := value.(map[string]any); ok {
-				propsCopy := make(map[string]any, len(child)+1)
-				for ck, cv := range child {
-					propsCopy[ck] = cv
-				}
-				if enums, has := propsCopy["enum"].([]string); has {
-					values := make([]any, 0, len(enums)+1)
-					for _, value := range enums {
-						values = append(values, value)
+	if rawProps, exists := schema["properties"]; exists {
+		props, ok := rawProps.(map[string]any)
+		if !ok {
+			return nil, errors.New("properties must be an object")
+		}
+		originalRequired := make(map[string]bool)
+		if rawRequired, exists := schema["required"]; exists {
+			required, ok := rawRequired.([]string)
+			if !ok {
+				if values, ok2 := rawRequired.([]any); ok2 {
+					for _, v := range values {
+						s, ok := v.(string)
+						if !ok {
+							return nil, errors.New("required entries must be strings")
+						}
+						originalRequired[s] = true
 					}
-					propsCopy["enum"] = append(values, nil)
-				} else if enums, has := propsCopy["enum"].([]any); has {
-					propsCopy["enum"] = append(enums, nil)
-				} else if typ, ok := propsCopy["type"].(string); ok && typ != "object" && typ != "array" {
-					propsCopy["type"] = []any{typ, "null"}
+				} else {
+					return nil, errors.New("required must be an array")
 				}
-				if nested, ok := propsCopy["properties"].(map[string]any); ok {
-					propsCopy = strictAzureSchema(propsCopy)
-					_ = nested
+			} else {
+				for _, s := range required {
+					originalRequired[s] = true
 				}
-				props[key] = propsCopy
 			}
 		}
-		out["properties"] = props
-		out["required"] = required
+		keys := make([]string, 0, len(props))
+		for key := range props {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		normalizedProps := make(map[string]any, len(props))
+		for _, key := range keys {
+			child, ok := props[key].(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("property %q must have an object schema", key)
+			}
+			normalized, err := normalizeAzureSchema(child, !originalRequired[key])
+			if err != nil {
+				return nil, fmt.Errorf("property %q: %w", key, err)
+			}
+			normalizedProps[key] = normalized
+		}
+		out["properties"] = normalizedProps
+		out["required"] = keys
 		out["additionalProperties"] = false
 	}
-	return out
+	if rawItems, exists := schema["items"]; exists {
+		items, ok := rawItems.(map[string]any)
+		if !ok {
+			return nil, errors.New("items must have an object schema")
+		}
+		normalized, err := normalizeAzureSchema(items, false)
+		if err != nil {
+			return nil, fmt.Errorf("items: %w", err)
+		}
+		out["items"] = normalized
+	}
+	if rawAnyOf, exists := schema["anyOf"]; exists {
+		branches, ok := rawAnyOf.([]any)
+		if !ok {
+			if typed, typedOK := rawAnyOf.([]map[string]any); typedOK {
+				branches = make([]any, len(typed))
+				for i := range typed {
+					branches[i] = typed[i]
+				}
+			} else {
+				return nil, errors.New("anyOf must be an array")
+			}
+		}
+		normalizedBranches := make([]any, 0, len(branches)+1)
+		for i, raw := range branches {
+			branch, ok := raw.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("anyOf branch %d must be an object", i)
+			}
+			normalized, err := normalizeAzureSchema(branch, false)
+			if err != nil {
+				return nil, fmt.Errorf("anyOf branch %d: %w", i, err)
+			}
+			normalizedBranches = append(normalizedBranches, normalized)
+		}
+		out["anyOf"] = normalizedBranches
+	}
+	if optional {
+		if _, hasAnyOf := out["anyOf"]; hasAnyOf {
+			branches := out["anyOf"].([]any)
+			branches = append(branches, map[string]any{"type": "null"})
+			out["anyOf"] = branches
+		} else if enum, exists := out["enum"]; exists {
+			values, ok := enumValues(enum)
+			if !ok {
+				return nil, errors.New("enum must be an array")
+			}
+			typ, ok := schemaType(out["type"])
+			if !ok {
+				typ = inferEnumType(values)
+				out["type"] = typ
+			}
+			if !enumValuesMatchType(values, typ) {
+				return nil, errors.New("enum values do not match the declared type")
+			}
+			out["enum"] = append(values, nil)
+			out["type"] = nullableType(typ)
+		} else if typ, ok := schemaType(out["type"]); ok {
+			out["type"] = nullableType(typ)
+		} else {
+			return nil, errors.New("optional schema has no type, enum, or anyOf")
+		}
+	}
+	if values, exists := out["enum"]; exists {
+		enums, ok := enumValues(values)
+		if !ok {
+			return nil, errors.New("enum must be an array")
+		}
+		typ, hasType := schemaType(out["type"])
+		if !hasType {
+			typ = inferEnumType(enums)
+			out["type"] = typ
+		}
+		if !enumValuesMatchType(enums, typ) {
+			return nil, errors.New("enum values do not match the declared type")
+		}
+	}
+	if schemaTypeContains(out["type"], "object") {
+		if _, exists := out["properties"]; !exists {
+			out["properties"] = map[string]any{}
+		}
+		if _, exists := out["required"]; !exists {
+			out["required"] = []string{}
+		}
+		out["additionalProperties"] = false
+	}
+	return out, nil
+}
+
+func schemaTypeContains(raw any, wanted string) bool {
+	if typ, ok := raw.(string); ok {
+		return typ == wanted
+	}
+	if types, ok := raw.([]any); ok {
+		for _, rawType := range types {
+			if typ, ok := rawType.(string); ok && typ == wanted {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func schemaType(raw any) (any, bool) {
+	switch value := raw.(type) {
+	case string:
+		return value, true
+	case []any:
+		return value, true
+	default:
+		return nil, false
+	}
+}
+func nullableType(raw any) any {
+	if typ, ok := raw.(string); ok {
+		return []any{typ, "null"}
+	}
+	if types, ok := raw.([]any); ok {
+		for _, typ := range types {
+			if typ == "null" {
+				return types
+			}
+		}
+		return append(types, "null")
+	}
+	return raw
+}
+func enumValues(raw any) ([]any, bool) {
+	switch values := raw.(type) {
+	case []any:
+		return append([]any(nil), values...), true
+	case []string:
+		out := make([]any, len(values))
+		for i, v := range values {
+			out[i] = v
+		}
+		return out, true
+	case []int:
+		out := make([]any, len(values))
+		for i, v := range values {
+			out[i] = v
+		}
+		return out, true
+	case []bool:
+		out := make([]any, len(values))
+		for i, v := range values {
+			out[i] = v
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+func inferEnumType(values []any) string {
+	for _, value := range values {
+		switch value.(type) {
+		case string:
+			return "string"
+		case bool:
+			return "boolean"
+		case float64, int, int64:
+			return "integer"
+		}
+	}
+	return "null"
+}
+func enumValuesMatchType(values []any, rawType any) bool {
+	types := []string{}
+	switch value := rawType.(type) {
+	case string:
+		types = append(types, value)
+	case []any:
+		for _, item := range value {
+			if typ, ok := item.(string); ok {
+				types = append(types, typ)
+			}
+		}
+	}
+	for _, value := range values {
+		matches := false
+		for _, typ := range types {
+			switch typ {
+			case "null":
+				matches = value == nil
+			case "string":
+				_, matches = value.(string)
+			case "boolean":
+				_, matches = value.(bool)
+			case "integer":
+				switch number := value.(type) {
+				case int, int64:
+					matches = true
+				case float64:
+					matches = number == float64(int64(number))
+				}
+			case "number":
+				switch value.(type) {
+				case int, int64, float64:
+					matches = true
+				}
+			case "object":
+				_, matches = value.(map[string]any)
+			case "array":
+				_, matches = value.([]any)
+			}
+			if matches {
+				break
+			}
+		}
+		if !matches {
+			return false
+		}
+	}
+	return true
+}
+
+func validateAzureStrictSchema(schema map[string]any, path string) error {
+	if props, exists := schema["properties"]; exists {
+		properties, ok := props.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s.properties must be an object", path)
+		}
+		if schema["additionalProperties"] != false {
+			return fmt.Errorf("%s.additionalProperties must be false", path)
+		}
+		requiredRaw, ok := schema["required"].([]string)
+		if !ok {
+			if values, ok2 := schema["required"].([]any); ok2 {
+				requiredRaw = make([]string, 0, len(values))
+				for _, v := range values {
+					name, ok := v.(string)
+					if !ok {
+						return fmt.Errorf("%s.required contains a non-string", path)
+					}
+					requiredRaw = append(requiredRaw, name)
+				}
+			} else {
+				return fmt.Errorf("%s.required is missing", path)
+			}
+		}
+		if len(requiredRaw) != len(properties) {
+			return fmt.Errorf("%s.required must include every property", path)
+		}
+		required := map[string]bool{}
+		for _, key := range requiredRaw {
+			required[key] = true
+		}
+		for key, raw := range properties {
+			if !required[key] {
+				return fmt.Errorf("%s.required omits %q", path, key)
+			}
+			child, ok := raw.(map[string]any)
+			if !ok {
+				return fmt.Errorf("%s.%s is not a schema", path, key)
+			}
+			if err := validateAzureStrictSchema(child, path+".properties."+key); err != nil {
+				return err
+			}
+		}
+	}
+	if items, exists := schema["items"]; exists {
+		child, ok := items.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s.items is not a schema", path)
+		}
+		if err := validateAzureStrictSchema(child, path+".items"); err != nil {
+			return err
+		}
+	}
+	if branches, exists := schema["anyOf"]; exists {
+		list, ok := branches.([]any)
+		if !ok {
+			return fmt.Errorf("%s.anyOf is not an array", path)
+		}
+		for i, raw := range list {
+			child, ok := raw.(map[string]any)
+			if !ok {
+				return fmt.Errorf("%s.anyOf[%d] is not a schema", path, i)
+			}
+			if err := validateAzureStrictSchema(child, fmt.Sprintf("%s.anyOf[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+	}
+	if enum, exists := schema["enum"]; exists {
+		values, ok := enumValues(enum)
+		if !ok {
+			return fmt.Errorf("%s.enum is not an array", path)
+		}
+		typ, ok := schemaType(schema["type"])
+		if !ok || !enumValuesMatchType(values, typ) {
+			return fmt.Errorf("%s.enum values do not conform to type", path)
+		}
+	}
+	return nil
+}
+
+func normalizeAzureFunctionArguments(name string, arguments map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+	var original map[string]any
+	for _, rawTool := range terraVisualFunctionTools() {
+		tool, ok := rawTool.(map[string]any)
+		if !ok || tool["name"] != name {
+			continue
+		}
+		original, _ = tool["parameters"].(map[string]any)
+		break
+	}
+	if original == nil {
+		return arguments, nil
+	}
+	props, _ := original["properties"].(map[string]any)
+	required := map[string]bool{}
+	if values, ok := original["required"].([]string); ok {
+		for _, key := range values {
+			required[key] = true
+		}
+	} else if values, ok := original["required"].([]any); ok {
+		for _, raw := range values {
+			if key, ok := raw.(string); ok {
+				required[key] = true
+			}
+		}
+	}
+	out := make(map[string]json.RawMessage, len(arguments))
+	for key, raw := range arguments {
+		schema, known := props[key]
+		if !known {
+			out[key] = raw
+			continue
+		}
+		if strings.TrimSpace(string(raw)) == "null" {
+			if required[key] {
+				return nil, fmt.Errorf("required parameter %q cannot be null", key)
+			}
+			continue
+		}
+		if child, ok := schema.(map[string]any); ok {
+			var nested map[string]json.RawMessage
+			if json.Unmarshal(raw, &nested) == nil && nested != nil {
+				normalized, err := normalizeAzureNestedArguments(child, nested)
+				if err != nil {
+					return nil, fmt.Errorf("parameter %q: %w", key, err)
+				}
+				encoded, err := json.Marshal(normalized)
+				if err != nil {
+					return nil, err
+				}
+				raw = encoded
+			}
+		}
+		out[key] = raw
+	}
+	return out, nil
+}
+func normalizeAzureNestedArguments(schema map[string]any, arguments map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+	props, _ := schema["properties"].(map[string]any)
+	required := map[string]bool{}
+	if values, ok := schema["required"].([]string); ok {
+		for _, key := range values {
+			required[key] = true
+		}
+	} else if values, ok := schema["required"].([]any); ok {
+		for _, raw := range values {
+			if key, ok := raw.(string); ok {
+				required[key] = true
+			}
+		}
+	}
+	out := make(map[string]json.RawMessage, len(arguments))
+	for key, raw := range arguments {
+		if _, known := props[key]; !known {
+			out[key] = raw
+			continue
+		}
+		if strings.TrimSpace(string(raw)) == "null" {
+			if required[key] {
+				return nil, fmt.Errorf("required parameter %q cannot be null", key)
+			}
+			continue
+		}
+		out[key] = raw
+	}
+	return out, nil
+}
+
+func isDeterministicProviderConfigurationError(err error) bool {
+	var providerErr *providerError
+	if !errors.As(err, &providerErr) {
+		return false
+	}
+	if providerErr.code == "invalid_function_parameters" || providerErr.code == "invalid_request_error" || providerErr.stage == "local_schema_validation" {
+		return true
+	}
+	return providerErr.status == http.StatusBadRequest || providerErr.status == http.StatusUnauthorized || providerErr.status == http.StatusForbidden
 }
 
 func lowerJSONSchemaTypes(value any) any {

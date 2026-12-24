@@ -713,7 +713,7 @@ func (b *bridge) logVisualInference(task *visualTask, diagnostic visualInference
 	if err := b.logger.write(logRecord{
 		Level: "info", Event: "visual_inference", Command: "visual_autopilot",
 		DeviceID: task.deviceID, TaskID: task.snapshot().TaskID,
-		Model: diagnostic.Model, LatencyMS: diagnostic.LatencyMS,
+		Provider: diagnostic.Provider, Model: diagnostic.Model, LatencyMS: diagnostic.LatencyMS,
 		PromptTokens: diagnostic.InputTokens, CandidateTokens: diagnostic.OutputTokens,
 		TotalTokens: diagnostic.TotalTokens, ToolOutcomes: toolOutcomes,
 		VisualInference: &diagnostic,
@@ -814,6 +814,7 @@ type visualCoordinateDiagnostic struct {
 }
 
 type visualInferenceDiagnostic struct {
+	Provider                 string                      `json:"provider,omitempty"`
 	Model                    string                      `json:"model"`
 	LatencyMS                int64                       `json:"latency_ms"`
 	InputTokens              int                         `json:"input_tokens"`

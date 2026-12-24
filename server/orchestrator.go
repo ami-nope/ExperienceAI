@@ -189,6 +189,7 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 			return b.execVisual(execCtx, deviceID, requested)
 		}
 		recordInference := func(diagnostic visualInferenceDiagnostic) {
+			diagnostic.Provider = "gemini"
 			b.logVisualInference(task, diagnostic)
 			if b.costLedger != nil && diagnostic.TotalTokens > 0 {
 				b.costLedger.RecordUsage(usageRecord{
@@ -215,8 +216,7 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	if runErr != nil {
 		// Provider fallback is safe only before the model has dispatched desktop actions.
 		// Once an action may have run, keep its checkpoint and report the provider failure.
-		if providerName == "azure" && b.visualAICfg.fallbackProvider == "aicredits" &&
-			b.visualAICfg.terraEnabled() && len(run.actions) == 0 && ctx.Err() == nil {
+		if shouldFallbackAzureToTerra(providerName, b.visualAICfg.fallbackProvider, b.visualAICfg.terraEnabled(), len(run.actions) > 0, ctx.Err(), runErr) {
 			fallbackCfg := b.visualAICfg
 			fallbackCfg.azureEnabled = false
 			fallbackCfg.provider = "openai_compatible"
@@ -253,6 +253,9 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 		case errors.Is(runErr, errVisualBudgetExhausted), errors.Is(runErr, errVisualCreditsExhausted):
 			state = "budget_exhausted"
 			prog = runErr.Error()
+		case errors.As(runErr, &provErr) && isDeterministicProviderConfigurationError(runErr):
+			state = "configuration_error"
+			prog = "Visual AI provider configuration was rejected."
 		case errors.As(runErr, &provErr):
 			state = "provider_unavailable"
 			prog = "Visual AI provider is temporarily unavailable."
@@ -282,6 +285,10 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	b.notifyVisualTaskEnd(task, "visual_task_complete", reply)
 	task.finish("completed", "Task completed.", reply, "", "completed", run.model, run.usage, b.visualTasks.ttl, time.Now())
 	b.logVisualTask(task)
+}
+
+func shouldFallbackAzureToTerra(provider, configuredFallback string, terraConfigured, actionDispatched bool, contextErr, inferenceErr error) bool {
+	return provider == "azure" && configuredFallback == "aicredits" && terraConfigured && !actionDispatched && contextErr == nil && !isDeterministicProviderConfigurationError(inferenceErr)
 }
 
 func initialRemainingSteps(c taskClassification) []string {
@@ -468,7 +475,7 @@ func (b *bridge) runTerraVisualLoop(
 				})
 			}
 			diagnostic := visualInferenceDiagnostic{
-				Model: b.visualAICfg.model, LatencyMS: latencyMS, TaskID: status.TaskID,
+				Provider: providerName, Model: client.cfg.model, LatencyMS: latencyMS, TaskID: status.TaskID,
 				ProviderRequestID: res.RequestID, InferenceTurn: reqIdx + 1, RetryCount: res.RetryCount,
 				ErrorStage: "request", FailureReason: sanitizeVisualInferenceFailure(err),
 			}
@@ -578,16 +585,30 @@ func (b *bridge) runTerraVisualLoop(
 			} else if tc.Name == "browser_dom_action" || tc.Name == "calculator_action" {
 				argsMap := make(map[string]json.RawMessage)
 				if len(tc.Args) > 0 {
-					_ = json.Unmarshal(tc.Args, &argsMap)
+					if decodeErr := json.Unmarshal(tc.Args, &argsMap); decodeErr != nil {
+						valErr = errors.New("tool arguments must be a JSON object")
+					}
 				}
-				requested, _, valErr = commandForFunction(geminiFunctionCall{ID: tc.CallID, Name: tc.Name, Args: argsMap})
+				if valErr == nil && client.cfg.azureConfigured() {
+					argsMap, valErr = normalizeAzureFunctionArguments(tc.Name, argsMap)
+				}
+				if valErr == nil {
+					requested, _, valErr = commandForFunction(geminiFunctionCall{ID: tc.CallID, Name: tc.Name, Args: argsMap})
+				}
 				requested.TaskID = status.TaskID
 			} else {
 				argsMap := make(map[string]json.RawMessage)
 				if len(tc.Args) > 0 {
-					_ = json.Unmarshal(tc.Args, &argsMap)
+					if decodeErr := json.Unmarshal(tc.Args, &argsMap); decodeErr != nil {
+						valErr = errors.New("tool arguments must be a JSON object")
+					}
 				}
-				requested, valErr = visualCommandForFunction(geminiFunctionCall{ID: tc.CallID, Name: tc.Name, Args: argsMap}, status.TaskID)
+				if valErr == nil && client.cfg.azureConfigured() {
+					argsMap, valErr = normalizeAzureFunctionArguments(tc.Name, argsMap)
+				}
+				if valErr == nil {
+					requested, valErr = visualCommandForFunction(geminiFunctionCall{ID: tc.CallID, Name: tc.Name, Args: argsMap}, status.TaskID)
+				}
 			}
 
 			if isWait {
