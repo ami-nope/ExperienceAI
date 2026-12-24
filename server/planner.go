@@ -397,6 +397,124 @@ func parseAndValidateActionPlan(call geminiFunctionCall) ([]actionPlanStep, erro
 	return steps, nil
 }
 
+const recoveryPlanningInstruction = `A visual automation step stalled or repeated without progress. Given the objective, compact checkpoint, and diagnostic, return ONE short concrete recovery instruction (1-2 sentences) describing what the agent should try differently next. Do not claim execution completed, do not invent coordinates, and do not suggest shell commands.`
+
+func (c *geminiClient) planRecovery(
+	ctx context.Context,
+	objective string,
+	checkpoint *taskCheckpoint,
+	diagnostic string,
+) (string, string, tokenUsage, error) {
+	if c == nil || strings.TrimSpace(objective) == "" {
+		return "", "", tokenUsage{}, errors.New("recovery planner is unavailable")
+	}
+	cpBytes, _ := json.Marshal(checkpoint)
+	prompt := fmt.Sprintf("Objective: %s\nCheckpoint: %s\nDiagnostic: %s",
+		truncateUTF8(objective, 400), truncateUTF8(string(cpBytes), 1200), truncateUTF8(diagnostic, 400))
+	response, model, _, err := c.generateWithToolSetMeasuredLimit(
+		ctx, c.model, []geminiContent{textContent("user", prompt)},
+		false, recoveryPlanningInstruction, nil, 160, nil, nil,
+	)
+	if err != nil {
+		return "", model, tokenUsage{}, err
+	}
+	if len(response.Candidates) == 0 {
+		return "", model, tokenUsage{}, errors.New("recovery planner returned no candidate")
+	}
+	text := strings.TrimSpace(redactSensitiveText(visibleText(response.Candidates[0].Content)))
+	if text == "" {
+		return "", model, tokenUsage{}, errors.New("recovery planner returned empty guidance")
+	}
+	return truncateUTF8(text, 300), model, tokenUsage{
+		PromptTokens:    response.UsageMetadata.PromptTokenCount,
+		CandidateTokens: response.UsageMetadata.CandidatesTokenCount,
+		ThoughtsTokens:  response.UsageMetadata.ThoughtsTokenCount,
+		TotalTokens:     response.UsageMetadata.TotalTokenCount,
+	}, nil
+}
+
+type planExecutionTracker struct {
+	plan executionPlan
+}
+
+func newPlanExecutionTracker(plan executionPlan) *planExecutionTracker {
+	copied := plan
+	copied.Steps = make([]plannedStep, len(plan.Steps))
+	for i, s := range plan.Steps {
+		copied.Steps[i] = s
+		copied.Steps[i].DependsOn = append([]string(nil), s.DependsOn...)
+		copied.Steps[i].RequiredCapabilities = append([]string(nil), s.RequiredCapabilities...)
+		copied.Steps[i].AlternativeProviders = append([]string(nil), s.AlternativeProviders...)
+		copied.Steps[i].Preconditions = append([]string(nil), s.Preconditions...)
+		copied.Steps[i].Postconditions = append([]string(nil), s.Postconditions...)
+	}
+	return &planExecutionTracker{plan: copied}
+}
+
+func (t *planExecutionTracker) ActiveStep() *plannedStep {
+	if t == nil {
+		return nil
+	}
+	statusByID := make(map[string]string, len(t.plan.Steps))
+	for _, s := range t.plan.Steps {
+		statusByID[s.ID] = s.Status
+	}
+	for i := range t.plan.Steps {
+		step := &t.plan.Steps[i]
+		if step.Status == "verified" {
+			continue
+		}
+		depsDone := true
+		for _, dep := range step.DependsOn {
+			if statusByID[dep] != "verified" {
+				depsDone = false
+				break
+			}
+		}
+		if depsDone {
+			return step
+		}
+	}
+	return nil
+}
+
+func (t *planExecutionTracker) MarkPostconditionVerified(postcondition string) bool {
+	if t == nil || postcondition == "" {
+		return false
+	}
+	updated := false
+	for i := range t.plan.Steps {
+		step := &t.plan.Steps[i]
+		if step.Status == "verified" {
+			continue
+		}
+		for _, pc := range step.Postconditions {
+			if pc == postcondition {
+				step.Status = "verified"
+				updated = true
+				break
+			}
+		}
+		if updated {
+			break
+		}
+	}
+	return updated
+}
+
+func (t *planExecutionTracker) MarkRecoveryRequired(reason string) {
+	if active := t.ActiveStep(); active != nil {
+		active.Status = "recovery_required"
+		if reason != "" {
+			active.Verification = truncateUTF8(reason, 200)
+		}
+	}
+}
+
+func (t *planExecutionTracker) Plan() executionPlan {
+	return t.plan
+}
+
 func marshalArgsOrEmpty(args map[string]json.RawMessage) json.RawMessage {
 	if len(args) == 0 {
 		return []byte("{}")

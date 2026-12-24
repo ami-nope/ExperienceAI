@@ -230,9 +230,13 @@ type command struct {
 	Text         string `json:"text,omitempty"`
 	Key          string `json:"key,omitempty"`
 	WindowTitle  string `json:"window_title,omitempty"`
-	ElementName  string `json:"element_name,omitempty"`
-	ControlType  string `json:"control_type,omitempty"`
-	AutomationID string `json:"automation_id,omitempty"`
+	ElementName   string `json:"element_name,omitempty"`
+	ControlType   string `json:"control_type,omitempty"`
+	AutomationID  string `json:"automation_id,omitempty"`
+	ElementID     string `json:"element_id,omitempty"`
+	ObservationID string `json:"observation_id,omitempty"`
+	Interaction   string `json:"interaction,omitempty"`
+	Annotate      bool   `json:"annotate,omitempty"`
 	Position     string `json:"position,omitempty"`
 	Width        int    `json:"width,omitempty"`
 	Height       int    `json:"height,omitempty"`

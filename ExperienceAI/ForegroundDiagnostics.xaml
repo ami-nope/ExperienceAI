@@ -1,8 +1,8 @@
 <Window x:Class="ExperienceAI.ForegroundDiagnostics"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Foreground diagnostics" ThemeMode="Dark" Width="730" Height="700"
-        MinWidth="530" MinHeight="440" Background="#171721" Foreground="#ECEBF8"
+        Title="Foreground diagnostics" ThemeMode="Dark" Width="760" Height="760"
+        MinWidth="530" MinHeight="480" Background="#171721" Foreground="#ECEBF8"
         WindowStartupLocation="CenterOwner">
     <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel Margin="20">
@@ -10,6 +10,12 @@
             <TextBlock Name="ForegroundDetails" TextWrapping="Wrap" Margin="0,4,0,12"/>
             <TextBlock Text="Target window" FontSize="17" FontWeight="SemiBold"/>
             <TextBlock Name="TaskTarget" TextWrapping="Wrap" Margin="0,4,0,12"/>
+            <TextBlock Text="Grounding diagnostics" FontSize="17" FontWeight="SemiBold"/>
+            <CheckBox Name="GroundingOverlayToggle" Content="Show grounding overlay (local, ephemeral)"
+                      Checked="GroundingOverlayToggle_Changed" Unchecked="GroundingOverlayToggle_Changed"
+                      Margin="0,6,0,6"/>
+            <TextBlock Name="GroundingDetails" TextWrapping="Wrap" Margin="0,0,0,12"
+                       Text="No pointer dispatch recorded yet."/>
             <TextBlock Text="Calculator preview" FontSize="17" FontWeight="SemiBold"/>
             <TextBlock Text="Uses the Windows Calculator package. The preview stays on this PC."
                        TextWrapping="Wrap" Margin="0,4,0,10"/>
@@ -18,7 +24,7 @@
                 <Button Name="CancelButton" Content="Cancel preview" Click="Cancel_Click" IsEnabled="False" Margin="0,0,0,5"/>
             </WrapPanel>
             <TextBlock Name="Notice" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,7"/>
-            <Image Name="Preview" MaxHeight="320" Stretch="Uniform" HorizontalAlignment="Left" AutomationProperties.Name="Local Calculator screenshot"/>
+            <Image Name="Preview" MaxHeight="360" Stretch="Uniform" HorizontalAlignment="Left" AutomationProperties.Name="Local Calculator screenshot"/>
         </StackPanel>
     </ScrollViewer>
 </Window>

@@ -675,6 +675,9 @@ func translateComputerCall(actionRaw json.RawMessage, taskID string) (command, b
 		}
 		start := action.Path[0]
 		end := action.Path[len(action.Path)-1]
+		if isZeroDistanceDrag(start.X, start.Y, end.X, end.Y) {
+			return command{}, false, errors.New("zero-distance drag rejected")
+		}
 		return command{
 			Command: "visual_action", TaskID: taskID, Action: "drag",
 			X: start.X, Y: start.Y, ToX: end.X, ToY: end.Y,

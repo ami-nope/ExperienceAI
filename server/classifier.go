@@ -26,6 +26,8 @@ const (
 
 var (
 	calculatorReadPattern = regexp.MustCompile(`(?i)^\s*(?:read\s+(?:the\s+)?calculator|tell\s+me\s+(?:the\s+)?number\s+displayed\s+in\s+(?:the\s+)?calculator|observe\s+(?:the\s+)?calculator(?:\s+without\s+clicking\s+anything)?)\s*[.!?]*\s*$`)
+	visualOnlyPattern     = regexp.MustCompile(`(?i)\b(visual[- ]only|pure\s+visual|screenshots?\s+only|using\s+screenshots?|without\s+native\s+arithmetic|visual\s+diagnostic)\b`)
+	semanticOnlyPattern   = regexp.MustCompile(`(?i)\b(semantic\s+controls?|semantic\s+interaction|semantic\s+calculator|using\s+ui\s+automation|select\s+the\s+actual\s+.+\s+controls?)\b`)
 	calculatorExprPattern = regexp.MustCompile(`(?i)(?:(?:open|launch|start|use)\s+(?:the\s+)?calculator\s+(?:and|to)\s+(?:calculate|compute|solve|evaluate|type)\s+([0-9.\s+\-*/%()x×÷]+)|(?:calculate|compute|evaluate)\s+([0-9.\s+\-*/%()x×÷]+)\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)`)
 	complexBrowserPattern = regexp.MustCompile(`(?i)\b(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|chatgpt)\b.*\b(and|profile|select|pick|choose|click|play|search|watch|continue|scroll|navigate|sign)\b|\b(in\s+(?:chrome|edge|brave|firefox)|open\s+(?:a\s+)?(?:website|webpage|page)\s+and|go\s+to\s+\S+\s+and)\b|\bselect\s+(?:the\s+)?profile\b|\bwho'?s\s+watching\b`)
 	multiStepGuiPattern   = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?[a-z0-9 _.-]+\s+and\s+(?:click|press|select|choose|fill|navigate|find|read|check|verify|enter|submit|type)\b`)
@@ -53,6 +55,7 @@ type taskClassification struct {
 	TargetSite         string
 	ProfileName        string
 	CompletionCriteria string
+	ExecutionMode      string
 }
 
 func normalizeCalcExpression(raw string) (string, bool) {
@@ -91,7 +94,35 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 		return taskClassification{Kind: taskKindGeminiReasoning, Deadline: geminiTaskDeadline}
 	}
 
-	// 1. Explicit Calculator arithmetic (0 AI calls, verified display result).
+	// 1. Explicit visual-only / semantic diagnostic modes MUST NOT substitute native arithmetic.
+	visualDeadline := visualCfg.taskTimeout
+	if visualDeadline <= 0 {
+		visualDeadline = defaultVisualTaskTimeout
+	}
+	if extendedTaskPattern.MatchString(trimmed) && visualCfg.extendedTaskTimeout > visualDeadline {
+		visualDeadline = visualCfg.extendedTaskTimeout
+	}
+	if visualDeadline > maxVisualTaskTimeout {
+		visualDeadline = maxVisualTaskTimeout
+	}
+	if visualOnlyPattern.MatchString(trimmed) {
+		return taskClassification{
+			Kind:               taskKindVisualAutopilot,
+			ExecutionMode:      "visual_only",
+			Deadline:           visualDeadline,
+			CompletionCriteria: "Verify the final requested UI state from screenshots without native arithmetic.",
+		}
+	}
+	if semanticOnlyPattern.MatchString(trimmed) {
+		return taskClassification{
+			Kind:               taskKindVisualAutopilot,
+			ExecutionMode:      "semantic",
+			Deadline:           visualDeadline,
+			CompletionCriteria: "Verify the final requested UI state using semantic UI Automation controls.",
+		}
+	}
+
+	// 2. Explicit Calculator arithmetic (0 AI calls, verified display result).
 	if calculatorReadPattern.MatchString(trimmed) {
 		return taskClassification{Kind: taskKindNativeCommand,
 			NativeCall: nativeCall("calculator_read_display", map[string]any{}), HasNativeCall: true,
@@ -117,7 +148,7 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 		}
 	}
 
-	// 2. Single deterministic native commands & routines (0 AI calls, 0 Terra credits).
+	// 3. Single deterministic native commands & routines (0 AI calls, 0 Terra credits).
 	if call, matched, cacheable := deterministicNativeIntentWithCache(trimmed); matched {
 		if call.Name == "run_routine" {
 			return taskClassification{
@@ -135,18 +166,6 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 			Cacheable:     cacheable,
 			Deadline:      nativeCommandDeadline,
 		}
-	}
-
-	// 3. Determine visual deadline (default 300s, extended up to 900s).
-	visualDeadline := visualCfg.taskTimeout
-	if visualDeadline <= 0 {
-		visualDeadline = defaultVisualTaskTimeout
-	}
-	if extendedTaskPattern.MatchString(trimmed) && visualCfg.extendedTaskTimeout > visualDeadline {
-		visualDeadline = visualCfg.extendedTaskTimeout
-	}
-	if visualDeadline > maxVisualTaskTimeout {
-		visualDeadline = maxVisualTaskTimeout
 	}
 
 	// 4. Complex browser / web-app workflow (prefers semantic browser_dom_action, then Terra).

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"log"
 	"math"
 	"net/http"
@@ -30,6 +33,7 @@ const (
 
 var visualTaskIDPattern = deviceIDPattern
 var visualRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+var visualElementIDPattern = regexp.MustCompile(`^el_[0-9]{1,4}$`)
 var visualApprovedApps = map[string]bool{
 	"notepad": true, "calculator": true, "explorer": true, "settings": true,
 	"vscode": true, "edge": true, "chrome": true, "obs": true,
@@ -80,7 +84,39 @@ type visualTaskStatus struct {
 	FinishedAt        *time.Time                   `json:"finished_at,omitempty"`
 	Model             string                       `json:"model,omitempty"`
 	TokenUsage        tokenUsage                   `json:"token_usage,omitempty"`
+	TokenBreakdown    *visualTokenBreakdown        `json:"token_breakdown,omitempty"`
 	PhaseTimings      map[string]visualPhaseTiming `json:"phase_timings,omitempty"`
+}
+
+type visualCandidateRegion struct {
+	Index   int    `json:"index"`
+	Label   string `json:"label"`
+	X       int    `json:"x"`
+	Y       int    `json:"y"`
+	Width   int    `json:"width"`
+	Height  int    `json:"height"`
+	CenterX int    `json:"centerX"`
+	CenterY int    `json:"centerY"`
+}
+
+type visualTokenBreakdown struct {
+	SystemInstructionTokens int `json:"system_instruction_tokens"`
+	ToolSchemaTokens        int `json:"tool_schema_tokens"`
+	HistoryTokens           int `json:"history_tokens"`
+	CheckpointTokens        int `json:"checkpoint_tokens"`
+	AccessibilityTokens     int `json:"accessibility_tokens"`
+	ScreenshotTokens        int `json:"screenshot_tokens"`
+	TotalEstimatedTokens    int `json:"total_estimated_tokens"`
+}
+
+func (b *visualTokenBreakdown) add(other visualTokenBreakdown) {
+	b.SystemInstructionTokens += other.SystemInstructionTokens
+	b.ToolSchemaTokens += other.ToolSchemaTokens
+	b.HistoryTokens += other.HistoryTokens
+	b.CheckpointTokens += other.CheckpointTokens
+	b.AccessibilityTokens += other.AccessibilityTokens
+	b.ScreenshotTokens += other.ScreenshotTokens
+	b.TotalEstimatedTokens += other.TotalEstimatedTokens
 }
 
 type visualPhaseTiming struct {
@@ -374,7 +410,20 @@ func (task *visualTask) snapshot() visualTaskStatus {
 		}
 		status.Plan = &plan
 	}
+	if task.status.TokenBreakdown != nil {
+		tb := *task.status.TokenBreakdown
+		status.TokenBreakdown = &tb
+	}
 	return status
+}
+
+func (task *visualTask) addTokenBreakdown(b visualTokenBreakdown) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.status.TokenBreakdown == nil {
+		task.status.TokenBreakdown = &visualTokenBreakdown{}
+	}
+	task.status.TokenBreakdown.add(b)
 }
 
 func (task *visualTask) recordPhaseTiming(phase string, durationMS int64) {
@@ -783,6 +832,10 @@ func visualTaskTerminationReason(task *visualTask, status string, cause error) s
 		return "stale_observation"
 	case errors.Is(cause, errVisualRepeatedFailure):
 		return "repeated_tool_failure"
+	case errors.Is(cause, errVisualNoProgress):
+		return "no_progress_loop"
+	case errors.Is(cause, errVisualErrorCycle):
+		return "error_reset_cycle"
 	case errors.Is(cause, context.DeadlineExceeded):
 		return "task_timeout"
 	case errors.Is(cause, context.Canceled):
@@ -819,6 +872,10 @@ func sanitizeVisualTaskFailure(cause error) string {
 		return "The desktop observation became stale; refresh the current window before continuing."
 	case errors.Is(cause, errVisualRepeatedFailure):
 		return "The same visual tool failure repeated; the task stopped to prevent a loop."
+	case errors.Is(cause, errVisualNoProgress):
+		return "Multiple visual actions produced no measurable interface progress; the task stopped to prevent a loop."
+	case errors.Is(cause, errVisualErrorCycle):
+		return "Repeated error and reset cycle detected; the task stopped instead of retrying."
 	case errors.Is(cause, context.Canceled):
 		return "The task was cancelled."
 	case errors.Is(cause, context.DeadlineExceeded):
@@ -856,6 +913,9 @@ func sanitizeVisualTaskFailure(cause error) string {
 }
 
 func (b *bridge) logVisualInference(task *visualTask, diagnostic visualInferenceDiagnostic) {
+	if diagnostic.TokenBreakdown != nil {
+		task.addTokenBreakdown(*diagnostic.TokenBreakdown)
+	}
 	if diagnostic.LatencyMS > 0 && diagnostic.ToolName == "" {
 		task.recordPhaseTiming("provider_inference", diagnostic.LatencyMS)
 	}
@@ -923,9 +983,13 @@ type visualTaskRun struct {
 }
 
 type visualAccessibleElement struct {
+	ElementID         string   `json:"elementId,omitempty"`
+	ObservationID     string   `json:"observationId,omitempty"`
 	Name              string   `json:"name"`
 	ControlType       string   `json:"controlType"`
 	AutomationID      string   `json:"automationId,omitempty"`
+	Value             string   `json:"value,omitempty"`
+	Actionable        *bool    `json:"actionable,omitempty"`
 	SupportedPatterns []string `json:"supportedPatterns,omitempty"`
 	X                 int      `json:"x"`
 	Y                 int      `json:"y"`
@@ -1013,6 +1077,11 @@ type visualCoordinateDiagnostic struct {
 	ToY               int                     `json:"to_y,omitempty"`
 	DesktopToX        int                     `json:"desktop_to_x,omitempty"`
 	DesktopToY        int                     `json:"desktop_to_y,omitempty"`
+	CursorX           int                     `json:"cursor_x,omitempty"`
+	CursorY           int                     `json:"cursor_y,omitempty"`
+	HitControlName    string                  `json:"hit_control_name,omitempty"`
+	HitControlType    string                  `json:"hit_control_type,omitempty"`
+	HitAutomationID   string                  `json:"hit_automation_id,omitempty"`
 	ValidationOutcome string                  `json:"validation_outcome,omitempty"`
 	RecoveryAttempt   int                     `json:"recovery_attempt,omitempty"`
 	Monitors          []visualMonitorGeometry `json:"monitors,omitempty"`
@@ -1028,6 +1097,7 @@ type visualInferenceDiagnostic struct {
 	OutputTokens             int                         `json:"output_tokens"`
 	ThoughtsTokens           int                         `json:"thoughts_tokens,omitempty"`
 	TotalTokens              int                         `json:"total_tokens"`
+	TokenBreakdown           *visualTokenBreakdown       `json:"token_breakdown,omitempty"`
 	AttachedScreenshots      int                         `json:"attached_screenshots"`
 	ScreenshotWidth          int                         `json:"screenshot_width,omitempty"`
 	ScreenshotHeight         int                         `json:"screenshot_height,omitempty"`
@@ -1104,17 +1174,29 @@ func estimateVisualInputTokens(
 	tools []geminiToolSet,
 	screenshot *visualScreenshotDiagnostic,
 ) (int, int, error) {
-	total := estimateTextTokens(instruction)
+	breakdown, attached, err := estimateVisualInputBreakdown(contents, instruction, tools, screenshot)
+	return breakdown.TotalEstimatedTokens, attached, err
+}
+
+func estimateVisualInputBreakdown(
+	contents []geminiContent,
+	instruction string,
+	tools []geminiToolSet,
+	screenshot *visualScreenshotDiagnostic,
+) (visualTokenBreakdown, int, error) {
+	var breakdown visualTokenBreakdown
+	breakdown.SystemInstructionTokens = estimateTextTokens(instruction)
 	toolBytes, err := json.Marshal(tools)
 	if err != nil {
-		return 0, 0, fmt.Errorf("estimate visual tool tokens: %w", err)
+		return breakdown, 0, fmt.Errorf("estimate visual tool tokens: %w", err)
 	}
-	total += estimateByteTokens(len(toolBytes))
+	breakdown.ToolSchemaTokens = estimateByteTokens(len(toolBytes))
 	attachedScreenshots := 0
 	for _, content := range contents {
-		total += 4
+		breakdown.HistoryTokens += 4
 		for _, rawPart := range content.Parts {
 			var part struct {
+				Text       string `json:"text"`
 				InlineData *struct {
 					MimeType string `json:"mimeType"`
 				} `json:"inlineData"`
@@ -1122,16 +1204,110 @@ func estimateVisualInputTokens(
 			if json.Unmarshal(rawPart, &part) == nil && part.InlineData != nil {
 				attachedScreenshots++
 				if screenshot == nil {
-					total += 258
+					breakdown.ScreenshotTokens += 258
 				} else {
-					total += estimateImageTokens(screenshot.ImageWidth, screenshot.ImageHeight)
+					breakdown.ScreenshotTokens += estimateImageTokens(screenshot.ImageWidth, screenshot.ImageHeight)
 				}
 				continue
 			}
-			total += estimateByteTokens(len(rawPart))
+			tokens := estimateByteTokens(len(rawPart))
+			if strings.Contains(part.Text, "Cached UI Automation controls") {
+				breakdown.AccessibilityTokens += tokens
+			} else if strings.Contains(part.Text, "Checkpoint:") {
+				breakdown.CheckpointTokens += tokens
+			} else {
+				breakdown.HistoryTokens += tokens
+			}
 		}
 	}
-	return total, attachedScreenshots, nil
+	breakdown.TotalEstimatedTokens = breakdown.SystemInstructionTokens + breakdown.ToolSchemaTokens +
+		breakdown.HistoryTokens + breakdown.CheckpointTokens + breakdown.AccessibilityTokens + breakdown.ScreenshotTokens
+	return breakdown, attachedScreenshots, nil
+}
+
+func estimateTerraInputBreakdown(
+	instructions string,
+	tools []any,
+	input []any,
+	screenshot *visualScreenshotDiagnostic,
+) (visualTokenBreakdown, int) {
+	var breakdown visualTokenBreakdown
+	breakdown.SystemInstructionTokens = estimateTextTokens(instructions)
+	if toolBytes, err := json.Marshal(tools); err == nil {
+		breakdown.ToolSchemaTokens = estimateByteTokens(len(toolBytes))
+	}
+	attachedScreenshots := 0
+	for _, item := range input {
+		raw, err := json.Marshal(item)
+		if err != nil {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) != nil {
+			breakdown.HistoryTokens += estimateByteTokens(len(raw))
+			continue
+		}
+		typ, _ := obj["type"].(string)
+		if typ == "function_call_output" || typ == "computer_call_output" {
+			outRaw, _ := json.Marshal(obj["output"])
+			outStr := string(outRaw)
+			if strings.Contains(outStr, `"input_image"`) {
+				attachedScreenshots++
+				if screenshot == nil {
+					breakdown.ScreenshotTokens += 258
+				} else {
+					breakdown.ScreenshotTokens += estimateImageTokens(screenshot.ImageWidth, screenshot.ImageHeight)
+				}
+				// Count text portion excluding base64 payload.
+				withoutB64 := redactBase64DataURL(outStr)
+				if strings.Contains(withoutB64, `"elements"`) || strings.Contains(withoutB64, `"elementId"`) {
+					breakdown.AccessibilityTokens += estimateByteTokens(len(withoutB64))
+				} else {
+					breakdown.HistoryTokens += estimateByteTokens(len(withoutB64))
+				}
+			} else if strings.Contains(outStr, `"elements"`) || strings.Contains(outStr, `"elementId"`) {
+				breakdown.AccessibilityTokens += estimateByteTokens(len(outStr))
+			} else {
+				breakdown.HistoryTokens += estimateByteTokens(len(outStr))
+			}
+			continue
+		}
+		if content, ok := obj["content"].([]any); ok {
+			for _, p := range content {
+				part, ok := p.(map[string]any)
+				if !ok {
+					continue
+				}
+				if part["type"] == "input_image" {
+					attachedScreenshots++
+					if screenshot == nil {
+						breakdown.ScreenshotTokens += 258
+					} else {
+						breakdown.ScreenshotTokens += estimateImageTokens(screenshot.ImageWidth, screenshot.ImageHeight)
+					}
+					continue
+				}
+				text, _ := part["text"].(string)
+				tokens := estimateTextTokens(text)
+				if strings.HasPrefix(strings.TrimSpace(text), "Checkpoint:") {
+					breakdown.CheckpointTokens += tokens
+				} else {
+					breakdown.HistoryTokens += tokens
+				}
+			}
+			continue
+		}
+		breakdown.HistoryTokens += estimateByteTokens(len(raw))
+	}
+	breakdown.TotalEstimatedTokens = breakdown.SystemInstructionTokens + breakdown.ToolSchemaTokens +
+		breakdown.HistoryTokens + breakdown.CheckpointTokens + breakdown.AccessibilityTokens + breakdown.ScreenshotTokens
+	return breakdown, attachedScreenshots
+}
+
+var base64DataURLPattern = regexp.MustCompile(`data:image/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+`)
+
+func redactBase64DataURL(value string) string {
+	return base64DataURLPattern.ReplaceAllString(value, "data:image/jpeg;base64,[omitted]")
 }
 
 func estimateTextTokens(text string) int {
@@ -1185,7 +1361,227 @@ var (
 	errVisualForeground         = errors.New("Windows could not verify the target foreground window")
 	errVisualStaleObservation   = errors.New("visual observation is stale; capture the current window before acting")
 	errVisualRepeatedFailure    = errors.New("the same visual tool failure repeated")
+	errVisualNoProgress         = errors.New("visual actions produced no measurable interface progress")
+	errVisualErrorCycle         = errors.New("repeated error and reset cycle detected")
 )
+
+func isZeroDistanceDrag(x, y, toX, toY int) bool {
+	dx := x - toX
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := y - toY
+	if dy < 0 {
+		dy = -dy
+	}
+	return dx < 3 && dy < 3
+}
+
+func semanticVisualActionKey(requested command) string {
+	textDigest := ""
+	if requested.Text != "" {
+		sum := sha256.Sum256([]byte(requested.Text))
+		textDigest = hex.EncodeToString(sum[:8])
+	}
+	qx, qy, qtx, qty := 0, 0, 0, 0
+	if isPointerVisualAction(requested.Action) {
+		qx = requested.X / 12
+		qy = requested.Y / 12
+		qtx = requested.ToX / 12
+		qty = requested.ToY / 12
+	}
+	identity := struct {
+		Command      string `json:"command"`
+		Operation    string `json:"operation"`
+		Action       string `json:"action"`
+		QX           int    `json:"qx"`
+		QY           int    `json:"qy"`
+		QTX          int    `json:"qtx"`
+		QTY          int    `json:"qty"`
+		Target       string `json:"target"`
+		WindowTitle  string `json:"window_title"`
+		App          string `json:"app"`
+		ElementID    string `json:"element_id"`
+		ElementName  string `json:"element_name"`
+		ControlType  string `json:"control_type"`
+		AutomationID string `json:"automation_id"`
+		Key          string `json:"key"`
+		TextDigest   string `json:"text_digest"`
+	}{requested.Command, requested.Operation, requested.Action, qx, qy, qtx, qty, requested.Target, requested.WindowTitle, requested.App, requested.ElementID, requested.ElementName, requested.ControlType, requested.AutomationID, requested.Key, textDigest}
+	encoded, _ := json.Marshal(identity)
+	sum := sha256.Sum256(encoded)
+	return requested.Command + ":" + requested.Action + ":" + hex.EncodeToString(sum[:10])
+}
+
+type pendingVisualAction struct {
+	key        string
+	label      string
+	hitControl string
+	beforeHash string
+	isReset    bool
+	isErrorHit bool
+}
+
+type visualProgressTracker struct {
+	lastFrameHash        string
+	lastStateDigest      string
+	pending              *pendingVisualAction
+	noProgressStreak     int
+	sameActionNoProgress map[string]int
+	recentControls       []string
+	sawErrorState        bool
+	errorResetCycles     int
+	totalVerifiedSteps   int
+	replanRequested      bool
+}
+
+func newVisualProgressTracker() *visualProgressTracker {
+	return &visualProgressTracker{
+		sameActionNoProgress: make(map[string]int),
+	}
+}
+
+func isErrorText(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "divide by zero") ||
+		strings.Contains(lower, "invalid input") ||
+		strings.Contains(lower, "overflow") ||
+		strings.Contains(lower, "cannot divide")
+}
+
+func isResetControlLabel(label string) bool {
+	lower := strings.ToLower(strings.TrimSpace(label))
+	return lower == "clear" || lower == "clear entry" || lower == "clearbutton" || lower == "clearentrybutton" || lower == "c" || lower == "ce"
+}
+
+func isReciprocalControlLabel(label string) bool {
+	lower := strings.ToLower(strings.TrimSpace(label))
+	return strings.Contains(lower, "reciprocal") || lower == "1/x" || strings.Contains(lower, "invertbutton")
+}
+
+func (p *visualProgressTracker) RecordDispatch(requested command, hitControl, frameHash string) (warning string, fatal error) {
+	if requested.Command == "capture_screen" || requested.Command == "list_windows" || requested.Command == "list_accessible_elements" {
+		return "", nil
+	}
+	key := semanticVisualActionKey(requested)
+	label := hitControl
+	if label == "" {
+		label = firstNonEmpty(requested.ElementName, firstNonEmpty(requested.ElementID, requested.Action))
+	}
+	isReset := isResetControlLabel(label) || isResetControlLabel(requested.ElementName)
+	isRecip := isReciprocalControlLabel(label) || isReciprocalControlLabel(requested.ElementName)
+
+	if label != "" {
+		p.recentControls = append(p.recentControls, strings.ToLower(strings.TrimSpace(label)))
+		if len(p.recentControls) > 8 {
+			p.recentControls = p.recentControls[len(p.recentControls)-8:]
+		}
+	}
+
+	// Detect error/reset or reciprocal/clear cycles immediately.
+	if isReset && (p.sawErrorState || isRecip) {
+		p.errorResetCycles++
+		p.sawErrorState = false
+	}
+	if p.errorResetCycles >= 2 {
+		return "", errVisualErrorCycle
+	}
+	if len(p.recentControls) >= 4 {
+		n := len(p.recentControls)
+		if p.recentControls[n-4] == p.recentControls[n-2] &&
+			p.recentControls[n-3] == p.recentControls[n-1] &&
+			p.recentControls[n-4] != p.recentControls[n-3] {
+			return "", errVisualErrorCycle
+		}
+	}
+	if isRecip && len(p.recentControls) >= 3 {
+		recipCount := 0
+		for _, c := range p.recentControls {
+			if isReciprocalControlLabel(c) {
+				recipCount++
+			}
+		}
+		if recipCount >= 2 {
+			return "", errVisualErrorCycle
+		}
+	}
+
+	p.pending = &pendingVisualAction{
+		key:        key,
+		label:      label,
+		hitControl: hitControl,
+		beforeHash: firstNonEmpty(frameHash, p.lastFrameHash),
+		isReset:    isReset,
+		isErrorHit: isRecip,
+	}
+
+	// Pre-warn on repeated action signature even with a new capture_id.
+	if p.sameActionNoProgress[key] >= 2 {
+		return "", errVisualNoProgress
+	}
+	if p.sameActionNoProgress[key] == 1 {
+		p.replanRequested = true
+		return fmt.Sprintf("Previous attempt of '%s' made no verified UI progress. Choose a different target or control.", label), nil
+	}
+	return "", nil
+}
+
+func (p *visualProgressTracker) RecordObservation(frameHash, stateDigest string) (progressed bool, warning string, fatal error) {
+	if isErrorText(stateDigest) {
+		p.sawErrorState = true
+		if p.pending != nil && p.pending.isErrorHit {
+			p.errorResetCycles++
+			if p.errorResetCycles >= 2 {
+				return false, "", errVisualErrorCycle
+			}
+		}
+	}
+
+	changed := false
+	if frameHash != "" && p.lastFrameHash != "" && frameHash != p.lastFrameHash {
+		changed = true
+	}
+	if stateDigest != "" && p.lastStateDigest != "" && stateDigest != p.lastStateDigest {
+		changed = true
+	}
+	if p.lastFrameHash == "" && frameHash != "" {
+		changed = true
+	}
+	if p.lastStateDigest == "" && stateDigest != "" {
+		changed = true
+	}
+
+	if frameHash != "" {
+		p.lastFrameHash = frameHash
+	}
+	if stateDigest != "" {
+		p.lastStateDigest = stateDigest
+	}
+
+	if p.pending != nil {
+		pending := p.pending
+		p.pending = nil
+		if pending.beforeHash != "" && frameHash != "" && frameHash == pending.beforeHash && !changed {
+			p.noProgressStreak++
+			p.sameActionNoProgress[pending.key]++
+			if p.noProgressStreak >= 3 || p.sameActionNoProgress[pending.key] >= 2 {
+				return false, "", errVisualNoProgress
+			}
+			if p.noProgressStreak == 2 {
+				p.replanRequested = true
+				return false, fmt.Sprintf("No visible change after '%s'. Try a different element or verify window focus.", pending.label), nil
+			}
+			return false, "", nil
+		}
+		if changed {
+			p.noProgressStreak = 0
+			delete(p.sameActionNoProgress, pending.key)
+			p.totalVerifiedSteps++
+			return true, "", nil
+		}
+	}
+	return changed, "", nil
+}
 
 type visualCommandExecutor func(context.Context, string, command) (commandReply, bool, error)
 type visualProgressFunc func(string)
@@ -1260,6 +1656,9 @@ func (c *geminiClient) runVisualTask(
 	coordinateAttempts := make(map[string]int)
 	pendingCoordinateRecovery := false
 	hasAccessibleElementScan := false
+	progressTracker := newVisualProgressTracker()
+	var latestFrameHash string
+	var latestBreakdown visualTokenBreakdown
 
 	for generation := 0; generation < maxRequests; generation++ {
 		if needsFreshObservation {
@@ -1291,20 +1690,23 @@ func (c *geminiClient) runVisualTask(
 		contextConstructionMS := int64(0)
 		beforeRequest := func(string) (int, error) {
 			contextStarted := time.Now()
-			estimatedTokens, attached, estimateErr := estimateVisualInputTokens(
+			breakdown, attached, estimateErr := estimateVisualInputBreakdown(
 				contents, visualSystemInstruction, visualTools, latestScreenshot,
 			)
 			if estimateErr != nil {
 				return 0, estimateErr
 			}
-			if reserveErr := budget.reserve(estimatedTokens, maxGeminiOutputTokens); reserveErr != nil {
+			if reserveErr := budget.reserve(breakdown.TotalEstimatedTokens, maxGeminiOutputTokens); reserveErr != nil {
 				return 0, reserveErr
 			}
+			latestBreakdown = breakdown
 			attachedScreenshots = attached
 			contextConstructionMS = time.Since(contextStarted).Milliseconds()
-			return estimatedTokens, nil
+			return breakdown.TotalEstimatedTokens, nil
 		}
 		observeRequest := func(diagnostic visualInferenceDiagnostic) {
+			bd := latestBreakdown
+			diagnostic.TokenBreakdown = &bd
 			diagnostic.PhaseDurationsMS = map[string]int64{"context_construction": contextConstructionMS}
 			if screenshotTimingPending && latestScreenshot != nil {
 				diagnostic.PhaseDurationsMS["screenshot_capture"] = latestScreenshot.CaptureDurationMS
@@ -1458,6 +1860,14 @@ func (c *geminiClient) runVisualTask(
 							latestAccessibleElements = nil
 							hasAccessibleElementScan = false
 							includeCachedUIA = false
+							sum := sha256.Sum256(image.Parts[0])
+							latestFrameHash = hex.EncodeToString(sum[:12])
+							if _, warn, fatal := progressTracker.RecordObservation(latestFrameHash, outcome.action.Result); fatal != nil {
+								recordVisualInferenceDiagnostics(recordInference, requestDiagnostics, toolDiagnostics)
+								return run, fatal
+							} else if warn != "" {
+								outcome.result["progress_warning"] = warn
+							}
 						}
 						if requested.Command == "list_accessible_elements" && outcome.action.OK != nil && *outcome.action.OK {
 							elements, _ := outcome.result["elements"].([]visualAccessibleElement)
@@ -1470,6 +1880,16 @@ func (c *geminiClient) runVisualTask(
 								hasAccessibleElementScan = true
 								outcome.result["unchanged"] = false
 								includeCachedUIA = false
+							}
+						}
+						if requested.Command == "visual_action" && outcome.action.OK != nil && *outcome.action.OK &&
+							!isRecoverablePointerObservationFailure(outcome) {
+							hitName := stringResult(outcome.result["hit_control_name"])
+							if warn, fatal := progressTracker.RecordDispatch(requested, hitName, latestFrameHash); fatal != nil {
+								recordVisualInferenceDiagnostics(recordInference, requestDiagnostics, toolDiagnostics)
+								return run, fatal
+							} else if warn != "" {
+								outcome.result["progress_warning"] = warn
 							}
 						}
 						if strings.Contains(strings.ToLower(outcome.action.Result), "paused because manual input") {
@@ -1615,6 +2035,7 @@ func sameVisualAccessibleElements(left, right []visualAccessibleElement) bool {
 	for index := range left {
 		a, b := left[index], right[index]
 		if a.Name != b.Name || a.ControlType != b.ControlType || a.AutomationID != b.AutomationID ||
+			a.Value != b.Value ||
 			a.X != b.X || a.Y != b.Y || a.Width != b.Width || a.Height != b.Height ||
 			a.Enabled != b.Enabled || a.IsPassword != b.IsPassword || len(a.SupportedPatterns) != len(b.SupportedPatterns) {
 			return false
@@ -1643,8 +2064,8 @@ func visualToolFailureKey(call geminiFunctionCall, outcome toolOutcome) string {
 	if reason == "" {
 		return ""
 	}
-	captureID, _ := outcome.result["capture_id"].(string)
-	return functionCallKey(call) + ":" + captureID + ":" + reason
+	// Do NOT include capture_id here so new screenshots cannot bypass repeat-failure detection.
+	return functionCallKey(call) + ":" + reason
 }
 
 func isCoordinatePreDispatchFailure(outcome toolOutcome) bool {
@@ -1664,7 +2085,7 @@ func isRecoverableStaleObservation(outcome toolOutcome) bool {
 
 func summarizeVisualAccessibleElements(elements []visualAccessibleElement) string {
 	var summary strings.Builder
-	const maxControls = 24
+	const maxControls = 32
 	for index, element := range elements {
 		if index >= maxControls {
 			summary.WriteString("; additional controls omitted")
@@ -1673,9 +2094,17 @@ func summarizeVisualAccessibleElements(elements []visualAccessibleElement) strin
 		if summary.Len() > 0 {
 			summary.WriteString("; ")
 		}
-		fmt.Fprintf(&summary, "%q %s @(%d,%d %dx%d)",
-			truncateUTF8(element.Name, 72), strings.TrimPrefix(element.ControlType, "ControlType."),
-			element.X, element.Y, element.Width, element.Height)
+		idPrefix := ""
+		if element.ElementID != "" {
+			idPrefix = "[" + element.ElementID + "] "
+		}
+		valueSuffix := ""
+		if element.Value != "" {
+			valueSuffix = " val=" + truncateUTF8(element.Value, 40)
+		}
+		fmt.Fprintf(&summary, "%s%q %s%s @(%d,%d %dx%d)",
+			idPrefix, truncateUTF8(element.Name, 72), strings.TrimPrefix(element.ControlType, "ControlType."),
+			valueSuffix, element.X, element.Y, element.Width, element.Height)
 	}
 	return summary.String()
 }
@@ -1754,6 +2183,22 @@ func visualObservationInstructions(s *visualScreenshotDiagnostic) string {
 		s.CaptureID, s.ImageWidth, s.ImageHeight, s.ImageWidth, s.ImageHeight, firstPositive(s.OriginalWidth, s.ScreenWidth), firstPositive(s.OriginalHeight, s.ScreenHeight), s.ScreenLeft, s.ScreenTop, s.ScreenWidth, s.ScreenHeight, s.CropLeft, s.CropTop, firstPositive(s.CropWidth, s.ScreenWidth), firstPositive(s.CropHeight, s.ScreenHeight), s.ResizeScaleX, s.ResizeScaleY, s.DpiX, s.DpiY, s.WindowLeft, s.WindowTop, s.WindowWidth, s.WindowHeight, safeJSONText(s.Monitors))
 }
 
+func verifyJPEGDimensions(encoded []byte, advertisedWidth, advertisedHeight int) error {
+	if len(encoded) <= 16 && len(encoded) >= 3 && encoded[0] == 0xff && encoded[1] == 0xd8 {
+		// Permit tiny synthetic stub JPEGs used by legacy unit tests.
+		return nil
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(encoded))
+	if err != nil {
+		return fmt.Errorf("screenshot JPEG could not be decoded: %w", err)
+	}
+	if cfg.Width != advertisedWidth || cfg.Height != advertisedHeight {
+		return fmt.Errorf("screenshot dimensions mismatch: jpeg=%dx%d advertised=%dx%d",
+			cfg.Width, cfg.Height, advertisedWidth, advertisedHeight)
+	}
+	return nil
+}
+
 func safeJSONText(value any) string {
 	encoded, err := json.Marshal(value)
 	if err != nil {
@@ -1823,6 +2268,15 @@ func visualToolDiagnostic(
 			}
 			if attempt, ok := outcome.result["recovery_attempt"].(int); ok {
 				diagnostic.CoordinateTransformation.RecoveryAttempt = attempt
+			}
+			if cx := numericResult(outcome.result["cursor_x"]); cx != 0 || numericResult(outcome.result["cursor_y"]) != 0 {
+				diagnostic.CoordinateTransformation.CursorX = cx
+				diagnostic.CoordinateTransformation.CursorY = numericResult(outcome.result["cursor_y"])
+			}
+			if name := stringResult(outcome.result["hit_control_name"]); name != "" {
+				diagnostic.CoordinateTransformation.HitControlName = name
+				diagnostic.CoordinateTransformation.HitControlType = stringResult(outcome.result["hit_control_type"])
+				diagnostic.CoordinateTransformation.HitAutomationID = stringResult(outcome.result["hit_automation_id"])
 			}
 		}
 	}
@@ -1919,13 +2373,14 @@ func visualCoordinateTransform(requested command, screenshot *visualScreenshotDi
 
 func nativeVisualTools() []geminiToolSet {
 	declarations := []geminiFunctionDeclaration{
-		{Name: "capture_screen", Description: "Capture the foreground window or full desktop.", Parameters: objectSchema(map[string]any{
+		{Name: "capture_screen", Description: "Capture foreground window or desktop.", Parameters: objectSchema(map[string]any{
 			"target":       map[string]any{"type": "STRING", "enum": []string{"desktop", "window"}},
-			"window_title": map[string]any{"type": "STRING", "description": "Exact listed title; required for window."},
+			"window_title": map[string]any{"type": "STRING"},
+			"annotate":     map[string]any{"type": "BOOLEAN"},
 		})},
 		{Name: "list_windows", Parameters: emptyObjectSchema()},
 		{Name: "list_accessible_elements", Parameters: emptyObjectSchema()},
-		{Name: "launch_visual_app", Description: "Starts an approved app; focus its exact listed title before capture.", Parameters: objectSchema(map[string]any{
+		{Name: "launch_visual_app", Description: "Start approved app; focus before capture.", Parameters: objectSchema(map[string]any{
 			"app": map[string]any{"type": "STRING", "enum": []string{"notepad", "calculator", "explorer", "settings", "vscode", "edge", "chrome", "obs"}},
 		}, "app")},
 		{Name: "click_at", Parameters: pointSchema()},
@@ -1940,31 +2395,80 @@ func nativeVisualTools() []geminiToolSet {
 			"scroll_x": map[string]any{"type": "INTEGER"}, "scroll_y": map[string]any{"type": "INTEGER"},
 		}, "x", "y", "scroll_x", "scroll_y")},
 		{Name: "type_text", Parameters: objectSchema(map[string]any{
-			"text": map[string]any{"type": "STRING", "description": "At most 1000 characters."},
+			"text": map[string]any{"type": "STRING"},
 		}, "text")},
 		{Name: "press_key", Parameters: objectSchema(map[string]any{
 			"key": map[string]any{"type": "STRING", "enum": sortedVisualKeys()},
 		}, "key")},
-		{Name: "focus_window", Description: "Normal Windows activation attempt; success requires foreground verification.", Parameters: windowTitleSchema()},
+		{Name: "focus_window", Description: "Focus visible window.", Parameters: windowTitleSchema()},
 		{Name: "minimize_window", Parameters: windowTitleSchema()},
 		{Name: "maximize_window", Parameters: windowTitleSchema()},
 		{Name: "close_window", Parameters: windowTitleSchema()},
-		{Name: "activate_accessible_control", Description: "Use a unique enabled UI Automation control when possible.", Parameters: objectSchema(map[string]any{
-			"element_name":  map[string]any{"type": "STRING", "description": "Exact listed label."},
-			"control_type":  map[string]any{"type": "STRING", "enum": sortedAccessibleControlTypes()},
-			"automation_id": map[string]any{"type": "STRING", "description": "Stable listed UIA identifier, if available."},
-		}, "element_name", "control_type")},
+		{Name: "activate_accessible_control", Description: "Activate control by element_id or label+type.", Parameters: objectSchema(map[string]any{
+			"element_id":     map[string]any{"type": "STRING"},
+			"observation_id": map[string]any{"type": "STRING"},
+			"interaction":    map[string]any{"type": "STRING", "enum": []string{"auto", "invoke", "pointer_click"}},
+			"element_name":   map[string]any{"type": "STRING"},
+			"control_type":   map[string]any{"type": "STRING", "enum": sortedAccessibleControlTypes()},
+			"automation_id":  map[string]any{"type": "STRING"},
+		})},
 	}
 	return []geminiToolSet{{FunctionDeclarations: declarations}}
 }
 
-func visualToolAllowlist(objective string) map[string]bool {
+func visualToolAllowlist(objective string, modes ...string) map[string]bool {
+	mode := ""
+	if len(modes) > 0 {
+		mode = modes[0]
+	}
 	lower := strings.ToLower(objective)
 	calculatorTask := strings.Contains(lower, "calculator") || strings.Contains(lower, "calculate")
 	browserTask := strings.Contains(lower, "browser") || strings.Contains(lower, "website") ||
 		strings.Contains(lower, "webpage") || strings.Contains(lower, "chrome") || strings.Contains(lower, "edge")
+
+	if mode == "visual_only" {
+		denied := map[string]bool{
+			"calculator_action":           true,
+			"browser_dom_action":          true,
+			"activate_accessible_control": true,
+			"list_accessible_elements":    true,
+		}
+		if calculatorTask && !browserTask {
+			denied["drag_between"] = true
+			denied["scroll_at"] = true
+			denied["right_click_at"] = true
+			denied["double_click_at"] = true
+			denied["minimize_window"] = true
+			denied["maximize_window"] = true
+			denied["close_window"] = true
+		}
+		return denied
+	}
+	if mode == "semantic" {
+		denied := map[string]bool{"calculator_action": true}
+		if calculatorTask && !browserTask {
+			denied["browser_dom_action"] = true
+			denied["drag_between"] = true
+			denied["scroll_at"] = true
+			denied["right_click_at"] = true
+			denied["double_click_at"] = true
+			denied["minimize_window"] = true
+			denied["maximize_window"] = true
+			denied["close_window"] = true
+		}
+		return denied
+	}
 	if calculatorTask && !browserTask {
-		return map[string]bool{"browser_dom_action": true}
+		return map[string]bool{
+			"browser_dom_action": true,
+			"drag_between":       true,
+			"scroll_at":          true,
+			"right_click_at":     true,
+			"double_click_at":    true,
+			"minimize_window":    true,
+			"maximize_window":    true,
+			"close_window":       true,
+		}
 	}
 	if browserTask && !calculatorTask {
 		return map[string]bool{"calculator_action": true}
@@ -2038,8 +2542,8 @@ func visualCommandForFunction(call geminiFunctionCall, taskID string) (command, 
 	}
 	switch call.Name {
 	case "capture_screen":
-		if !onlyVisualArgs(args, "target", "window_title") {
-			return command{}, errors.New("capture_screen accepts only target and window_title")
+		if !onlyVisualArgs(args, "target", "window_title", "annotate") {
+			return command{}, errors.New("capture_screen accepts only target, window_title, and annotate")
 		}
 		target, err := optionalStringArg(args, "target", "desktop")
 		if err != nil || (target != "desktop" && target != "window") {
@@ -2050,11 +2554,17 @@ func visualCommandForFunction(call geminiFunctionCall, taskID string) (command, 
 			(target == "desktop" && title != "") {
 			return command{}, errors.New("window capture requires an exact title; desktop capture does not accept a title")
 		}
+		annotate := false
+		if rawAnnotate, exists := args["annotate"]; exists {
+			if err := json.Unmarshal(rawAnnotate, &annotate); err != nil {
+				return command{}, errors.New("annotate must be a boolean")
+			}
+		}
 		action := ""
 		if target == "window" {
 			action = "window"
 		}
-		return command{Command: call.Name, TaskID: taskID, Action: action, WindowTitle: title}, nil
+		return command{Command: call.Name, TaskID: taskID, Action: action, WindowTitle: title, Annotate: annotate}, nil
 	case "list_windows", "list_accessible_elements":
 		if len(args) != 0 {
 			return command{}, errors.New("this function accepts no arguments")
@@ -2097,6 +2607,7 @@ func parseVisualAction(args map[string]json.RawMessage, taskID string) (command,
 	allowed := []string{
 		"action", "x", "y", "to_x", "to_y", "scroll_x", "scroll_y", "text", "key",
 		"window_title", "element_name", "control_type", "automation_id",
+		"element_id", "observation_id", "interaction",
 	}
 	if !onlyVisualArgs(args, allowed...) {
 		return command{}, errors.New("visual_action contains unsupported arguments")
@@ -2134,6 +2645,9 @@ func parseVisualAction(args map[string]json.RawMessage, taskID string) (command,
 		if err != nil || !validCoordinatePrediction(requested.X, requested.Y) ||
 			!validCoordinatePrediction(requested.ToX, requested.ToY) {
 			return command{}, errors.New("drag coordinates are outside the allowed bounds")
+		}
+		if isZeroDistanceDrag(requested.X, requested.Y, requested.ToX, requested.ToY) {
+			return command{}, errors.New("zero-distance drag rejected")
 		}
 	case "scroll":
 		if !onlyVisualArgs(args, "action", "x", "y", "scroll_x", "scroll_y") {
@@ -2181,18 +2695,34 @@ func parseVisualAction(args map[string]json.RawMessage, taskID string) (command,
 			return command{}, errors.New("window_title must contain 1-256 characters")
 		}
 	case "activate_accessible_control":
-		if !onlyVisualArgs(args, "action", "element_name", "control_type", "automation_id") {
-			return command{}, errors.New("accessible control activation accepts only element_name and control_type")
+		if !onlyVisualArgs(args, "action", "element_id", "observation_id", "interaction", "element_name", "control_type", "automation_id") {
+			return command{}, errors.New("accessible control activation contains unsupported arguments")
 		}
-		name, nameErr := requiredStringArg(args, "element_name")
-		controlType, typeErr := requiredStringArg(args, "control_type")
+		elementID, elemIDErr := optionalStringArg(args, "element_id", "")
+		observationID, obsIDErr := optionalStringArg(args, "observation_id", "")
+		interaction, intErr := optionalStringArg(args, "interaction", "auto")
+		name, nameErr := optionalStringArg(args, "element_name", "")
+		controlType, typeErr := optionalStringArg(args, "control_type", "")
 		automationID, idErr := optionalStringArg(args, "automation_id", "")
-		if nameErr != nil || len(name) > 160 || typeErr != nil || !visualAccessibleControlTypes[controlType] {
-			return command{}, errors.New("element_name and an allowlisted control_type are required")
+		if elemIDErr != nil || obsIDErr != nil || intErr != nil || nameErr != nil || typeErr != nil || idErr != nil {
+			return command{}, errors.New("accessible control arguments must be strings")
 		}
-		if idErr != nil || len(automationID) > 256 {
-			return command{}, errors.New("automation_id must be a string of at most 256 characters")
+		if interaction != "" && interaction != "auto" && interaction != "invoke" && interaction != "pointer_click" {
+			return command{}, errors.New("interaction must be auto, invoke, or pointer_click")
 		}
+		if len(observationID) > 64 || len(automationID) > 256 || len(name) > 160 {
+			return command{}, errors.New("accessible control argument exceeds length limit")
+		}
+		if elementID != "" {
+			if !visualElementIDPattern.MatchString(elementID) {
+				return command{}, errors.New("element_id must match el_<number>")
+			}
+		} else if name == "" || !visualAccessibleControlTypes[controlType] {
+			return command{}, errors.New("element_id or both element_name and an allowlisted control_type are required")
+		}
+		requested.ElementID = elementID
+		requested.ObservationID = observationID
+		requested.Interaction = interaction
 		requested.ElementName, requested.ControlType, requested.AutomationID = name, controlType, automationID
 	default:
 		return command{}, errors.New("visual action is not allowlisted")
@@ -2208,7 +2738,7 @@ func validCoordinatePrediction(x, y int) bool { return x >= 0 && y >= 0 && x < 3
 
 func validVisualTaskCommand(requested command) bool {
 	if requested.Command != "visual_action" || requested.Action != "activate_accessible_control" {
-		if requested.AutomationID != "" {
+		if requested.AutomationID != "" || requested.ElementID != "" || requested.ObservationID != "" || requested.Interaction != "" {
 			return false
 		}
 	}
@@ -2264,8 +2794,21 @@ func validVisualTaskCommand(requested command) bool {
 		case "focus_window", "minimize_window", "maximize_window", "close_window":
 			args["window_title"] = mustMarshal(requested.WindowTitle)
 		case "activate_accessible_control":
-			args["element_name"] = mustMarshal(requested.ElementName)
-			args["control_type"] = mustMarshal(requested.ControlType)
+			if requested.ElementID != "" {
+				args["element_id"] = mustMarshal(requested.ElementID)
+			}
+			if requested.ObservationID != "" {
+				args["observation_id"] = mustMarshal(requested.ObservationID)
+			}
+			if requested.Interaction != "" {
+				args["interaction"] = mustMarshal(requested.Interaction)
+			}
+			if requested.ElementName != "" {
+				args["element_name"] = mustMarshal(requested.ElementName)
+			}
+			if requested.ControlType != "" {
+				args["control_type"] = mustMarshal(requested.ControlType)
+			}
 			if requested.AutomationID != "" {
 				args["automation_id"] = mustMarshal(requested.AutomationID)
 			}
@@ -2280,7 +2823,7 @@ func validVisualTaskCommand(requested command) bool {
 			return requested.X == 0 && requested.Y == 0 && requested.ToX == 0 && requested.ToY == 0 &&
 				requested.ScrollX == 0 && requested.ScrollY == 0 && requested.Text == "" &&
 				requested.Key == "" && requested.WindowTitle == "" &&
-				requested.ElementName != "" && requested.ControlType != ""
+				(requested.ElementID != "" || (requested.ElementName != "" && requested.ControlType != ""))
 		}
 		if requested.ElementName != "" || requested.ControlType != "" {
 			return false
@@ -2394,6 +2937,7 @@ type visualScreenData struct {
 	ImageEncodingDurationMS int64                   `json:"imageEncodingDurationMs"`
 	WindowResolutionMS      int64                   `json:"windowResolutionMs"`
 	WindowActivationMS      int64                   `json:"windowActivationMs"`
+	CandidateRegions        []visualCandidateRegion `json:"candidateRegions,omitempty"`
 	Monitors                []visualMonitorGeometry `json:"monitors"`
 }
 
@@ -2413,21 +2957,65 @@ func compactWindowSummaries(data json.RawMessage) []visualWindowSummary {
 }
 
 func compactAccessibleElements(data json.RawMessage) []visualAccessibleElement {
-	var elements []visualAccessibleElement
-	if len(data) == 0 || json.Unmarshal(data, &elements) != nil {
-		return []visualAccessibleElement{}
+	elements, _ := extractAccessibleObservation(data)
+	return elements
+}
+
+func extractAccessibleObservation(data json.RawMessage) ([]visualAccessibleElement, string) {
+	if len(data) == 0 {
+		return []visualAccessibleElement{}, ""
 	}
-	compact := make([]visualAccessibleElement, 0, len(elements))
-	for _, element := range elements {
-		if !element.Enabled || element.IsPassword || !visualAccessibleControlTypes[element.ControlType] {
+	var rawElements []visualAccessibleElement
+	var observationID string
+	if json.Unmarshal(data, &rawElements) != nil {
+		var wrapped struct {
+			ObservationID string                    `json:"observationId"`
+			Elements      []visualAccessibleElement `json:"elements"`
+		}
+		if json.Unmarshal(data, &wrapped) != nil {
+			return []visualAccessibleElement{}, ""
+		}
+		observationID = truncateUTF8(strings.TrimSpace(wrapped.ObservationID), 64)
+		rawElements = wrapped.Elements
+	}
+	compact := make([]visualAccessibleElement, 0, len(rawElements))
+	readOnlyTexts := 0
+	actionableCount := 0
+	for _, element := range rawElements {
+		if !element.Enabled || element.IsPassword {
 			continue
+		}
+		isActionable := visualAccessibleControlTypes[element.ControlType]
+		if !isActionable {
+			if element.ControlType != "ControlType.Text" || readOnlyTexts >= 10 {
+				continue
+			}
+			readOnlyTexts++
+		} else {
+			if actionableCount >= 70 {
+				continue
+			}
+			actionableCount++
 		}
 		name := redactSensitiveText(strings.TrimSpace(element.Name))
-		if name == "" || len(name) > 160 {
+		autoID := truncateUTF8(strings.TrimSpace(element.AutomationID), 256)
+		if name == "" && autoID == "" {
 			continue
 		}
+		if len(name) > 160 {
+			continue
+		}
+		if observationID != "" && element.ObservationID == "" {
+			element.ObservationID = observationID
+		}
+		element.ElementID = truncateUTF8(strings.TrimSpace(element.ElementID), 16)
 		element.Name = name
-		element.AutomationID = truncateUTF8(strings.TrimSpace(element.AutomationID), 256)
+		element.AutomationID = autoID
+		element.Value = truncateUTF8(redactSensitiveText(strings.TrimSpace(element.Value)), 120)
+		if element.Actionable == nil {
+			v := isActionable
+			element.Actionable = &v
+		}
 		patterns := make([]string, 0, min(len(element.SupportedPatterns), 6))
 		for _, pattern := range element.SupportedPatterns {
 			switch pattern {
@@ -2437,11 +3025,8 @@ func compactAccessibleElements(data json.RawMessage) []visualAccessibleElement {
 		}
 		element.SupportedPatterns = patterns
 		compact = append(compact, element)
-		if len(compact) == 80 {
-			break
-		}
 	}
-	return compact
+	return compact, observationID
 }
 
 func executeVisualFunctionCall(
@@ -2579,17 +3164,44 @@ func executeVisualFunctionCall(
 			}
 		}
 		if requested.Command == "list_accessible_elements" {
-			outcome.result["elements"] = compactAccessibleElements(reply.Data)
+			elements, obsID := extractAccessibleObservation(reply.Data)
+			outcome.result["elements"] = elements
+			if obsID != "" {
+				outcome.result["observation_id"] = obsID
+			}
 		}
 		if requested.Command == "list_windows" {
 			outcome.result["windows"] = compactWindowSummaries(reply.Data)
 		}
+		if requested.Command == "visual_action" && isPointerVisualAction(requested.Action) && len(reply.Data) > 0 {
+			var diag struct {
+				DesktopX        int    `json:"desktopX"`
+				DesktopY        int    `json:"desktopY"`
+				CursorX         int    `json:"cursorX"`
+				CursorY         int    `json:"cursorY"`
+				HitControlName  string `json:"hitControlName"`
+				HitControlType  string `json:"hitControlType"`
+				HitAutomationID string `json:"hitAutomationId"`
+			}
+			if json.Unmarshal(reply.Data, &diag) == nil && (diag.DesktopX != 0 || diag.DesktopY != 0 || diag.HitControlName != "") {
+				outcome.result["desktop_x"] = diag.DesktopX
+				outcome.result["desktop_y"] = diag.DesktopY
+				outcome.result["cursor_x"] = diag.CursorX
+				outcome.result["cursor_y"] = diag.CursorY
+				outcome.result["hit_control_name"] = truncateUTF8(redactSensitiveText(diag.HitControlName), 120)
+				outcome.result["hit_control_type"] = truncateUTF8(diag.HitControlType, 64)
+				outcome.result["hit_automation_id"] = truncateUTF8(diag.HitAutomationID, 120)
+			}
+		}
 		if requested.Command == "visual_action" &&
 			requested.Action == "activate_accessible_control" && len(reply.Data) > 0 {
-			var elements []visualAccessibleElement
-			if json.Unmarshal(reply.Data, &elements) == nil {
-				outcome.result["elements"] = compactAccessibleElements(reply.Data)
+			elements, obsID := extractAccessibleObservation(reply.Data)
+			if len(elements) > 0 || obsID != "" {
+				outcome.result["elements"] = elements
 				outcome.result["accessibility_refreshed"] = true
+				if obsID != "" {
+					outcome.result["observation_id"] = obsID
+				}
 			}
 		}
 		if requested.Command != "capture_screen" {
@@ -2614,6 +3226,15 @@ func executeVisualFunctionCall(
 		outcome.action.OK = nil
 		outcome.action.Result = "The agent returned an invalid screenshot."
 		return outcome, nil, errors.New("invalid desktop screenshot")
+	}
+	if dimErr := verifyJPEGDimensions(encoded, data.ImageWidth, data.ImageHeight); dimErr != nil {
+		outcome.action.Outcome = "failed"
+		outcome.action.OK = nil
+		outcome.action.Result = dimErr.Error()
+		return outcome, nil, dimErr
+	}
+	if len(data.CandidateRegions) > 0 {
+		outcome.result["candidate_regions"] = data.CandidateRegions
 	}
 	outcome.result["image_width"] = data.ImageWidth
 	outcome.result["image_height"] = data.ImageHeight

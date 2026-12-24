@@ -14,15 +14,22 @@ public partial class ForegroundDiagnostics : Window
     private string? _taskId;
     private DesktopWindow? _previewTarget;
     private CancellationTokenSource? _capture;
+    private VisualGroundingSnapshot? _latestGrounding;
 
     internal ForegroundDiagnostics(VisualDesktopController desktop, VisualAutopilotGate gate)
     {
         InitializeComponent();
         _desktop = desktop;
         _gate = gate;
+        _desktop.GroundingDiagnosticChanged += OnGroundingDiagnosticChanged;
         _timer.Tick += (_, _) => RefreshState();
         Loaded += (_, _) => { RefreshState(); _timer.Start(); };
-        Closed += (_, _) => { _timer.Stop(); Reset(); };
+        Closed += (_, _) =>
+        {
+            _timer.Stop();
+            _desktop.GroundingDiagnosticChanged -= OnGroundingDiagnosticChanged;
+            Reset();
+        };
     }
 
     internal void SetTask(string? id)
@@ -36,8 +43,58 @@ public partial class ForegroundDiagnostics : Window
     {
         _capture?.Cancel();
         _previewTarget = null;
+        _latestGrounding = null;
         Preview.Source = null;
+        GroundingDetails.Text = "No pointer dispatch recorded yet.";
         Notice.Text = "";
+    }
+
+    private void OnGroundingDiagnosticChanged(VisualGroundingSnapshot? snapshot)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            _latestGrounding = snapshot;
+            RenderGroundingSnapshot();
+        });
+    }
+
+    private void GroundingOverlayToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        RenderGroundingSnapshot();
+    }
+
+    private void RenderGroundingSnapshot()
+    {
+        var snapshot = _latestGrounding;
+        if (snapshot is null)
+        {
+            GroundingDetails.Text = "No pointer dispatch recorded yet.";
+            return;
+        }
+        GroundingDetails.Text =
+            $"Image ({snapshot.ImageX}, {snapshot.ImageY}) -> Desktop ({snapshot.DesktopX}, {snapshot.DesktopY}) -> Cursor ({snapshot.CursorX}, {snapshot.CursorY})\n" +
+            $"Resolved control: {(string.IsNullOrEmpty(snapshot.ControlName) ? "(unnamed)" : snapshot.ControlName)} · {snapshot.ControlType} · AutoId={snapshot.AutomationId}\n" +
+            $"DPI: {snapshot.DpiX}x{snapshot.DpiY} · Capture: {snapshot.CaptureId} · {snapshot.CapturedAt.ToLocalTime():T}";
+
+        if (GroundingOverlayToggle.IsChecked == true)
+        {
+            try
+            {
+                var pngBytes = VisualDesktopController.RenderEphemeralGroundingOverlay(snapshot);
+                using var stream = new MemoryStream(pngBytes);
+                var image = new BitmapImage();
+                image.BeginInit();
+                image.CacheOption = BitmapCacheOption.OnLoad;
+                image.StreamSource = stream;
+                image.EndInit();
+                image.Freeze();
+                Preview.Source = image;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ExternalException or IOException)
+            {
+                Notice.Text = "Could not render grounding overlay: " + ex.Message;
+            }
+        }
     }
 
     private void RefreshState()
@@ -94,7 +151,7 @@ public partial class ForegroundDiagnostics : Window
             image.EndInit();
             image.Freeze();
             Preview.Source = image;
-            Notice.Text = $"Local Calculator preview · {capture.ImageWidth} × {capture.ImageHeight} · HWND 0x{target.Root.Handle:X} · {DateTime.Now:T}";
+            Notice.Text = $"Local Calculator preview · {capture.ImageWidth} × {capture.ImageHeight} · DPI {capture.DpiX}×{capture.DpiY} · HWND 0x{target.Root.Handle:X} · {DateTime.Now:T}";
         }
         catch (Exception ex) when (ex is InvalidOperationException or ExternalException or OperationCanceledException)
         {

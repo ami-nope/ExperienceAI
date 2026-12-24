@@ -104,6 +104,18 @@ public sealed class RemoteCommand
     [JsonPropertyName("automation_id")]
     public string? AutomationId { get; set; }
 
+    [JsonPropertyName("element_id")]
+    public string? ElementId { get; set; }
+
+    [JsonPropertyName("observation_id")]
+    public string? ObservationId { get; set; }
+
+    [JsonPropertyName("interaction")]
+    public string? Interaction { get; set; }
+
+    [JsonPropertyName("annotate")]
+    public bool? Annotate { get; set; }
+
     [JsonPropertyName("position")]
     public string? Position { get; set; }
 
