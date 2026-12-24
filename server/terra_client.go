@@ -729,6 +729,22 @@ func terraVisualFunctionTools() []any {
 			"required": []string{"expression"},
 		},
 	})
+	out = append(out, map[string]any{
+		"type":        "function",
+		"name":        "activate_accessible_sequence",
+		"description": "Execute 1-8 validated UIA element_ids sequentially with local refresh and verification per step.",
+		"parameters": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"observation_id": map[string]any{"type": "string"},
+				"element_ids": map[string]any{
+					"type":  "array",
+					"items": map[string]any{"type": "string"},
+				},
+			},
+			"required": []string{"observation_id", "element_ids"},
+		},
+	})
 	return out
 }
 

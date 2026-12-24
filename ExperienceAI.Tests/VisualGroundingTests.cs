@@ -114,6 +114,29 @@ public sealed class VisualGroundingTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task MissingObservationIdWithElementIdIsRejected()
+    {
+        var gate = new VisualAutopilotGate();
+        Assert.True(gate.Enable());
+        var taskId = Guid.NewGuid().ToString("D");
+        Assert.True(gate.StartTask(taskId, "Semantic observation check", out _));
+        var desktop = new VisualDesktopController(gate, (_, _) => Task.FromResult(false),
+            (_, _) => Task.FromResult(new CommandReply("l", false, "noop")));
+
+        var reply = await desktop.DispatchAsync(new RemoteCommand
+        {
+            Id = "act-missing-obs",
+            TaskId = taskId,
+            Command = "visual_action",
+            Action = "activate_accessible_control",
+            ElementId = "el_1"
+        }, CancellationToken.None);
+
+        Assert.False(reply.Ok);
+        gate.EmergencyStop();
+    }
+
+    [Fact]
     public async Task LiveCalculatorAcceptance_PathsA_B_And_C()
     {
         if (!string.Equals(Environment.GetEnvironmentVariable("EXPERIENCEAI_LIVE_CALC_TEST"), "1", StringComparison.Ordinal))

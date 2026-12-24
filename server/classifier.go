@@ -27,7 +27,7 @@ const (
 var (
 	calculatorReadPattern = regexp.MustCompile(`(?i)^\s*(?:read\s+(?:the\s+)?calculator|tell\s+me\s+(?:the\s+)?number\s+displayed\s+in\s+(?:the\s+)?calculator|observe\s+(?:the\s+)?calculator(?:\s+without\s+clicking\s+anything)?)\s*[.!?]*\s*$`)
 	visualOnlyPattern     = regexp.MustCompile(`(?i)\b(visual[- ]only|pure\s+visual|screenshots?\s+only|using\s+screenshots?|without\s+native\s+arithmetic|visual\s+diagnostic)\b`)
-	semanticOnlyPattern   = regexp.MustCompile(`(?i)\b(semantic\s+controls?|semantic\s+interaction|semantic\s+calculator|using\s+ui\s+automation|select\s+the\s+actual\s+.+\s+controls?)\b`)
+	semanticOnlyPattern   = regexp.MustCompile(`(?i)\b(semantic\s+(?:controls?|interaction|calculator|mode|workflow|execution|task|steps?|grounding|elements?)|accessible\s+controls?|ui\s+automation|uia|element[_\s-]?ids?|select\s+the\s+actual\s+.+\s+controls?)\b`)
 	calculatorExprPattern = regexp.MustCompile(`(?i)(?:(?:open|launch|start|use)\s+(?:the\s+)?calculator\s+(?:and|to)\s+(?:calculate|compute|solve|evaluate|type)\s+([0-9.\s+\-*/%()x×÷]+)|(?:calculate|compute|evaluate)\s+([0-9.\s+\-*/%()x×÷]+)\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)`)
 	complexBrowserPattern = regexp.MustCompile(`(?i)\b(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|chatgpt)\b.*\b(and|profile|select|pick|choose|click|play|search|watch|continue|scroll|navigate|sign)\b|\b(in\s+(?:chrome|edge|brave|firefox)|open\s+(?:a\s+)?(?:website|webpage|page)\s+and|go\s+to\s+\S+\s+and)\b|\bselect\s+(?:the\s+)?profile\b|\bwho'?s\s+watching\b`)
 	multiStepGuiPattern   = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?[a-z0-9 _.-]+\s+and\s+(?:click|press|select|choose|fill|navigate|find|read|check|verify|enter|submit|type)\b`)
@@ -88,6 +88,33 @@ func normalizeCalcExpression(raw string) (string, bool) {
 	return expr, true
 }
 
+func inferVisualTargetApp(objective string) (app string, windowTitle string) {
+	lower := strings.ToLower(objective)
+	candidates := []struct {
+		match string
+		app   string
+		title string
+	}{
+		{"calculator", "calculator", "Calculator"},
+		{"notepad", "notepad", "Notepad"},
+		{"settings", "settings", "Settings"},
+		{"file explorer", "explorer", "File Explorer"},
+		{"explorer", "explorer", "File Explorer"},
+		{"chrome", "chrome", "Chrome"},
+		{"edge", "edge", "Edge"},
+		{"vscode", "vscode", "Visual Studio Code"},
+		{"vs code", "vscode", "Visual Studio Code"},
+		{"visual studio code", "vscode", "Visual Studio Code"},
+		{"obs", "obs", "OBS"},
+	}
+	for _, c := range candidates {
+		if strings.Contains(lower, c.match) {
+			return c.app, c.title
+		}
+	}
+	return "", ""
+}
+
 func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 	trimmed := strings.TrimSpace(message)
 	if trimmed == "" {
@@ -106,17 +133,21 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 		visualDeadline = maxVisualTaskTimeout
 	}
 	if visualOnlyPattern.MatchString(trimmed) {
+		app, _ := inferVisualTargetApp(trimmed)
 		return taskClassification{
 			Kind:               taskKindVisualAutopilot,
 			ExecutionMode:      "visual_only",
+			TargetApp:          app,
 			Deadline:           visualDeadline,
 			CompletionCriteria: "Verify the final requested UI state from screenshots without native arithmetic.",
 		}
 	}
 	if semanticOnlyPattern.MatchString(trimmed) {
+		app, _ := inferVisualTargetApp(trimmed)
 		return taskClassification{
 			Kind:               taskKindVisualAutopilot,
 			ExecutionMode:      "semantic",
+			TargetApp:          app,
 			Deadline:           visualDeadline,
 			CompletionCriteria: "Verify the final requested UI state using semantic UI Automation controls.",
 		}
@@ -196,8 +227,10 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 
 	// 5. Visual Autopilot / multi-step desktop GUI objective (workflow memory -> native/UIA -> Terra).
 	if visualOrchestrationPattern.MatchString(trimmed) || multiStepGuiPattern.MatchString(trimmed) {
+		app, _ := inferVisualTargetApp(trimmed)
 		return taskClassification{
 			Kind:               taskKindVisualAutopilot,
+			TargetApp:          app,
 			Deadline:           visualDeadline,
 			CompletionCriteria: "Verify the final requested UI state before reporting completion.",
 		}

@@ -39,6 +39,8 @@ type taskCheckpoint struct {
 	NextGoal              string    `json:"next_goal,omitempty"`
 	ExpectedPostcondition string    `json:"expected_postcondition,omitempty"`
 	ExecutionMode         string    `json:"execution_mode,omitempty"`
+	TargetApp             string    `json:"target_app,omitempty"`
+	TargetWindow          string    `json:"target_window,omitempty"`
 	UpdatedAt             time.Time `json:"updated_at"`
 }
 
@@ -109,7 +111,22 @@ func compileExecutionPlan(objective string, c taskClassification, primaryProvide
 			step("verify", "Verify the requested page or application state", "native", []string{"browser_state", "ui_automation"}, []string{"interact"}, "on_demand", "completion_verified"),
 		)
 	case taskKindVisualAutopilot:
-		plan.Complexity = "multi_step_desktop"
+		if c.ExecutionMode == "semantic" {
+			plan.Complexity = "multi_step_semantic"
+			plan.Steps = append(plan.Steps,
+				step("resolve_target", "Resolve and focus the authorized target window", "native", []string{"window_resolution"}, nil, "none", "window_foreground"),
+				step("collect_accessibility", "Collect a fresh accessibility element inventory with observation-scoped IDs", "ui_automation", []string{"ui_automation"}, []string{"resolve_target"}, "after_action", "accessibility_inventory_fresh"),
+				step("execute_semantic", "Execute validated semantic element actions or sequences", "ui_automation", []string{"ui_automation"}, []string{"collect_accessibility"}, "after_action", "ui_state_progressed"),
+				step("verify_outcome", "Verify the final requested UI state from refreshed accessibility state", "ui_automation", []string{"ui_automation"}, []string{"execute_semantic"}, "on_demand", "completion_verified"),
+			)
+			plan.Steps[2].AlternativeProviders = []string{visualProvider}
+			break
+		}
+		if c.ExecutionMode == "visual_only" {
+			plan.Complexity = "multi_step_visual_only"
+		} else {
+			plan.Complexity = "multi_step_desktop"
+		}
 		plan.Steps = append(plan.Steps,
 			step("resolve_target", "Resolve and authorize the requested desktop window", "native", []string{"window_resolution"}, nil, "none", "window_foreground"),
 			step("inspect", "Inspect the current authorized UI state", "ui_automation", []string{"ui_automation", "screenshot"}, []string{"resolve_target"}, "on_demand", "observation_fresh"),
@@ -133,14 +150,22 @@ func (b *bridge) execVisual(ctx context.Context, deviceID string, cmd command) (
 func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	status := task.snapshot()
 	classification := classifyTask(status.Objective, b.visualAICfg)
-	taskKindStr := string(classification.Kind)
-	if classification.Kind != taskKindComplexBrowser {
-		taskKindStr = string(taskKindVisualAutopilot)
+	planClassification := classification
+	if planClassification.Kind != taskKindComplexBrowser {
+		planClassification.Kind = taskKindVisualAutopilot
 	}
+	if planClassification.ExecutionMode == "" && semanticOnlyPattern.MatchString(status.Objective) {
+		planClassification.ExecutionMode = "semantic"
+	}
+	inferredApp, inferredWindow := inferVisualTargetApp(status.Objective)
+	if planClassification.TargetApp == "" {
+		planClassification.TargetApp = inferredApp
+	}
+	taskKindStr := string(planClassification.Kind)
 	task.setTaskKind(taskKindStr, time.Now())
 
 	providerName := b.visualAICfg.visualPrimary()
-	plan := compileExecutionPlan(status.Objective, classification, providerName)
+	plan := compileExecutionPlan(status.Objective, planClassification, providerName)
 	if providerName == "azure" && b.visualAICfg.fallbackProvider == "aicredits" && b.visualAICfg.terraEnabled() {
 		for i := range plan.Steps {
 			if strings.Contains(strings.Join(plan.Steps[i].RequiredCapabilities, " "), "visual_grounding") {
@@ -155,11 +180,13 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	checkpoint := &taskCheckpoint{
 		OriginalObjective:  truncateUTF8(status.Objective, 240),
 		TaskKind:           taskKindStr,
-		RemainingSteps:     initialRemainingSteps(classification),
-		CompletionCriteria: classification.CompletionCriteria,
+		RemainingSteps:     initialRemainingSteps(planClassification),
+		CompletionCriteria: planClassification.CompletionCriteria,
 		ActiveProvider:     "workflow_memory",
 		NextGoal:           truncateUTF8(status.Objective, 160),
-		ExecutionMode:      classification.ExecutionMode,
+		ExecutionMode:      planClassification.ExecutionMode,
+		TargetApp:          planClassification.TargetApp,
+		TargetWindow:       inferredWindow,
 		UpdatedAt:          time.Now().UTC(),
 	}
 	if active := newPlanExecutionTracker(plan).ActiveStep(); active != nil && len(active.Postconditions) > 0 {
@@ -384,6 +411,9 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 		case errors.Is(runErr, errVisualNoProgress), errors.Is(runErr, errVisualErrorCycle):
 			state = "failed"
 			prog = sanitizeVisualTaskFailure(runErr)
+		case errors.Is(runErr, errVisualRepeatedMalformed):
+			state = "failed"
+			prog = sanitizeVisualTaskFailure(runErr)
 		case errors.Is(runErr, errVisualInputTokenBudget), errors.Is(runErr, errVisualTotalTokenBudget):
 			state = "failed"
 			prog = sanitizeVisualTaskFailure(runErr)
@@ -563,9 +593,9 @@ func (b *bridge) runTerraVisualLoop(
 	case "visual_only":
 		instructions += " Pure visual mode: use screenshot coordinates only; verify state transitions on each refreshed screenshot. Never repeat the same click without progress."
 	case "semantic":
-		instructions += " Semantic mode: call list_accessible_elements and activate controls by observation-scoped element_id. Verify the displayed text/state after actions."
+		instructions += " Semantic mode: use the provided Accessibility inventory (observation_id and element_id). Prefer activate_accessible_sequence to execute ordered multi-control subgoals locally in one call, or activate_accessible_control with both observation_id and element_id. Always use IDs from the latest observation. Verify displayed state before finishing."
 	default:
-		instructions += " Prefer browser_dom_action, calculator_action, and activate_accessible_control with element_id before pixel coordinates. Do not repeat completed or failed actions."
+		instructions += " Prefer browser_dom_action, calculator_action, activate_accessible_sequence, and activate_accessible_control with observation_id+element_id before pixel coordinates. Do not repeat completed or failed actions."
 	}
 	checkpointJSON, _ := json.Marshal(checkpoint)
 	input := []any{map[string]any{
@@ -582,16 +612,19 @@ func (b *bridge) runTerraVisualLoop(
 	lastFrameHash := ""
 	unchangedFrames := 0
 	var latestScreenshot *visualScreenshotDiagnostic
+	var latestAccessible *accessibleObservationState
 	lastScreenshotWindowTitle := checkpoint.CurrentWindow
 	machine := &visualExecutionMachine{}
 	verificationStartedAt := time.Time{}
 	initialTarget := strings.TrimSpace(checkpoint.CurrentWindow)
-	needsFreshObservation := initialTarget != "" && !strings.Contains(initialTarget, "://")
+	needsFreshObservation := initialTarget != "" && !strings.Contains(initialTarget, "://") && checkpoint.ExecutionMode != "semantic"
 	coordinateAttempts := make(map[string]int)
+	malformedCounts := make(map[string]int)
+	consecutiveMalformed := 0
 	displayW, displayH := 1280, 720
 	taskSpentINR := 0.0
 	toolCalls := 0
-	toolFailure := false
+	unrecoveredFailure := false
 	pendingCoordinateRecovery := false
 	maxCalls := b.aiConfig.maxVisualCalls
 	maxReqs := b.aiConfig.maxVisualRequests
@@ -613,6 +646,24 @@ func (b *bridge) runTerraVisualLoop(
 		requested.TaskID = status.TaskID
 		requested.Progress = "Executing " + requested.Command + "."
 		return b.execVisual(execCtx, deviceID, requested)
+	}
+
+	// Automatic semantic bootstrap: resolve/focus target window and collect accessibility inventory
+	// BEFORE the first inference call so the model never has to guess element IDs.
+	if checkpoint.ExecutionMode == "semantic" {
+		if err := b.bootstrapSemanticObservation(ctx, task, checkpoint, planTracker, &run, &latestAccessible, execute); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVisualAuthorizationLost) {
+				return run, recordedSteps, err
+			}
+			// Non-fatal bootstrap errors leave latestAccessible nil; record warning for Turn 1.
+			input = append(input, map[string]any{"role": "user", "content": []any{map[string]any{
+				"type": "input_text", "text": "Accessibility bootstrap warning: " + truncateUTF8(redactSensitiveText(err.Error()), 240),
+			}}})
+		}
+		if latestAccessible != nil {
+			input = append(input, formatAccessibilityInventoryMessage(latestAccessible))
+			input = compactTerraInput(input, maxStatelessRecentTurns)
+		}
 	}
 
 	for reqIdx := 0; reqIdx < maxReqs; reqIdx++ {
@@ -788,12 +839,16 @@ func (b *bridge) runTerraVisualLoop(
 			if pendingCoordinateRecovery {
 				return run, recordedSteps, errors.New("visual task did not recover from the rejected coordinate prediction")
 			}
-			if toolFailure {
+			if unrecoveredFailure {
 				return run, recordedSteps, errors.New("Terra could not verify completion after a failed or rejected action")
 			}
 			reply := redactSensitiveText(strings.TrimSpace(res.Text))
 			if reply == "" {
 				return run, recordedSteps, errors.New("Terra did not return a user-visible summary")
+			}
+			if planTracker != nil {
+				planTracker.MarkPostconditionVerified("completion_verified")
+				task.setPlan(planTracker.Plan(), time.Now())
 			}
 			run.reply = reply
 			machine.transition(visualStateComplete, "", machine.FrameID, "completed", "", reply)
@@ -833,6 +888,42 @@ func (b *bridge) runTerraVisualLoop(
 			run.usage.ToolCallCount = toolCalls
 			if toolCalls > maxCalls {
 				return run, recordedSteps, errVisualModelRequestBudget
+			}
+
+			if tc.Type == "function_call" && tc.Name == "activate_accessible_sequence" {
+				seqOut, seqErr := b.executeAccessibleSequence(
+					ctx, task, checkpoint, planTracker, progressTracker, &run, &recordedSteps,
+					&latestAccessible, tc, execute,
+				)
+				if seqErr != nil {
+					if errors.Is(seqErr, errVisualRepeatedMalformed) || errors.Is(seqErr, errVisualNoProgress) ||
+						errors.Is(seqErr, errVisualErrorCycle) || errors.Is(seqErr, context.Canceled) ||
+						errors.Is(seqErr, context.DeadlineExceeded) || errors.Is(seqErr, errVisualAuthorizationLost) {
+						return run, recordedSteps, seqErr
+					}
+					if strings.Contains(strings.ToLower(seqErr.Error()), "unknown") {
+						return run, recordedSteps, seqErr
+					}
+				}
+				if okVal, _ := seqOut["ok"].(bool); okVal {
+					consecutiveMalformed = 0
+					unrecoveredFailure = false
+				} else {
+					unrecoveredFailure = true
+					if seqOut["error_code"] == "invalid_element_arguments" {
+						sig := tc.Name + ":" + strings.TrimSpace(string(tc.Args)) + ":" + stringResult(seqOut["error"])
+						malformedCounts[sig]++
+						consecutiveMalformed++
+						if malformedCounts[sig] >= 2 || consecutiveMalformed >= 3 {
+							return run, recordedSteps, errVisualRepeatedMalformed
+						}
+					}
+				}
+				nextInput = append(nextInput, formatTerraToolOutput(tc, seqOut, nil))
+				if latestAccessible != nil {
+					nextInput = append(nextInput, formatAccessibilityInventoryMessage(latestAccessible))
+				}
+				break
 			}
 
 			var requested command
@@ -887,11 +978,28 @@ func (b *bridge) runTerraVisualLoop(
 			}
 
 			if valErr != nil {
-				toolFailure = true
+				unrecoveredFailure = true
+				sig := tc.Name + ":" + strings.TrimSpace(string(tc.Args)) + ":" + valErr.Error()
+				malformedCounts[sig]++
+				consecutiveMalformed++
 				act := chatAction{Name: tc.Name, Outcome: "rejected", Result: valErr.Error()}
 				run.actions = append(run.actions, act)
 				task.addAction(act, time.Now())
-				nextInput = append(nextInput, formatTerraToolOutput(tc, map[string]any{"ok": false, "error": valErr.Error()}, nil))
+				if malformedCounts[sig] >= 2 || consecutiveMalformed >= 3 {
+					return run, recordedSteps, errVisualRepeatedMalformed
+				}
+				errPayload := map[string]any{"ok": false, "error": valErr.Error(), "recoverable": true}
+				if tc.Name == "activate_accessible_control" || tc.Name == "activate_accessible_sequence" {
+					errPayload["error_code"] = "invalid_element_arguments"
+					if latestAccessible == nil && checkpoint.ExecutionMode != "visual_only" {
+						_, _ = b.refreshAccessibleInventory(ctx, task, checkpoint, planTracker, &run, &latestAccessible, execute)
+					}
+					if latestAccessible != nil {
+						errPayload["observation_id"] = latestAccessible.ObservationID
+						errPayload["valid_elements"] = compactSemanticInventoryPayload(latestAccessible)
+					}
+				}
+				nextInput = append(nextInput, formatTerraToolOutput(tc, errPayload, nil))
 				break
 			}
 
@@ -970,6 +1078,7 @@ func (b *bridge) runTerraVisualLoop(
 			}
 			if visualCommandMutatesDesktop(requested) {
 				latestScreenshot = nil
+				latestAccessible = nil
 			}
 			if isPointerVisualAction(requested.Action) && outcome.action.OK != nil && *outcome.action.OK {
 				pendingCoordinateRecovery = false
@@ -996,16 +1105,38 @@ func (b *bridge) runTerraVisualLoop(
 			}
 
 			if outcome.action.OK != nil && !*outcome.action.OK {
-				toolFailure = true
+				unrecoveredFailure = true
 				failedCounts[actionSig]++
 				checkpoint.FailedActions = append(checkpoint.FailedActions, actionSig)
 				checkpoint.UpdatedAt = time.Now().UTC()
 				task.setCheckpoint(checkpoint, time.Now())
+				if outcome.result["error_code"] == "stale_observation" && checkpoint.ExecutionMode == "semantic" {
+					if refreshed, refErr := b.refreshAccessibleInventory(ctx, task, checkpoint, planTracker, &run, &latestAccessible, execute); refErr == nil && refreshed != nil {
+						outcome.result["observation_id"] = refreshed.ObservationID
+						outcome.result["valid_elements"] = compactSemanticInventoryPayload(refreshed)
+					}
+				}
 				nextInput = append(nextInput, formatTerraToolOutput(tc, outcome.result, nil))
 				break // Stop multi-action batch on first failure.
 			}
 
 			if outcome.action.OK != nil && *outcome.action.OK {
+				consecutiveMalformed = 0
+				unrecoveredFailure = false
+				// Capture refreshed accessibility state when returned by list_accessible_elements or activate_accessible_control.
+				if obsID := stringResult(outcome.result["observation_id"]); obsID != "" {
+					if elems, ok := outcome.result["elements"].([]visualAccessibleElement); ok {
+						latestAccessible = &accessibleObservationState{
+							ObservationID: obsID,
+							WindowTitle:   firstNonEmpty(checkpoint.CurrentWindow, checkpoint.TargetWindow),
+							Elements:      elems,
+							CollectedAt:   time.Now().UTC(),
+						}
+						if planTracker != nil && planTracker.MarkPostconditionVerified("accessibility_inventory_fresh") {
+							task.setPlan(planTracker.Plan(), time.Now())
+						}
+					}
+				}
 				// Pointer clicks are NOT marked complete until post-action observation verifies change.
 				hitControl := stringResult(outcome.result["hit_control_name"])
 				if isPointerVisualAction(requested.Action) {
@@ -1169,6 +1300,20 @@ func (b *bridge) runTerraVisualLoop(
 				nextInput = append(nextInput, formatTerraToolOutput(tc, outcome.result, imgPtr))
 			}
 
+			// In semantic mode, ensure the model always has a fresh, currently valid accessibility inventory
+			// after focus/launch or any mutating action that did not return refreshed elements.
+			if checkpoint.ExecutionMode == "semantic" &&
+				(requested.Command == "launch_visual_app" || requested.Action == "focus_window" ||
+					(visualCommandMutatesDesktop(requested) && latestAccessible == nil)) {
+				if refreshed, refErr := b.refreshAccessibleInventory(ctx, task, checkpoint, planTracker, &run, &latestAccessible, execute); refErr == nil && refreshed != nil {
+					nextInput = append(nextInput, formatAccessibilityInventoryMessage(refreshed))
+				}
+			} else if checkpoint.ExecutionMode == "semantic" &&
+				requested.Command == "visual_action" && requested.Action == "activate_accessible_control" &&
+				latestAccessible != nil {
+				nextInput = append(nextInput, formatAccessibilityInventoryMessage(latestAccessible))
+			}
+
 			// Stop batch after a fresh screenshot so the model observes the updated frame.
 			if imageDataURL != "" || (isPointerVisualAction(requested.Action) && outcome.action.OK != nil && *outcome.action.OK) {
 				break
@@ -1202,10 +1347,12 @@ func (b *bridge) runTerraVisualLoop(
 // compactTerraInput keeps:
 // - the original objective message (index 0)
 // - at most the latest Checkpoint: message
+// - at most the latest Accessibility inventory (...) message
 // - ONLY the single latest input_image (older images replaced with text placeholders)
 // - at most maxRecentTurns complete assistant/tool-output groups so no call_id is ever orphaned.
 func compactTerraInput(input []any, maxRecentTurns int) []any {
 	input = compactTerraCheckpointMessages(input)
+	input = compactTerraAccessibilityMessages(input)
 	if len(input) == 0 {
 		return input
 	}
@@ -1411,6 +1558,517 @@ func compactTerraCheckpointMessages(input []any) []any {
 		}
 	}
 	return compacted
+}
+
+func compactTerraAccessibilityMessages(input []any) []any {
+	latestIdx := -1
+	isInv := func(item any) bool {
+		message, ok := item.(map[string]any)
+		if !ok || message["role"] != "user" {
+			return false
+		}
+		content, ok := message["content"].([]any)
+		if !ok {
+			return false
+		}
+		for _, p := range content {
+			textPart, ok := p.(map[string]any)
+			textValue, isText := textPart["text"].(string)
+			if ok && isText && strings.HasPrefix(strings.TrimSpace(textValue), "Accessibility inventory (") {
+				return true
+			}
+		}
+		return false
+	}
+	for i, item := range input {
+		if isInv(item) {
+			latestIdx = i
+		}
+	}
+	if latestIdx < 0 {
+		return input
+	}
+	out := make([]any, 0, len(input))
+	for i, item := range input {
+		if i == latestIdx || !isInv(item) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+type accessibleObservationState struct {
+	ObservationID string
+	WindowTitle   string
+	Elements      []visualAccessibleElement
+	CollectedAt   time.Time
+}
+
+func compactSemanticInventoryPayload(state *accessibleObservationState) []map[string]any {
+	if state == nil || len(state.Elements) == 0 {
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0, min(len(state.Elements), 70))
+	// Prioritize read-only display/status elements so results like CalculatorResults are never truncated.
+	for _, el := range state.Elements {
+		if el.ControlType == "ControlType.Text" || el.AutomationID == "CalculatorResults" {
+			entry := map[string]any{
+				"element_id":   el.ElementID,
+				"name":         truncateUTF8(el.Name, 120),
+				"control_type": el.ControlType,
+				"actionable":   false,
+			}
+			if el.AutomationID != "" {
+				entry["automation_id"] = el.AutomationID
+			}
+			if el.Value != "" {
+				entry["value"] = truncateUTF8(el.Value, 80)
+			}
+			out = append(out, entry)
+		}
+	}
+	actionableAdded := 0
+	for _, el := range state.Elements {
+		if el.ControlType == "ControlType.Text" || el.AutomationID == "CalculatorResults" {
+			continue
+		}
+		if el.Actionable != nil && !*el.Actionable {
+			continue
+		}
+		if !el.Enabled || el.IsPassword {
+			continue
+		}
+		entry := map[string]any{
+			"element_id":   el.ElementID,
+			"name":         truncateUTF8(el.Name, 120),
+			"control_type": el.ControlType,
+			"actionable":   true,
+		}
+		if el.AutomationID != "" {
+			entry["automation_id"] = el.AutomationID
+		}
+		if len(el.SupportedPatterns) > 0 {
+			entry["patterns"] = el.SupportedPatterns
+		}
+		if el.Value != "" {
+			entry["value"] = truncateUTF8(el.Value, 80)
+		}
+		out = append(out, entry)
+		actionableAdded++
+		if actionableAdded >= 60 {
+			break
+		}
+	}
+	return out
+}
+
+func semanticDisplaySummary(elements []visualAccessibleElement) string {
+	var parts []string
+	for _, el := range elements {
+		if el.ControlType == "ControlType.Text" || el.AutomationID == "CalculatorResults" {
+			label := strings.TrimSpace(el.Name)
+			if el.Value != "" {
+				label = strings.TrimSpace(label + " " + el.Value)
+			}
+			if label != "" {
+				parts = append(parts, truncateUTF8(label, 80))
+			}
+		}
+	}
+	return strings.Join(parts, " | ")
+}
+
+func formatAccessibilityInventoryMessage(state *accessibleObservationState) map[string]any {
+	payload := compactSemanticInventoryPayload(state)
+	encoded, _ := json.Marshal(payload)
+	text := fmt.Sprintf("Accessibility inventory (observation_id=%s, window=%q):\n%s\nUse activate_accessible_sequence(observation_id, element_ids) for multi-control subgoals or activate_accessible_control(observation_id, element_id). Always use IDs from this latest observation.",
+		state.ObservationID, truncateUTF8(state.WindowTitle, 80), string(encoded))
+	return map[string]any{
+		"role":    "user",
+		"content": []any{map[string]any{"type": "input_text", "text": text}},
+	}
+}
+
+func (b *bridge) bootstrapSemanticObservation(
+	ctx context.Context,
+	task *visualTask,
+	checkpoint *taskCheckpoint,
+	planTracker *planExecutionTracker,
+	run *visualTaskRun,
+	latestAccessible **accessibleObservationState,
+	execute visualCommandExecutor,
+) error {
+	taskID := task.snapshot().TaskID
+	if checkpoint.CurrentWindow == "" && checkpoint.TargetWindow != "" {
+		matchedTitle := ""
+		listReply, _, err := execute(ctx, task.deviceID, command{Command: "list_windows", TaskID: taskID})
+		if err != nil {
+			return err
+		}
+		if listReply.OK {
+			matchedTitle = findMatchingWindowTitle(compactWindowSummaries(listReply.Data), checkpoint.TargetWindow)
+		}
+		if matchedTitle == "" && checkpoint.TargetApp != "" {
+			launchReply, _, launchErr := execute(ctx, task.deviceID, command{
+				Command: "launch_visual_app", TaskID: taskID, App: checkpoint.TargetApp,
+			})
+			if launchErr != nil {
+				return launchErr
+			}
+			if launchReply.OK {
+				act := chatAction{Name: "launch_visual_app", Outcome: "executed", Result: truncateUTF8(launchReply.Message, 120)}
+				run.actions = append(run.actions, act)
+				task.addAction(act, time.Now())
+				for attempt := 0; attempt < 3; attempt++ {
+					select {
+					case <-time.After(250 * time.Millisecond):
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					pollReply, _, pollErr := execute(ctx, task.deviceID, command{Command: "list_windows", TaskID: taskID})
+					if pollErr == nil && pollReply.OK {
+						matchedTitle = findMatchingWindowTitle(compactWindowSummaries(pollReply.Data), checkpoint.TargetWindow)
+						if matchedTitle != "" {
+							break
+						}
+					}
+				}
+			}
+		}
+		if matchedTitle == "" {
+			matchedTitle = checkpoint.TargetWindow
+		}
+		focusCmd := command{Command: "visual_action", TaskID: taskID, Action: "focus_window", WindowTitle: matchedTitle}
+		focusReply, _, focusErr := execute(ctx, task.deviceID, focusCmd)
+		if focusErr != nil {
+			return focusErr
+		}
+		if focusReply.OK {
+			act := chatAction{Name: "focus_window", Outcome: "executed", Result: truncateUTF8(focusReply.Message, 120)}
+			run.actions = append(run.actions, act)
+			task.addAction(act, time.Now())
+			checkpoint.CurrentWindow = matchedTitle
+			checkpoint.CompletedSteps = append(checkpoint.CompletedSteps, "visual_action:focus_window")
+			if planTracker != nil && planTracker.MarkPostconditionVerified("window_foreground") {
+				task.setPlan(planTracker.Plan(), time.Now())
+			}
+			checkpoint.UpdatedAt = time.Now().UTC()
+			task.setCheckpoint(checkpoint, time.Now())
+		}
+	}
+	_, err := b.refreshAccessibleInventory(ctx, task, checkpoint, planTracker, run, latestAccessible, execute)
+	return err
+}
+
+func findMatchingWindowTitle(windows []visualWindowSummary, target string) string {
+	needle := strings.ToLower(strings.TrimSpace(target))
+	if needle == "" {
+		return ""
+	}
+	for _, w := range windows {
+		if strings.EqualFold(strings.TrimSpace(w.Title), needle) {
+			return w.Title
+		}
+	}
+	var partial string
+	count := 0
+	for _, w := range windows {
+		if strings.Contains(strings.ToLower(w.Title), needle) {
+			partial = w.Title
+			count++
+		}
+	}
+	if count == 1 {
+		return partial
+	}
+	return ""
+}
+
+func (b *bridge) refreshAccessibleInventory(
+	ctx context.Context,
+	task *visualTask,
+	checkpoint *taskCheckpoint,
+	planTracker *planExecutionTracker,
+	run *visualTaskRun,
+	latestAccessible **accessibleObservationState,
+	execute visualCommandExecutor,
+) (*accessibleObservationState, error) {
+	taskID := task.snapshot().TaskID
+	call := geminiFunctionCall{ID: "auto_list_accessible", Name: "list_accessible_elements"}
+	req := command{Command: "list_accessible_elements", TaskID: taskID}
+	outcome, _, err := executeVisualFunctionCall(ctx, task.deviceID, call, req, execute)
+	run.actions = append(run.actions, outcome.action)
+	task.addAction(outcome.action, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if outcome.action.OK == nil || !*outcome.action.OK {
+		return nil, errors.New(firstNonEmpty(outcome.action.Result, "could not list accessible elements"))
+	}
+	elements, _ := outcome.result["elements"].([]visualAccessibleElement)
+	obsID := stringResult(outcome.result["observation_id"])
+	if obsID == "" {
+		obsID = fmt.Sprintf("obs_auto_%d", time.Now().UnixNano())
+	}
+	state := &accessibleObservationState{
+		ObservationID: obsID,
+		WindowTitle:   firstNonEmpty(checkpoint.CurrentWindow, checkpoint.TargetWindow),
+		Elements:      elements,
+		CollectedAt:   time.Now().UTC(),
+	}
+	*latestAccessible = state
+	if planTracker != nil && planTracker.MarkPostconditionVerified("accessibility_inventory_fresh") {
+		task.setPlan(planTracker.Plan(), time.Now())
+		if active := planTracker.ActiveStep(); active != nil && len(active.Postconditions) > 0 {
+			checkpoint.ExpectedPostcondition = active.Postconditions[0]
+			checkpoint.NextGoal = active.Goal
+		}
+	}
+	checkpoint.LastVerifiedState = truncateUTF8(fmt.Sprintf("Collected %d accessible controls (%s)", len(elements), obsID), 120)
+	checkpoint.UpdatedAt = time.Now().UTC()
+	task.setCheckpoint(checkpoint, time.Now())
+	return state, nil
+}
+
+func (b *bridge) executeAccessibleSequence(
+	ctx context.Context,
+	task *visualTask,
+	checkpoint *taskCheckpoint,
+	planTracker *planExecutionTracker,
+	progressTracker *visualProgressTracker,
+	run *visualTaskRun,
+	recordedSteps *[]workflowStep,
+	latestAccessible **accessibleObservationState,
+	tc terraToolCall,
+	execute visualCommandExecutor,
+) (map[string]any, error) {
+	var args struct {
+		ObservationID string   `json:"observation_id"`
+		ElementIDs    []string `json:"element_ids"`
+	}
+	if err := json.Unmarshal(tc.Args, &args); err != nil {
+		return map[string]any{
+			"ok": false, "error_code": "invalid_element_arguments", "recoverable": true,
+			"error": "activate_accessible_sequence requires observation_id and element_ids array",
+		}, nil
+	}
+	args.ObservationID = strings.TrimSpace(args.ObservationID)
+	if args.ObservationID == "" || len(args.ElementIDs) < 1 || len(args.ElementIDs) > 8 {
+		resp := map[string]any{
+			"ok": false, "error_code": "invalid_element_arguments", "recoverable": true,
+			"error": "observation_id and 1-8 element_ids are required",
+		}
+		if *latestAccessible != nil {
+			resp["observation_id"] = (*latestAccessible).ObservationID
+			resp["valid_elements"] = compactSemanticInventoryPayload(*latestAccessible)
+		}
+		return resp, nil
+	}
+	for _, id := range args.ElementIDs {
+		if !visualElementIDPattern.MatchString(strings.TrimSpace(id)) {
+			resp := map[string]any{
+				"ok": false, "error_code": "invalid_element_arguments", "recoverable": true,
+				"error": fmt.Sprintf("invalid element_id %q; must match el_<number>", id),
+			}
+			if *latestAccessible != nil {
+				resp["observation_id"] = (*latestAccessible).ObservationID
+				resp["valid_elements"] = compactSemanticInventoryPayload(*latestAccessible)
+			}
+			return resp, nil
+		}
+	}
+	if *latestAccessible == nil {
+		if _, refErr := b.refreshAccessibleInventory(ctx, task, checkpoint, planTracker, run, latestAccessible, execute); refErr != nil {
+			return map[string]any{"ok": false, "error_code": "stale_observation", "error": refErr.Error()}, refErr
+		}
+	}
+	if (*latestAccessible).ObservationID != args.ObservationID {
+		refreshed, _ := b.refreshAccessibleInventory(ctx, task, checkpoint, planTracker, run, latestAccessible, execute)
+		resp := map[string]any{
+			"ok": false, "error_code": "stale_observation", "recoverable": true,
+			"error": "observation_id is stale; use the refreshed observation_id and valid_elements",
+		}
+		if refreshed != nil {
+			resp["observation_id"] = refreshed.ObservationID
+			resp["valid_elements"] = compactSemanticInventoryPayload(refreshed)
+		}
+		return resp, nil
+	}
+
+	type logicalTarget struct {
+		ElementID    string
+		Name         string
+		ControlType  string
+		AutomationID string
+	}
+	targets := make([]logicalTarget, 0, len(args.ElementIDs))
+	for _, rawID := range args.ElementIDs {
+		elID := strings.TrimSpace(rawID)
+		var matched *visualAccessibleElement
+		for i := range (*latestAccessible).Elements {
+			if (*latestAccessible).Elements[i].ElementID == elID {
+				matched = &(*latestAccessible).Elements[i]
+				break
+			}
+		}
+		if matched == nil || !matched.Enabled || matched.IsPassword || (matched.Actionable != nil && !*matched.Actionable) {
+			return map[string]any{
+				"ok": false, "error_code": "invalid_element_arguments", "recoverable": true,
+				"error":          fmt.Sprintf("element_id %q is not a valid actionable control in observation %s", elID, args.ObservationID),
+				"observation_id": (*latestAccessible).ObservationID,
+				"valid_elements": compactSemanticInventoryPayload(*latestAccessible),
+			}, nil
+		}
+		targets = append(targets, logicalTarget{
+			ElementID:    matched.ElementID,
+			Name:         matched.Name,
+			ControlType:  matched.ControlType,
+			AutomationID: matched.AutomationID,
+		})
+	}
+
+	taskID := task.snapshot().TaskID
+	stepResults := make([]map[string]any, 0, len(targets))
+	executed := 0
+	for idx, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return map[string]any{"ok": false, "executed_count": executed, "steps": stepResults, "error": err.Error()}, err
+		}
+		if err := task.waitIfPaused(ctx); err != nil {
+			return map[string]any{"ok": false, "executed_count": executed, "steps": stepResults, "error": err.Error()}, err
+		}
+
+		curObs := (*latestAccessible).ObservationID
+		curElID := target.ElementID
+		if idx > 0 {
+			// Re-resolve logical control in the freshly refreshed observation so rotated element_ids stay valid.
+			var found *visualAccessibleElement
+			ambiguous := false
+			for i := range (*latestAccessible).Elements {
+				cand := &(*latestAccessible).Elements[i]
+				if !cand.Enabled || cand.IsPassword || (cand.Actionable != nil && !*cand.Actionable) {
+					continue
+				}
+				autoMatch := target.AutomationID != "" && strings.EqualFold(cand.AutomationID, target.AutomationID)
+				nameTypeMatch := cand.Name == target.Name && cand.ControlType == target.ControlType
+				if autoMatch || (target.AutomationID == "" && nameTypeMatch) {
+					if found != nil {
+						ambiguous = true
+						break
+					}
+					found = cand
+				}
+			}
+			if ambiguous || found == nil {
+				return map[string]any{
+					"ok": false, "executed_count": executed, "steps": stepResults,
+					"error_code":     "element_unavailable_after_refresh",
+					"error":          fmt.Sprintf("target %q could not be uniquely resolved after step %d", target.Name, idx),
+					"observation_id": (*latestAccessible).ObservationID,
+					"valid_elements": compactSemanticInventoryPayload(*latestAccessible),
+				}, nil
+			}
+			curElID = found.ElementID
+		}
+
+		req := command{
+			Command:       "visual_action",
+			TaskID:        taskID,
+			Action:        "activate_accessible_control",
+			ElementID:     curElID,
+			ObservationID: curObs,
+		}
+		gCall := geminiFunctionCall{ID: fmt.Sprintf("%s_%d", tc.CallID, idx), Name: "activate_accessible_control"}
+		outcome, _, err := executeVisualFunctionCall(ctx, task.deviceID, gCall, req, execute)
+		run.actions = append(run.actions, outcome.action)
+		task.addAction(outcome.action, time.Now())
+		if err != nil {
+			stepResults = append(stepResults, map[string]any{"element_id": curElID, "name": target.Name, "ok": false, "error": err.Error()})
+			return map[string]any{"ok": false, "executed_count": executed, "steps": stepResults, "error": err.Error()}, err
+		}
+		if outcome.action.OK == nil || !*outcome.action.OK {
+			stepResults = append(stepResults, map[string]any{"element_id": curElID, "name": target.Name, "ok": false, "message": outcome.action.Result})
+			return map[string]any{
+				"ok": false, "executed_count": executed, "steps": stepResults,
+				"observation_id": (*latestAccessible).ObservationID,
+				"valid_elements": compactSemanticInventoryPayload(*latestAccessible),
+			}, nil
+		}
+
+		executed++
+		stepResults = append(stepResults, map[string]any{"element_id": curElID, "name": target.Name, "ok": true, "message": outcome.action.Result})
+		*recordedSteps = append(*recordedSteps, workflowStep{
+			Command:      "visual_action",
+			Action:       "activate_accessible_control",
+			SelectorName: target.Name,
+			ControlType:  target.ControlType,
+			Target:       firstNonEmpty(checkpoint.CurrentWindow, checkpoint.TargetWindow),
+			VerifyRule:   "verified_transition",
+		})
+		checkpoint.CompletedSteps = append(checkpoint.CompletedSteps, "activate_accessible_control:"+target.Name)
+
+		// Update latestAccessible strictly from the refreshed inventory returned by Windows.
+		nextObsID := stringResult(outcome.result["observation_id"])
+		nextElems, _ := outcome.result["elements"].([]visualAccessibleElement)
+		if nextObsID != "" && len(nextElems) > 0 {
+			*latestAccessible = &accessibleObservationState{
+				ObservationID: nextObsID,
+				WindowTitle:   firstNonEmpty(checkpoint.CurrentWindow, checkpoint.TargetWindow),
+				Elements:      nextElems,
+				CollectedAt:   time.Now().UTC(),
+			}
+		} else {
+			*latestAccessible = nil
+			if idx < len(targets)-1 {
+				if _, refErr := b.refreshAccessibleInventory(ctx, task, checkpoint, planTracker, run, latestAccessible, execute); refErr != nil {
+					return map[string]any{"ok": false, "executed_count": executed, "steps": stepResults, "error": refErr.Error()}, refErr
+				}
+			}
+		}
+
+		displayDigest := outcome.action.Result
+		if *latestAccessible != nil {
+			if ds := semanticDisplaySummary((*latestAccessible).Elements); ds != "" {
+				displayDigest += "|" + ds
+			}
+		}
+		if _, fatal := progressTracker.RecordDispatch(req, target.Name, ""); fatal != nil {
+			return map[string]any{"ok": false, "executed_count": executed, "steps": stepResults, "error": fatal.Error()}, fatal
+		}
+		if _, _, fatal := progressTracker.RecordObservation("", displayDigest); fatal != nil {
+			return map[string]any{"ok": false, "executed_count": executed, "steps": stepResults, "error": fatal.Error()}, fatal
+		}
+	}
+
+	if *latestAccessible == nil {
+		_, _ = b.refreshAccessibleInventory(ctx, task, checkpoint, planTracker, run, latestAccessible, execute)
+	}
+	if planTracker != nil && planTracker.MarkPostconditionVerified("ui_state_progressed") {
+		task.setPlan(planTracker.Plan(), time.Now())
+		if active := planTracker.ActiveStep(); active != nil && len(active.Postconditions) > 0 {
+			checkpoint.ExpectedPostcondition = active.Postconditions[0]
+			checkpoint.NextGoal = active.Goal
+		}
+	}
+	displaySummary := ""
+	if *latestAccessible != nil {
+		displaySummary = semanticDisplaySummary((*latestAccessible).Elements)
+	}
+	checkpoint.LastVerifiedState = truncateUTF8(firstNonEmpty(displaySummary, fmt.Sprintf("Executed %d semantic control(s)", executed)), 120)
+	checkpoint.UpdatedAt = time.Now().UTC()
+	task.setCheckpoint(checkpoint, time.Now())
+
+	resp := map[string]any{
+		"ok":              true,
+		"executed_count":  executed,
+		"steps":           stepResults,
+		"display_summary": displaySummary,
+	}
+	if *latestAccessible != nil {
+		resp["observation_id"] = (*latestAccessible).ObservationID
+		resp["valid_elements"] = compactSemanticInventoryPayload(*latestAccessible)
+	}
+	return resp, nil
 }
 
 func firstNonEmpty(a, b string) string {

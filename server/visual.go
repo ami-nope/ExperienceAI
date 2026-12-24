@@ -832,6 +832,8 @@ func visualTaskTerminationReason(task *visualTask, status string, cause error) s
 		return "stale_observation"
 	case errors.Is(cause, errVisualRepeatedFailure):
 		return "repeated_tool_failure"
+	case errors.Is(cause, errVisualRepeatedMalformed):
+		return "repeated_malformed_tool_call"
 	case errors.Is(cause, errVisualNoProgress):
 		return "no_progress_loop"
 	case errors.Is(cause, errVisualErrorCycle):
@@ -872,6 +874,8 @@ func sanitizeVisualTaskFailure(cause error) string {
 		return "The desktop observation became stale; refresh the current window before continuing."
 	case errors.Is(cause, errVisualRepeatedFailure):
 		return "The same visual tool failure repeated; the task stopped to prevent a loop."
+	case errors.Is(cause, errVisualRepeatedMalformed):
+		return "Repeated malformed tool calls were rejected; the task stopped instead of retrying."
 	case errors.Is(cause, errVisualNoProgress):
 		return "Multiple visual actions produced no measurable interface progress; the task stopped to prevent a loop."
 	case errors.Is(cause, errVisualErrorCycle):
@@ -1211,7 +1215,7 @@ func estimateVisualInputBreakdown(
 				continue
 			}
 			tokens := estimateByteTokens(len(rawPart))
-			if strings.Contains(part.Text, "Cached UI Automation controls") {
+			if strings.Contains(part.Text, "Cached UI Automation controls") || strings.Contains(part.Text, "Accessibility inventory (") {
 				breakdown.AccessibilityTokens += tokens
 			} else if strings.Contains(part.Text, "Checkpoint:") {
 				breakdown.CheckpointTokens += tokens
@@ -1260,12 +1264,14 @@ func estimateTerraInputBreakdown(
 				}
 				// Count text portion excluding base64 payload.
 				withoutB64 := redactBase64DataURL(outStr)
-				if strings.Contains(withoutB64, `"elements"`) || strings.Contains(withoutB64, `"elementId"`) {
+				if strings.Contains(withoutB64, `"elements"`) || strings.Contains(withoutB64, `"valid_elements"`) ||
+					strings.Contains(withoutB64, `"elementId"`) || strings.Contains(withoutB64, `"element_id"`) {
 					breakdown.AccessibilityTokens += estimateByteTokens(len(withoutB64))
 				} else {
 					breakdown.HistoryTokens += estimateByteTokens(len(withoutB64))
 				}
-			} else if strings.Contains(outStr, `"elements"`) || strings.Contains(outStr, `"elementId"`) {
+			} else if strings.Contains(outStr, `"elements"`) || strings.Contains(outStr, `"valid_elements"`) ||
+				strings.Contains(outStr, `"elementId"`) || strings.Contains(outStr, `"element_id"`) {
 				breakdown.AccessibilityTokens += estimateByteTokens(len(outStr))
 			} else {
 				breakdown.HistoryTokens += estimateByteTokens(len(outStr))
@@ -1289,7 +1295,10 @@ func estimateTerraInputBreakdown(
 				}
 				text, _ := part["text"].(string)
 				tokens := estimateTextTokens(text)
-				if strings.HasPrefix(strings.TrimSpace(text), "Checkpoint:") {
+				trimmed := strings.TrimSpace(text)
+				if strings.HasPrefix(trimmed, "Accessibility inventory (") || strings.Contains(text, "Cached UI Automation controls") {
+					breakdown.AccessibilityTokens += tokens
+				} else if strings.HasPrefix(trimmed, "Checkpoint:") {
 					breakdown.CheckpointTokens += tokens
 				} else {
 					breakdown.HistoryTokens += tokens
@@ -1361,6 +1370,7 @@ var (
 	errVisualForeground         = errors.New("Windows could not verify the target foreground window")
 	errVisualStaleObservation   = errors.New("visual observation is stale; capture the current window before acting")
 	errVisualRepeatedFailure    = errors.New("the same visual tool failure repeated")
+	errVisualRepeatedMalformed  = errors.New("repeated malformed visual tool call")
 	errVisualNoProgress         = errors.New("visual actions produced no measurable interface progress")
 	errVisualErrorCycle         = errors.New("repeated error and reset cycle detected")
 )
@@ -2300,7 +2310,8 @@ func sanitizedVisualToolName(name string) string {
 	case "capture_screen", "list_windows", "list_accessible_elements", "launch_visual_app",
 		"visual_action", "click_at", "double_click_at", "right_click_at", "drag_between",
 		"scroll_at", "type_text", "press_key", "focus_window", "minimize_window",
-		"maximize_window", "close_window", "activate_accessible_control", "visual_task_start":
+		"maximize_window", "close_window", "activate_accessible_control",
+		"activate_accessible_sequence", "visual_task_start":
 		return name
 	case "browser_dom_action":
 		return name
@@ -2428,10 +2439,11 @@ func visualToolAllowlist(objective string, modes ...string) map[string]bool {
 
 	if mode == "visual_only" {
 		denied := map[string]bool{
-			"calculator_action":           true,
-			"browser_dom_action":          true,
-			"activate_accessible_control": true,
-			"list_accessible_elements":    true,
+			"calculator_action":            true,
+			"browser_dom_action":           true,
+			"activate_accessible_control":  true,
+			"activate_accessible_sequence": true,
+			"list_accessible_elements":     true,
 		}
 		if calculatorTask && !browserTask {
 			denied["drag_between"] = true
@@ -2717,8 +2729,11 @@ func parseVisualAction(args map[string]json.RawMessage, taskID string) (command,
 			if !visualElementIDPattern.MatchString(elementID) {
 				return command{}, errors.New("element_id must match el_<number>")
 			}
+			if observationID == "" {
+				return command{}, errors.New("observation_id is required when activating by element_id")
+			}
 		} else if name == "" || !visualAccessibleControlTypes[controlType] {
-			return command{}, errors.New("element_id or both element_name and an allowlisted control_type are required")
+			return command{}, errors.New("provide both element_id and observation_id from the current accessibility inventory, or element_name and an allowlisted control_type")
 		}
 		requested.ElementID = elementID
 		requested.ObservationID = observationID

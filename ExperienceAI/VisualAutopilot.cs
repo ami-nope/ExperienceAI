@@ -1139,9 +1139,9 @@ public sealed class VisualDesktopController
             if (state is null || state.WindowHandle != selectedWindow.Root.Handle)
                 return new CommandReply(command.Id, false, "No current accessible element inventory is available; list accessible elements first.",
                     ErrorCode: "stale_observation");
-            if (!string.IsNullOrEmpty(command.ObservationId) &&
+            if (string.IsNullOrEmpty(command.ObservationId) ||
                 !string.Equals(command.ObservationId, state.ObservationId, StringComparison.Ordinal))
-                return new CommandReply(command.Id, false, "The observation_id is stale; list accessible elements again.",
+                return new CommandReply(command.Id, false, "A current observation_id is required when activating by element_id; list accessible elements again.",
                     ErrorCode: "stale_observation");
             if (!state.Elements.TryGetValue(requestedElementId, out observedElement) || observedElement.IsPassword || !observedElement.Actionable)
                 return new CommandReply(command.Id, false, $"Element ID '{requestedElementId}' is not a valid actionable control in the current observation.",
