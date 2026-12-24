@@ -343,8 +343,16 @@ func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg a
 func configuredBridge(cfg config, logger *jsonLineLogger) *bridge {
 	b := newBridgeWithConfig(cfg.token, cfg.apiToken, logger, cfg.ai)
 	b.visualAICfg = cfg.visualAI
-	if cfg.visualAI.terraEnabled() {
-		b.terra = newTerraClient(cfg.visualAI)
+	if cfg.visualAI.terraEnabled() || cfg.visualAI.azureConfigured() {
+		providerCfg := cfg.visualAI
+		if cfg.visualAI.visualPrimary() == "azure" {
+			providerCfg.model = cfg.visualAI.azureModel
+			providerCfg.requestTimeout = cfg.visualAI.azureTimeout
+			providerCfg.storeResponses = false
+			providerCfg.reasoningEffort = ""
+			providerCfg.useComputerTool = false
+		}
+		b.terra = newTerraClient(providerCfg)
 	}
 	b.costLedger = newCostLedger(cfg.dataDir, cfg.visualAI)
 	b.workflows = newWorkflowStore(cfg.dataDir)

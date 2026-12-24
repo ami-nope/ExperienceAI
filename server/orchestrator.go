@@ -55,11 +55,8 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	}
 	task.setTaskKind(taskKindStr, time.Now())
 
-	useTerra := b.terra != nil && b.visualAICfg.terraEnabled()
-	providerName := "gemini"
-	if useTerra {
-		providerName = "aicredits"
-	}
+	providerName := b.visualAICfg.visualPrimary()
+	useTerra := providerName == "aicredits" || providerName == "azure"
 	task.setProvider(providerName, time.Now())
 
 	checkpoint := &taskCheckpoint{
@@ -74,7 +71,7 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	task.setCheckpoint(checkpoint, time.Now())
 
 	// Enforce daily/per-task budget and live wallet balance BEFORE starting paid visual inference.
-	if useTerra && b.costLedger != nil {
+	if providerName == "aicredits" && b.costLedger != nil {
 		if err := b.costLedger.CanSpendVisual(0); err != nil {
 			task.addAction(chatAction{
 				Name:    "visual_budget_check",
@@ -176,9 +173,9 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	var terraSteps []workflowStep
 	var runErr error
 	if useTerra {
-		checkpoint.ActiveProvider = "aicredits"
+		checkpoint.ActiveProvider = providerName
 		task.setCheckpoint(checkpoint, time.Now())
-		run, terraSteps, runErr = b.runTerraVisualLoop(ctx, task, checkpoint)
+		run, terraSteps, runErr = b.runTerraVisualLoop(ctx, task, checkpoint, b.terra)
 		recordedSteps = append(recordedSteps, terraSteps...)
 	} else {
 		checkpoint.ActiveProvider = "gemini"
@@ -215,6 +212,31 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 		)
 	}
 
+	if runErr != nil {
+		// Provider fallback is safe only before the model has dispatched desktop actions.
+		// Once an action may have run, keep its checkpoint and report the provider failure.
+		if providerName == "azure" && b.visualAICfg.fallbackProvider == "aicredits" &&
+			b.visualAICfg.terraEnabled() && len(run.actions) == 0 && ctx.Err() == nil {
+			fallbackCfg := b.visualAICfg
+			fallbackCfg.azureEnabled = false
+			fallbackCfg.provider = "openai_compatible"
+			fallback := newTerraClient(fallbackCfg)
+			checkpoint.ActiveProvider = "aicredits"
+			checkpoint.UpdatedAt = time.Now().UTC()
+			task.setProvider("aicredits", time.Now())
+			task.setCheckpoint(checkpoint, time.Now())
+			if b.costLedger != nil {
+				b.costLedger.RecordUsage(usageRecord{Provider: "azure", Model: b.visualAICfg.azureModel, Event: "provider_fallback", TaskID: status.TaskID, Outcome: "fallback_to_aicredits"})
+			}
+			fallbackRun, fallbackSteps, fallbackErr := b.runTerraVisualLoop(ctx, task, checkpoint, fallback)
+			if fallbackErr == nil {
+				run, runErr = fallbackRun, nil
+				recordedSteps = append(recordedSteps, fallbackSteps...)
+			} else {
+				runErr = fallbackErr
+			}
+		}
+	}
 	if runErr != nil {
 		state := "failed"
 		prog := "Task stopped before confirmed completion."
@@ -379,9 +401,14 @@ func (b *bridge) runTerraVisualLoop(
 	ctx context.Context,
 	task *visualTask,
 	checkpoint *taskCheckpoint,
+	client *terraClient,
 ) (visualTaskRun, []workflowStep, error) {
 	status := task.snapshot()
-	run := visualTaskRun{actions: []chatAction{}, model: b.visualAICfg.model}
+	providerName := "aicredits"
+	if client.cfg.azureConfigured() {
+		providerName = "azure"
+	}
+	run := visualTaskRun{actions: []chatAction{}, model: client.cfg.model}
 	var recordedSteps []workflowStep
 	failedCounts := make(map[string]int)
 
@@ -416,14 +443,14 @@ func (b *bridge) runTerraVisualLoop(
 		if err := task.waitIfPaused(ctx); err != nil {
 			return run, recordedSteps, err
 		}
-		if b.costLedger != nil {
+		if providerName == "aicredits" && b.costLedger != nil {
 			if err := b.costLedger.CanSpendVisual(taskSpentINR); err != nil {
 				return run, recordedSteps, err
 			}
 		}
 
 		reqStarted := time.Now()
-		res, err := b.terra.createResponse(ctx, instructions, input, prevResponseID, maxGeminiOutputTokens, displayW, displayH)
+		res, err := client.createResponse(ctx, instructions, input, prevResponseID, maxGeminiOutputTokens, displayW, displayH)
 		latencyMS := time.Since(reqStarted).Milliseconds()
 		if err != nil {
 			if errors.Is(err, errVisualCreditsExhausted) && b.costLedger != nil {
@@ -431,8 +458,8 @@ func (b *bridge) runTerraVisualLoop(
 			}
 			if b.costLedger != nil {
 				b.costLedger.RecordUsage(usageRecord{
-					Provider:  "aicredits",
-					Model:     b.visualAICfg.model,
+					Provider:  providerName,
+					Model:     client.cfg.model,
 					Event:     "visual_inference",
 					TaskID:    status.TaskID,
 					RequestID: res.RequestID,
@@ -469,18 +496,20 @@ func (b *bridge) runTerraVisualLoop(
 		run.usage.ThoughtsTokens += res.Usage.ReasoningTokens
 
 		callCost := 0.0
-		if res.HeaderCost != nil {
+		if providerName == "aicredits" && res.HeaderCost != nil {
 			callCost = *res.HeaderCost
-		} else if b.costLedger != nil {
+		} else if providerName == "aicredits" && b.costLedger != nil {
 			callCost = b.costLedger.EstimateINR(res.Usage.InputTokens, res.Usage.CachedInputTokens, res.Usage.OutputTokens)
 		}
-		taskSpentINR += callCost
-		task.addCostINR(callCost, time.Now())
+		if providerName == "aicredits" {
+			taskSpentINR += callCost
+			task.addCostINR(callCost, time.Now())
+		}
 
 		if b.costLedger != nil {
 			b.costLedger.RecordUsage(usageRecord{
-				Provider:          "aicredits",
-				Model:             b.visualAICfg.model,
+				Provider:          providerName,
+				Model:             client.cfg.model,
 				Event:             "visual_inference",
 				TaskID:            status.TaskID,
 				RequestID:         res.RequestID,

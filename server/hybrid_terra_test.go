@@ -408,7 +408,7 @@ func TestProviderFailureWritesUsefulSanitizedDiagnostics(t *testing.T) {
 	defer logger.close()
 	b.logger = logger
 	task, _, _ := b.visualTasks.create("owner", testDeviceID, "provider-diagnostic", "inspect screen", time.Now())
-	_, _, runErr := b.runTerraVisualLoop(context.Background(), task, &taskCheckpoint{})
+	_, _, runErr := b.runTerraVisualLoop(context.Background(), task, &taskCheckpoint{}, b.terra)
 	if runErr == nil || !strings.Contains(sanitizeVisualTaskFailure(runErr), "rate_limit_exceeded") || !strings.Contains(sanitizeVisualTaskFailure(runErr), "retry later") {
 		t.Fatalf("provider reason was hidden: %v / %s", runErr, sanitizeVisualTaskFailure(runErr))
 	}
@@ -608,7 +608,7 @@ func TestStatelessTerraReplaysCallsReasoningAndBrowserObservationForThreeTurns(t
 	}
 	task, _, _ := b.visualTasks.create("owner", testDeviceID, "stateless-3turn", "inspect the page and calculate 2 + 2", time.Now())
 	checkpoint := &taskCheckpoint{}
-	run, _, err := b.runTerraVisualLoop(context.Background(), task, checkpoint)
+	run, _, err := b.runTerraVisualLoop(context.Background(), task, checkpoint, b.terra)
 	if err != nil || run.reply != "The page was read and Calculator showed 4." || terraCalls.Load() != 3 ||
 		!sawBrowserObservation.Load() || !sawReasoning.Load() || !sawOriginalObjective.Load() {
 		t.Fatalf("stateless continuation failed: calls=%d browser=%t reasoning=%t objective=%t run=%#v err=%v",
@@ -659,7 +659,7 @@ func TestInterruptedTerraBatchClosesOutstandingCallsWithoutExecutingThem(t *test
 		return commandReply{OK: false, Message: "Read failed.", ErrorCode: "observation_failed"}, true, nil
 	}
 	task, _, _ := b.visualTasks.create("owner", testDeviceID, "interrupted-batch", "read then maybe act", time.Now())
-	run, _, err := b.runTerraVisualLoop(context.Background(), task, &taskCheckpoint{})
+	run, _, err := b.runTerraVisualLoop(context.Background(), task, &taskCheckpoint{}, b.terra)
 	if err == nil || run.reply != "" || terraCalls.Load() != 2 || secondExecuted.Load() {
 		t.Fatalf("unsafe interrupted batch handling: calls=%d secondExecuted=%t run=%#v err=%v", terraCalls.Load(), secondExecuted.Load(), run, err)
 	}

@@ -248,3 +248,11 @@ go run .
 ```
 
 The local listener is plain HTTP/WebSocket and bound to loopback by default. The Windows app intentionally only accepts `wss://`; use a trusted local TLS proxy/certificate for an interactive local desktop test.
+
+## Azure visual inference
+
+Visual tasks use the existing Responses API orchestration with Azure GPT-4.1-mini when enabled. Set `AZURE_AI_ENABLED=true`, `AZURE_AI_API_KEY`, and optionally `AZURE_AI_BASE_URL`, `AZURE_AI_MODEL`, and `AZURE_AI_TIMEOUT_SECONDS`. The base URL defaults to `https://amiyapand.services.ai.azure.com/openai/v1`; requests target `/responses` and authenticate with the `api-key` header. Azure requests use stateless `store=false`, replay assistant function-call items with matching `function_call_output` call IDs, send images as Responses `input_image` items, and stream SSE. Azure tools are strict schemas built from the existing validated Windows capability declarations. Reasoning-effort and computer-use tools are omitted.
+
+`VISUAL_AI_PRIMARY_PROVIDER=azure` selects Azure for visual inference. `AZURE_AI_ENABLED` defaults to false, so unset credentials do not change startup or ordinary Gemini reasoning. Native deterministic commands continue to route before inference. Terra fallback is separately opted in with `VISUAL_AI_FALLBACK_PROVIDER=aicredits`, `VISUAL_AI_API_KEY`, and the existing `VISUAL_AI_BASE_URL`/model settings. Fallback is permitted only before the task has dispatched a desktop action, and Terra retains the configured INR budget checks. Checkpoints contain sanitized task state and are provider-neutral.
+
+The dashboard reports request/token totals, average latency, outcomes, and estimated cost by provider. AICredits cost uses the INR ledger. Azure cost is shown as unavailable until Azure pricing is configured; Azure token counts and latency are recorded independently. Never place API keys in this file or commit them.

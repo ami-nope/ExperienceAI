@@ -24,6 +24,11 @@ type providerUsageTotals struct {
 	OutputTokens      int     `json:"output_tokens"`
 	ReasoningTokens   int     `json:"reasoning_tokens"`
 	CostINR           float64 `json:"cost_inr"`
+	LatencyTotalMS    int64   `json:"latency_total_ms"`
+	AverageLatencyMS  int64   `json:"average_latency_ms"`
+	SuccessfulCalls   int     `json:"successful_calls"`
+	FailedCalls       int     `json:"failed_calls"`
+	FallbackEvents    int     `json:"fallback_events"`
 }
 
 type usageHistoryEntry struct {
@@ -261,22 +266,48 @@ func (l *costLedger) RecordUsage(rec usageRecord) {
 	}
 
 	pTotals := l.data.Providers[provider]
-	pTotals.Requests++
+	if rec.Event == "provider_fallback" {
+		pTotals.FallbackEvents++
+	} else {
+		pTotals.Requests++
+	}
 	pTotals.InputTokens += rec.InputTokens
 	pTotals.CachedInputTokens += rec.CachedInputTokens
 	pTotals.OutputTokens += rec.OutputTokens
 	pTotals.ReasoningTokens += rec.ReasoningTokens
 	pTotals.CostINR = math.Round((pTotals.CostINR+cost)*1_000_000) / 1_000_000
+	pTotals.LatencyTotalMS += rec.LatencyMS
+	if rec.Outcome == "ok" {
+		pTotals.SuccessfulCalls++
+	} else if rec.Outcome == "failed" {
+		pTotals.FailedCalls++
+	}
+	if pTotals.Requests > 0 {
+		pTotals.AverageLatencyMS = pTotals.LatencyTotalMS / int64(pTotals.Requests)
+	}
 	l.data.Providers[provider] = pTotals
 
 	mKey := provider + ":" + model
 	mTotals := l.data.Models[mKey]
-	mTotals.Requests++
+	if rec.Event == "provider_fallback" {
+		mTotals.FallbackEvents++
+	} else {
+		mTotals.Requests++
+	}
 	mTotals.InputTokens += rec.InputTokens
 	mTotals.CachedInputTokens += rec.CachedInputTokens
 	mTotals.OutputTokens += rec.OutputTokens
 	mTotals.ReasoningTokens += rec.ReasoningTokens
 	mTotals.CostINR = math.Round((mTotals.CostINR+cost)*1_000_000) / 1_000_000
+	mTotals.LatencyTotalMS += rec.LatencyMS
+	if rec.Outcome == "ok" {
+		mTotals.SuccessfulCalls++
+	} else if rec.Outcome == "failed" {
+		mTotals.FailedCalls++
+	}
+	if mTotals.Requests > 0 {
+		mTotals.AverageLatencyMS = mTotals.LatencyTotalMS / int64(mTotals.Requests)
+	}
 	l.data.Models[mKey] = mTotals
 
 	if provider == "aicredits" && cost > 0 {

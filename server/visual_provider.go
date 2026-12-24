@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	defaultAzureAIBaseURL           = "https://amiyapand.services.ai.azure.com/openai/v1"
+	defaultAzureAIModel             = "gpt-4.1-mini"
 	defaultVisualAIBaseURL          = "https://api.aicredits.in/v1"
 	defaultVisualAIModel            = "openai/gpt-6.1-terra"
 	defaultVisualAIReasoningEffort  = "low"
@@ -27,15 +29,22 @@ const (
 var visualModelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,128}$`)
 
 type visualAIConfig struct {
-	provider               string
-	baseURL                string
-	apiKey                 string
-	model                  string
-	reasoningEffort        string
-	useComputerTool        bool
-	storeResponses         bool
-	dailyBudgetINR         float64
-	taskBudgetINR          float64
+	azureEnabled            bool
+	azureBaseURL            string
+	azureAPIKey             string
+	azureModel              string
+	azureTimeout            time.Duration
+	primaryProvider         string
+	fallbackProvider        string
+	provider                string
+	baseURL                 string
+	apiKey                  string
+	model                   string
+	reasoningEffort         string
+	useComputerTool         bool
+	storeResponses          bool
+	dailyBudgetINR          float64
+	taskBudgetINR           float64
 	inputCostINRPer1M       float64
 	outputCostINRPer1M      float64
 	cachedInputCostINRPer1M float64
@@ -51,6 +60,11 @@ type dashboardConfig struct {
 
 func defaultVisualAIConfig() visualAIConfig {
 	return visualAIConfig{
+		azureBaseURL:            defaultAzureAIBaseURL,
+		azureModel:              defaultAzureAIModel,
+		azureTimeout:            30 * time.Second,
+		primaryProvider:         "azure",
+		fallbackProvider:        "none",
 		provider:                "gemini",
 		baseURL:                 defaultVisualAIBaseURL,
 		model:                   defaultVisualAIModel,
@@ -78,6 +92,41 @@ func loadVisualAIConfig(aiTimeout time.Duration) (visualAIConfig, error) {
 		cfg.requestTimeout = aiTimeout
 	}
 	cfg.apiKey = strings.TrimSpace(os.Getenv("VISUAL_AI_API_KEY"))
+	var err error
+	if cfg.azureEnabled, err = envBool("AZURE_AI_ENABLED", false); err != nil {
+		return visualAIConfig{}, err
+	}
+	cfg.azureAPIKey = strings.TrimSpace(os.Getenv("AZURE_AI_API_KEY"))
+	if cfg.azureEnabled && cfg.azureAPIKey == "" {
+		return visualAIConfig{}, errors.New("AZURE_AI_API_KEY is required when AZURE_AI_ENABLED is true")
+	}
+	if raw := strings.TrimSpace(os.Getenv("AZURE_AI_BASE_URL")); raw != "" {
+		cfg.azureBaseURL = strings.TrimRight(raw, "/")
+	}
+	if parsed, parseErr := url.Parse(cfg.azureBaseURL); parseErr != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil {
+		return visualAIConfig{}, errors.New("AZURE_AI_BASE_URL must be an absolute HTTP/HTTPS URL without embedded credentials")
+	}
+	if model := strings.TrimSpace(os.Getenv("AZURE_AI_MODEL")); model != "" {
+		cfg.azureModel = model
+	}
+	if !visualModelNamePattern.MatchString(cfg.azureModel) {
+		return visualAIConfig{}, errors.New("AZURE_AI_MODEL must contain 1-128 valid model characters")
+	}
+	if cfg.azureTimeout, err = envSeconds("AZURE_AI_TIMEOUT_SECONDS", 30, 1, 300); err != nil {
+		return visualAIConfig{}, err
+	}
+	if cfg.primaryProvider = strings.ToLower(strings.TrimSpace(os.Getenv("VISUAL_AI_PRIMARY_PROVIDER"))); cfg.primaryProvider == "" {
+		cfg.primaryProvider = "azure"
+	}
+	if cfg.primaryProvider != "azure" && cfg.primaryProvider != "aicredits" && cfg.primaryProvider != "gemini" {
+		return visualAIConfig{}, errors.New("VISUAL_AI_PRIMARY_PROVIDER must be azure, aicredits, or gemini")
+	}
+	if cfg.fallbackProvider = strings.ToLower(strings.TrimSpace(os.Getenv("VISUAL_AI_FALLBACK_PROVIDER"))); cfg.fallbackProvider == "" {
+		cfg.fallbackProvider = "none"
+	}
+	if cfg.fallbackProvider != "none" && cfg.fallbackProvider != "aicredits" {
+		return visualAIConfig{}, errors.New("VISUAL_AI_FALLBACK_PROVIDER must be none or aicredits")
+	}
 
 	rawProvider := strings.ToLower(strings.TrimSpace(os.Getenv("VISUAL_AI_PROVIDER")))
 	if rawProvider == "" {
@@ -124,7 +173,6 @@ func loadVisualAIConfig(aiTimeout time.Duration) (visualAIConfig, error) {
 		}
 	}
 
-	var err error
 	if cfg.useComputerTool, err = envBool("VISUAL_AI_USE_COMPUTER_TOOL", true); err != nil {
 		return visualAIConfig{}, err
 	}
@@ -157,6 +205,19 @@ func loadVisualAIConfig(aiTimeout time.Duration) (visualAIConfig, error) {
 	}
 	cfg.extendedTaskTimeout = time.Duration(extSecs) * time.Second
 	return cfg, nil
+}
+
+func (c visualAIConfig) azureConfigured() bool {
+	return c.azureEnabled && strings.TrimSpace(c.azureAPIKey) != ""
+}
+func (c visualAIConfig) visualPrimary() string {
+	if c.azureConfigured() && c.primaryProvider == "azure" {
+		return "azure"
+	}
+	if c.terraEnabled() && (c.primaryProvider == "aicredits" || c.provider == "openai_compatible") {
+		return "aicredits"
+	}
+	return "gemini"
 }
 
 func loadDashboardConfig(bridgeToken, apiToken, siriToken string) (dashboardConfig, error) {

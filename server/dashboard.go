@@ -83,17 +83,26 @@ func (b *bridge) dashboardOverview(response http.ResponseWriter, request *http.R
 	payload := map[string]any{
 		"generated_at": time.Now().UTC(),
 		"routing": map[string]any{
-			"native_enabled":         true,
-			"gemini_configured":      b.ai != nil && b.ai.apiKey != "",
-			"gemini_model":           b.aiConfig.model,
-			"visual_provider":        b.visualAICfg.provider,
-			"visual_configured":      b.terra != nil && b.visualAICfg.terraEnabled(),
-			"visual_model":           b.visualAICfg.model,
-			"computer_tool_active":   b.terra != nil && b.terra.supportsComputerTool(),
-			"store_responses":        b.visualAICfg.storeResponses,
-			"reasoning_effort":       b.visualAICfg.reasoningEffort,
-			"siri_fresh_reply_pct":   b.siriPersonality.freshPercent,
-			"siri_reply_refresh_hrs": int(b.siriPersonality.refreshInterval.Hours()),
+			"native_enabled":    true,
+			"gemini_configured": b.ai != nil && b.ai.apiKey != "",
+			"gemini_model":      b.aiConfig.model,
+			"visual_provider":   b.visualAICfg.provider,
+			"visual_configured": b.visualAICfg.visualPrimary() == "azure" && b.visualAICfg.azureConfigured() || b.visualAICfg.visualPrimary() == "aicredits" && b.visualAICfg.terraEnabled(),
+			"visual_model": func() string {
+				if b.visualAICfg.visualPrimary() == "azure" {
+					return b.visualAICfg.azureModel
+				}
+				return b.visualAICfg.model
+			}(),
+			"azure_configured":         b.visualAICfg.azureConfigured(),
+			"azure_model":              b.visualAICfg.azureModel,
+			"visual_primary_provider":  b.visualAICfg.visualPrimary(),
+			"visual_fallback_provider": b.visualAICfg.fallbackProvider,
+			"computer_tool_active":     b.terra != nil && b.terra.supportsComputerTool(),
+			"store_responses":          b.visualAICfg.storeResponses,
+			"reasoning_effort":         b.visualAICfg.reasoningEffort,
+			"siri_fresh_reply_pct":     b.siriPersonality.freshPercent,
+			"siri_reply_refresh_hrs":   int(b.siriPersonality.refreshInterval.Hours()),
 		},
 		"usage":     usage,
 		"tasks":     tasks,
@@ -223,6 +232,7 @@ button{cursor:pointer}
   <div class="card"><div class="muted">Ordinary Reasoning</div><div class="val" id="gmodel">—</div><div class="muted">Native commands: 0 AI calls</div></div>
 </div>
 <div class="card" style="margin-bottom:16px"><h2>Tasks</h2><table><thead><tr><th>State</th><th>Provider</th><th>Objective</th><th>Steps (Done / Left)</th><th>Elapsed</th><th>Tokens</th><th>Cost (INR)</th><th>Controls</th></tr></thead><tbody id="tasks"></tbody></table></div>
+<div class="card" style="margin-bottom:16px"><h2>Provider Usage</h2><table><thead><tr><th>Provider</th><th>Requests</th><th>Input / Output Tokens</th><th>Avg Latency</th><th>Estimated Cost</th><th>Successful / Failed</th><th>Fallback Events</th></tr></thead><tbody id="providers"></tbody></table><div class="muted">Azure cost estimate is unavailable until Azure pricing is configured. AICredits uses its INR ledger.</div></div>
 <div class="card" style="margin-bottom:16px"><h2>Saved Workflows</h2><table><thead><tr><th>Enabled</th><th>Name</th><th>Steps</th><th>Uses</th><th>Controls</th></tr></thead><tbody id="wfs"></tbody></table></div>
 <div class="card"><h2>Recent Usage History</h2><table><thead><tr><th>Time</th><th>Provider</th><th>Model</th><th>In / Out Tokens</th><th>Cost (INR)</th><th>Outcome</th></tr></thead><tbody id="hist"></tbody></table></div>
 <script>
@@ -243,6 +253,7 @@ async function loadAll(){
     el('vprov').textContent=r.visual_configured?r.visual_model:(r.gemini_configured?'Gemini Visual':'Disabled');
     el('vmeta').textContent='Computer tool: '+(r.computer_tool_active?'active':'typed fallback')+' · Store: '+r.store_responses;
     el('gmodel').textContent=r.gemini_configured?r.gemini_model:'Disabled';
+    el('providers').innerHTML=Object.entries(u.providers||{}).map(([name,p])=>'<tr><td>'+esc(name)+(name===r.visual_primary_provider?' (active)':'')+'</td><td>'+p.requests+'</td><td>'+p.input_tokens+' / '+p.output_tokens+'</td><td>'+p.average_latency_ms+' ms</td><td>₹'+(p.cost_inr||0).toFixed(4)+'</td><td>'+p.successful_calls+' / '+p.failed_calls+'</td><td>'+(p.fallback_events||0)+'</td></tr>').join('')||'<tr><td colspan="7" class="muted">No inference usage recorded.</td></tr>';
     el('tasks').innerHTML=(d.tasks||[]).map(t=>{const cp=t.checkpoint||{};const done=(cp.completed_steps||[]).length;const left=(cp.remaining_steps||[]).length;const sec=((t.elapsed_ms||0)/1000).toFixed(1)+'s';const tu=t.token_usage||{};const active=t.status==='queued'||t.status==='running'||t.status==='paused'||t.status==='waiting_for_application';return '<tr><td>'+badge(t.status)+'</td><td>'+esc(t.provider||'gemini')+'</td><td>'+esc(t.objective)+'</td><td>'+done+' / '+left+'</td><td>'+sec+'</td><td>'+(tu.prompt_tokens||0)+' / '+(tu.candidate_tokens||0)+'</td><td>₹'+((t.estimated_cost_inr||0).toFixed(4))+'</td><td>'+(t.status==='running'?'<button onclick="taskOp(\''+esc(t.task_id)+'\',\'pause\')">Pause</button> ':'')+(t.status==='paused'?'<button onclick="taskOp(\''+esc(t.task_id)+'\',\'resume\')">Resume</button> ':'')+(active?'<button onclick="taskCancel(\''+esc(t.task_id)+'\')">Cancel</button>':'')+'</td></tr>';}).join('')||'<tr><td colspan="8" class="muted">No tasks yet.</td></tr>';
     el('wfs').innerHTML=(d.workflows||[]).map(w=>'<tr><td>'+badge(w.enabled?'enabled':'disabled')+'</td><td>'+esc(w.name)+'</td><td>'+(w.steps||[]).length+'</td><td>'+(w.success_count||0)+' ok / '+(w.failure_count||0)+' fail</td><td><button onclick="wfToggle(\''+esc(w.id)+'\','+(!w.enabled)+')">'+(w.enabled?'Disable':'Enable')+'</button> <button onclick="wfDel(\''+esc(w.id)+'\')">Delete</button></td></tr>').join('')||'<tr><td colspan="5" class="muted">No saved workflows.</td></tr>';
     el('hist').innerHTML=(u.history||[]).map(h=>'<tr><td>'+esc(new Date(h.timestamp).toLocaleTimeString())+'</td><td>'+esc(h.provider)+'</td><td>'+esc(h.model)+'</td><td>'+h.input_tokens+' / '+h.output_tokens+'</td><td>₹'+(h.cost_inr||0).toFixed(4)+'</td><td>'+esc(h.outcome)+'</td></tr>').join('')||'<tr><td colspan="6" class="muted">No usage recorded yet.</td></tr>';

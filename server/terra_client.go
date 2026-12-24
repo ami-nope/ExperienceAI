@@ -68,6 +68,14 @@ type terraClient struct {
 }
 
 func newTerraClient(cfg visualAIConfig) *terraClient {
+	if cfg.azureConfigured() {
+		cfg.baseURL = cfg.azureBaseURL
+		cfg.model = cfg.azureModel
+		cfg.requestTimeout = cfg.azureTimeout
+		cfg.storeResponses = false
+		cfg.reasoningEffort = ""
+		cfg.useComputerTool = false
+	}
 	client := &terraClient{
 		cfg: cfg,
 		httpClient: &http.Client{
@@ -107,15 +115,15 @@ func (c *terraClient) createResponse(
 	displayWidth int,
 	displayHeight int,
 ) (terraResponseResult, error) {
-	if c == nil || !c.cfg.terraEnabled() {
+	if c == nil || (!c.cfg.terraEnabled() && !c.cfg.azureConfigured()) {
 		return terraResponseResult{}, errors.New("visual AI provider is not configured")
 	}
 
-	useComputer := c.computerToolSupported.Load()
+	useComputer := !c.cfg.azureConfigured() && c.computerToolSupported.Load()
 	res, statusCode, err := c.doCreateResponse(
 		ctx, instructions, input, previousResponseID, maxOutputTokens, useComputer, displayWidth, displayHeight,
 	)
-	if err != nil && useComputer && (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) {
+	if !c.cfg.azureConfigured() && err != nil && useComputer && (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) {
 		lower := strings.ToLower(err.Error())
 		if strings.Contains(lower, "computer") || strings.Contains(lower, "tool") || strings.Contains(lower, "unsupported") || statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity {
 			// Gateway rejected computer_use_preview; fall back permanently to bounded typed visual tools.
@@ -158,6 +166,9 @@ func (c *terraClient) doCreateResponse(
 		}}
 	} else {
 		tools = terraVisualFunctionTools()
+		if c.cfg.azureConfigured() {
+			tools = azureStrictFunctionTools(tools)
+		}
 	}
 
 	store := c.cfg.storeResponses
@@ -170,7 +181,7 @@ func (c *terraClient) doCreateResponse(
 		Stream:          true,
 		Store:           store,
 	}
-	if c.cfg.reasoningEffort != "" && c.cfg.reasoningEffort != "none" {
+	if !c.cfg.azureConfigured() && c.cfg.reasoningEffort != "" && c.cfg.reasoningEffort != "none" {
 		reqBody.Reasoning = &terraReasoning{Effort: c.cfg.reasoningEffort}
 	}
 	if store && previousResponseID != "" {
@@ -189,7 +200,11 @@ func (c *terraClient) doCreateResponse(
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream, application/json")
-	req.Header.Set("Authorization", "Bearer "+c.cfg.apiKey)
+	if c.cfg.azureConfigured() {
+		req.Header.Set("api-key", c.cfg.azureAPIKey)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.apiKey)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -701,6 +716,68 @@ func terraVisualFunctionTools() []any {
 			"required": []string{"expression"},
 		},
 	})
+	return out
+}
+
+// Azure Responses requires strict function schemas. The generated declarations already
+// constrain every value; mark optional fields nullable and require every declared key.
+func azureStrictFunctionTools(tools []any) []any {
+	out := make([]any, len(tools))
+	for i, raw := range tools {
+		tool, ok := raw.(map[string]any)
+		if !ok {
+			out[i] = raw
+			continue
+		}
+		copyTool := make(map[string]any, len(tool)+1)
+		for k, v := range tool {
+			copyTool[k] = v
+		}
+		copyTool["strict"] = true
+		if schema, ok := copyTool["parameters"].(map[string]any); ok {
+			copyTool["parameters"] = strictAzureSchema(schema)
+		}
+		out[i] = copyTool
+	}
+	return out
+}
+
+func strictAzureSchema(schema map[string]any) map[string]any {
+	out := make(map[string]any, len(schema)+2)
+	for k, v := range schema {
+		out[k] = v
+	}
+	if props, ok := schema["properties"].(map[string]any); ok {
+		required := make([]string, 0, len(props))
+		for key, value := range props {
+			required = append(required, key)
+			if child, ok := value.(map[string]any); ok {
+				propsCopy := make(map[string]any, len(child)+1)
+				for ck, cv := range child {
+					propsCopy[ck] = cv
+				}
+				if enums, has := propsCopy["enum"].([]string); has {
+					values := make([]any, 0, len(enums)+1)
+					for _, value := range enums {
+						values = append(values, value)
+					}
+					propsCopy["enum"] = append(values, nil)
+				} else if enums, has := propsCopy["enum"].([]any); has {
+					propsCopy["enum"] = append(enums, nil)
+				} else if typ, ok := propsCopy["type"].(string); ok && typ != "object" && typ != "array" {
+					propsCopy["type"] = []any{typ, "null"}
+				}
+				if nested, ok := propsCopy["properties"].(map[string]any); ok {
+					propsCopy = strictAzureSchema(propsCopy)
+					_ = nested
+				}
+				props[key] = propsCopy
+			}
+		}
+		out["properties"] = props
+		out["required"] = required
+		out["additionalProperties"] = false
+	}
 	return out
 }
 
