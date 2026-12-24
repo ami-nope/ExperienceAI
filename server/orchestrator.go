@@ -229,6 +229,26 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 		}
 	}
 
+	// Complex objectives may use one bounded Gemini structured-planning call.
+	// Native deterministic commands never enter this path, and the plan is
+	// validated locally before it is exposed or used for routing.
+	if (classification.Kind == taskKindComplexBrowser || classification.Kind == taskKindVisualAutopilot) &&
+		b.ai != nil && strings.TrimSpace(b.ai.apiKey) != "" {
+		task.setStatus("running", "Building a validated task plan.", time.Now())
+		plannerStarted := time.Now()
+		planned, plannerModel, plannerUsage, planErr := b.ai.planComplexTask(ctx, status.Objective)
+		if planErr == nil {
+			task.setPlan(planned, time.Now())
+			if b.costLedger != nil && plannerUsage.TotalTokens > 0 {
+				b.costLedger.RecordUsage(usageRecord{
+					Provider: "gemini", Model: plannerModel, Event: "task_planning", TaskID: status.TaskID,
+					InputTokens: plannerUsage.PromptTokens, OutputTokens: plannerUsage.CandidateTokens,
+					ReasoningTokens: plannerUsage.ThoughtsTokens, LatencyMS: time.Since(plannerStarted).Milliseconds(), Outcome: "planned",
+				})
+			}
+		}
+	}
+
 	// 2. Semantic browser pre-step for known site/profile workflows before paid visual screenshots.
 	if classification.Kind == taskKindComplexBrowser && classification.TargetSite != "" && len(checkpoint.CompletedSteps) == 0 {
 		task.setStatus("running", "Navigating browser semantically.", time.Now())
