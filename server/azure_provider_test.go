@@ -58,7 +58,7 @@ func TestAzureResponsesAuthenticationStrictToolsAndImageContinuation(t *testing.
 	if err != nil || len(first.Calls) != 1 || first.Calls[0].CallID != "call-1" {
 		t.Fatalf("first response: %#v %v", first, err)
 	}
-	if !strings.Contains(stringMustJSON(t, requests[0]["input"]), "input_image") {
+	if !strings.Contains(testJSON(t, requests[0]["input"]), "input_image") {
 		t.Fatal("image input not preserved")
 	}
 	_, err = client.createResponse(context.Background(), "instr", []any{first.OutputItems[0], map[string]any{"type": "function_call_output", "call_id": "call-1", "output": "{\"ok\":true}"}}, "", 128, 1280, 720)
@@ -68,12 +68,12 @@ func TestAzureResponsesAuthenticationStrictToolsAndImageContinuation(t *testing.
 	if _, ok := requests[1]["previous_response_id"]; ok {
 		t.Fatal("stateless request used previous_response_id")
 	}
-	if !strings.Contains(stringMustJSON(t, requests[1]["input"]), "function_call_output") {
+	if !strings.Contains(testJSON(t, requests[1]["input"]), "function_call_output") {
 		t.Fatal("continuation omitted function output")
 	}
 }
 
-func stringMustJSON(t *testing.T, v any) string {
+func testJSON(t *testing.T, v any) string {
 	t.Helper()
 	b, err := json.Marshal(v)
 	if err != nil {

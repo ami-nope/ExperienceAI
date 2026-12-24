@@ -305,6 +305,34 @@ func initialRemainingSteps(c taskClassification) []string {
 	}
 }
 
+func visualActionSignature(requested command, captureID string) string {
+	textDigest := ""
+	if requested.Text != "" {
+		sum := sha256.Sum256([]byte(requested.Text))
+		textDigest = hex.EncodeToString(sum[:8])
+	}
+	identity := struct {
+		Command     string `json:"command"`
+		Operation   string `json:"operation"`
+		Action      string `json:"action"`
+		X           int    `json:"x"`
+		Y           int    `json:"y"`
+		ToX         int    `json:"to_x"`
+		ToY         int    `json:"to_y"`
+		Target      string `json:"target"`
+		WindowTitle string `json:"window_title"`
+		App         string `json:"app"`
+		ElementName string `json:"element_name"`
+		ControlType string `json:"control_type"`
+		Key         string `json:"key"`
+		TextDigest  string `json:"text_digest"`
+		CaptureID   string `json:"capture_id"`
+	}{requested.Command, requested.Operation, requested.Action, requested.X, requested.Y, requested.ToX, requested.ToY, requested.Target, requested.WindowTitle, requested.App, requested.ElementName, requested.ControlType, requested.Key, textDigest, captureID}
+	encoded, _ := json.Marshal(identity)
+	sum := sha256.Sum256(encoded)
+	return requested.Command + ":" + requested.Action + ":" + hex.EncodeToString(sum[:12])
+}
+
 func removeFirstStep(steps []string, match string) []string {
 	out := make([]string, 0, len(steps))
 	removed := false
@@ -433,10 +461,13 @@ func (b *bridge) runTerraVisualLoop(
 	const maxStatelessTerraContextBytes = 6 * 1024 * 1024
 	lastFrameHash := ""
 	unchangedFrames := 0
+	var latestScreenshot *visualScreenshotDiagnostic
+	coordinateAttempts := make(map[string]int)
 	displayW, displayH := 1280, 720
 	taskSpentINR := 0.0
 	toolCalls := 0
 	toolFailure := false
+	pendingCoordinateRecovery := false
 	maxCalls := b.aiConfig.maxVisualCalls
 	maxReqs := b.aiConfig.maxVisualRequests
 
@@ -531,6 +562,9 @@ func (b *bridge) runTerraVisualLoop(
 		}
 
 		if len(res.Calls) == 0 {
+			if pendingCoordinateRecovery {
+				return run, recordedSteps, errors.New("visual task did not recover from the rejected coordinate prediction")
+			}
 			if toolFailure {
 				return run, recordedSteps, errors.New("Terra could not verify completion after a failed or rejected action")
 			}
@@ -638,7 +672,11 @@ func (b *bridge) runTerraVisualLoop(
 			}
 
 			// Prevent repeatedly retrying identical failed actions.
-			actionSig := requested.Command + ":" + requested.Operation + ":" + requested.Action + ":" + requested.Target + ":" + requested.ElementName
+			captureID := ""
+			if latestScreenshot != nil {
+				captureID = latestScreenshot.CaptureID
+			}
+			actionSig := visualActionSignature(requested, captureID)
 			if failedCounts[actionSig] >= 1 && requested.Command != "capture_screen" {
 				act := chatAction{Name: requested.Command, Outcome: "rejected", Result: "Blocked repeat of previously failed action."}
 				run.actions = append(run.actions, act)
@@ -648,9 +686,41 @@ func (b *bridge) runTerraVisualLoop(
 
 			task.setStatus("running", "Executing "+requested.Command+".", time.Now())
 			gCall := geminiFunctionCall{ID: tc.CallID, Name: requested.Command}
-			outcome, image, execErr := executeVisualFunctionCall(ctx, task.deviceID, gCall, requested, execute)
+			outcome, image, execErr := executeVisualFunctionCallObserved(ctx, task.deviceID, gCall, requested, latestScreenshot, execute)
 			run.actions = append(run.actions, outcome.action)
 			task.addAction(outcome.action, time.Now())
+			if isCoordinatePreDispatchFailure(outcome) {
+				pendingCoordinateRecovery = true
+				captureID, _ = outcome.result["capture_id"].(string)
+				failedCounts[actionSig]++
+				coordinateAttempts[captureID]++
+				outcome.result["recovery_attempt"] = coordinateAttempts[captureID]
+				diagnostic := visualToolDiagnostic(client.cfg.model, requested, outcome, latestScreenshot)
+				diagnostic.Provider = providerName
+				diagnostic.TaskID = status.TaskID
+				b.logVisualInference(task, diagnostic)
+				checkpoint.FailedActions = append(checkpoint.FailedActions, actionSig)
+				checkpoint.RecoveryAttempts = coordinateAttempts[captureID]
+				checkpoint.UpdatedAt = time.Now().UTC()
+				task.setCheckpoint(checkpoint, time.Now())
+				if coordinateAttempts[captureID] > 3 {
+					return run, recordedSteps, errors.New("coordinate prediction recovery limit reached after two corrections")
+				}
+				nextInput = append(nextInput, formatTerraToolOutput(tc, outcome.result, nil))
+				break
+			}
+			if isPointerVisualAction(requested.Action) {
+				diagnostic := visualToolDiagnostic(client.cfg.model, requested, outcome, latestScreenshot)
+				diagnostic.Provider = providerName
+				diagnostic.TaskID = status.TaskID
+				b.logVisualInference(task, diagnostic)
+			}
+			if visualCommandMutatesDesktop(requested) {
+				latestScreenshot = nil
+			}
+			if isPointerVisualAction(requested.Action) && outcome.action.OK != nil && *outcome.action.OK {
+				pendingCoordinateRecovery = false
+			}
 
 			if execErr != nil {
 				// Recover from transient window loading/focus delays up to maxRecoveryAttempts.
@@ -722,6 +792,7 @@ func (b *bridge) runTerraVisualLoop(
 					} `json:"inlineData"`
 				}
 				if json.Unmarshal(image.Parts[0], &imgPart) == nil && imgPart.InlineData.Data != "" {
+					latestScreenshot = screenshotDiagnostic(outcome.result)
 					sum := sha256.Sum256([]byte(imgPart.InlineData.Data))
 					hash := hex.EncodeToString(sum[:])
 					if hash == lastFrameHash {
@@ -746,6 +817,7 @@ func (b *bridge) runTerraVisualLoop(
 						"image_url": imageDataURL,
 					},
 				})
+				nextInput = append(nextInput, map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": visualObservationInstructions(latestScreenshot)}}})
 			} else {
 				var imgPtr *string
 				if imageDataURL != "" {
@@ -790,19 +862,28 @@ func firstNonEmpty(a, b string) string {
 
 func formatTerraToolOutput(tc terraToolCall, result map[string]any, imageDataURL *string) any {
 	encoded, _ := json.Marshal(result)
+	observationText := ""
+	if numericResult(result["image_width"]) > 0 && numericResult(result["image_height"]) > 0 {
+		observationText = visualObservationInstructions(screenshotDiagnostic(result))
+	}
 	if tc.Type == "computer_call" {
+		text := string(encoded)
+		if observationText != "" {
+			text += "\n" + observationText
+		}
 		return map[string]any{
 			"type":    "computer_call_output",
 			"call_id": tc.CallID,
-			"output":  map[string]any{"type": "input_text", "text": string(encoded)},
+			"output":  map[string]any{"type": "input_text", "text": text},
 		}
 	}
 	if imageDataURL != nil && *imageDataURL != "" {
+		text := string(encoded) + "\n" + observationText
 		return map[string]any{
 			"type":    "function_call_output",
 			"call_id": tc.CallID,
 			"output": []any{
-				map[string]any{"type": "input_text", "text": string(encoded)},
+				map[string]any{"type": "input_text", "text": text},
 				map[string]any{"type": "input_image", "image_url": *imageDataURL},
 			},
 		}

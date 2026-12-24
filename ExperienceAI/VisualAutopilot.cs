@@ -23,7 +23,26 @@ public sealed record ScreenCapture(
     int ScreenLeft,
     int ScreenTop,
     int ScreenWidth,
-    int ScreenHeight);
+    int ScreenHeight,
+    string CaptureId,
+    int OriginalWidth,
+    int OriginalHeight,
+    int CropLeft,
+    int CropTop,
+    int CropWidth,
+    int CropHeight,
+    double ResizeScaleX,
+    double ResizeScaleY,
+    int DpiX,
+    int DpiY,
+    int WindowLeft,
+    int WindowTop,
+    int WindowWidth,
+    int WindowHeight,
+    MonitorCaptureGeometry[] Monitors);
+
+public sealed record MonitorCaptureGeometry(
+    int Left, int Top, int Width, int Height, int DpiX, int DpiY);
 
 public sealed record WindowSummary(string Title, string Process, int X, int Y, int Width, int Height);
 
@@ -443,6 +462,7 @@ public sealed class VisualDesktopController
     private readonly Func<RemoteCommand, CancellationToken, Task<CommandReply>> _launchVisualApp;
     private readonly Dictionary<string, Rectangle> _captureRegions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Size> _imageSizes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ScreenCapture> _screenCaptures = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IntPtr> _observationWindows = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _observationTimes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DesktopWindow> _accessibleObservationWindows = new(StringComparer.Ordinal);
@@ -720,6 +740,7 @@ public sealed class VisualDesktopController
             token.ThrowIfCancellationRequested();
             _captureRegions[command.TaskId!] = new Rectangle(capture.ScreenLeft, capture.ScreenTop, capture.ScreenWidth, capture.ScreenHeight);
             _imageSizes[command.TaskId!] = new Size(capture.ImageWidth, capture.ImageHeight);
+            _screenCaptures[command.TaskId!] = capture;
             _observationWindows[command.TaskId!] = target.Root.Handle;
             _observationTimes[command.TaskId!] = DateTimeOffset.UtcNow;
         }
@@ -881,7 +902,7 @@ public sealed class VisualDesktopController
         if (requiresObservation && !IsActionObservationCurrent(command.TaskId!, command.Action))
             return new CommandReply(command.Id, false,
                 "Capture the selected foreground window before this action; use focus_window first if the target changed.",
-                ErrorCode: "stale_observation");
+                CoordinateMetadata(command, "not_sent"), ErrorCode: "stale_observation");
 
         var bounds = GetVirtualBounds();
         var x = command.X;
@@ -893,7 +914,7 @@ public sealed class VisualDesktopController
         {
             if (!TryMapPoint(command.TaskId!, x, y, bounds, out x, out y) ||
                 (command.Action == "drag" && !TryMapPoint(command.TaskId!, toX, toY, bounds, out toX, out toY)))
-                return new CommandReply(command.Id, false, "Coordinates are outside the most recent screenshot.");
+                return InvalidCoordinateReply(command);
         }
 
         var target = command.Action is "click" or "double_click" or "right_click"
@@ -1231,6 +1252,7 @@ public sealed class VisualDesktopController
         {
             _captureRegions.Remove(taskId);
             _imageSizes.Remove(taskId);
+            _screenCaptures.Remove(taskId);
             _observationWindows.Remove(taskId);
             _observationTimes.Remove(taskId);
         }
@@ -1352,8 +1374,55 @@ public sealed class VisualDesktopController
             if (!_captureRegions.TryGetValue(taskId, out var region))
                 region = fallbackBounds;
             var imageSize = _imageSizes.TryGetValue(taskId, out var size) ? size : Size.Empty;
+            if (_screenCaptures.TryGetValue(taskId, out var capture))
+                return TryMapScreenshotPoint(region,
+                    new Rectangle(capture.CropLeft, capture.CropTop, capture.CropWidth, capture.CropHeight),
+                    imageSize, x, y, out mappedX, out mappedY);
             return TryMapScreenshotPoint(region, imageSize, x, y, out mappedX, out mappedY);
         }
+    }
+
+    private CommandReply InvalidCoordinateReply(RemoteCommand command)
+    {
+        return new CommandReply(command.Id, false,
+            "Coordinates are outside the most recent screenshot. No input was sent.", CoordinateMetadata(command, "not_sent"),
+            ErrorCode: "invalid_coordinates_pre_dispatch");
+    }
+
+    private JsonElement? CoordinateMetadata(RemoteCommand command, string dispatch)
+    {
+        ScreenCapture? capture;
+        lock (_captureRegions) _screenCaptures.TryGetValue(command.TaskId!, out capture);
+        return capture is null ? null : JsonSerializer.SerializeToElement(new
+        {
+            captureId = capture.CaptureId,
+            imageWidth = capture.ImageWidth,
+            imageHeight = capture.ImageHeight,
+            originalWidth = capture.OriginalWidth,
+            originalHeight = capture.OriginalHeight,
+            cropLeft = capture.CropLeft,
+            cropTop = capture.CropTop,
+            cropWidth = capture.CropWidth,
+            cropHeight = capture.CropHeight,
+            resizeScaleX = capture.ResizeScaleX,
+            resizeScaleY = capture.ResizeScaleY,
+            dpiX = capture.DpiX,
+            dpiY = capture.DpiY,
+            screenLeft = capture.ScreenLeft,
+            screenTop = capture.ScreenTop,
+            screenWidth = capture.ScreenWidth,
+            screenHeight = capture.ScreenHeight,
+            windowLeft = capture.WindowLeft,
+            windowTop = capture.WindowTop,
+            windowWidth = capture.WindowWidth,
+            windowHeight = capture.WindowHeight,
+            monitors = capture.Monitors,
+            requestedX = command.X,
+            requestedY = command.Y,
+            requestedToX = command.ToX,
+            requestedToY = command.ToY,
+            dispatch
+        }, JsonOptions);
     }
 
     internal static bool TryMapScreenshotPoint(
@@ -1362,9 +1431,22 @@ public sealed class VisualDesktopController
         int x,
         int y,
         out int mappedX,
+        out int mappedY) => TryMapScreenshotPoint(region,
+            new Rectangle(0, 0, region.Width, region.Height), imageSize, x, y, out mappedX, out mappedY);
+
+    internal static bool TryMapScreenshotPoint(
+        Rectangle region,
+        Rectangle cropInSource,
+        Size imageSize,
+        int x,
+        int y,
+        out int mappedX,
         out int mappedY)
     {
         if (region.Width <= 0 || region.Height <= 0 ||
+            cropInSource.Width <= 0 || cropInSource.Height <= 0 ||
+            cropInSource.Left < 0 || cropInSource.Top < 0 ||
+            cropInSource.Right > region.Width || cropInSource.Bottom > region.Height ||
             imageSize.Width <= 0 || imageSize.Height <= 0 ||
             x < 0 || y < 0 || x >= imageSize.Width || y >= imageSize.Height)
         {
@@ -1372,8 +1454,8 @@ public sealed class VisualDesktopController
             return false;
         }
 
-        mappedX = region.Left + (int)((long)x * region.Width / imageSize.Width);
-        mappedY = region.Top + (int)((long)y * region.Height / imageSize.Height);
+        mappedX = region.Left + cropInSource.Left + (int)((long)x * cropInSource.Width / imageSize.Width);
+        mappedY = region.Top + cropInSource.Top + (int)((long)y * cropInSource.Height / imageSize.Height);
         return true;
     }
 
@@ -1537,8 +1619,21 @@ public sealed class VisualDesktopController
             if (jpeg.Length > MaxImageBytes)
                 throw new InvalidOperationException("Screenshot exceeded the compressed-size limit.");
 
+            var monitors = ReadMonitorGeometry();
+            var dpi = window == IntPtr.Zero
+                ? monitors.FirstOrDefault(m => m.Left == bounds.Left && m.Top == bounds.Top)
+                : monitors.FirstOrDefault(m => bounds.IntersectsWith(new Rectangle(m.Left, m.Top, m.Width, m.Height)));
+            var dpiX = dpi?.DpiX ?? 96;
+            var dpiY = dpi?.DpiY ?? 96;
             return new ScreenCapture("image/jpeg", Convert.ToBase64String(jpeg), output.Width, output.Height,
-            bounds.Left, bounds.Top, bounds.Width, bounds.Height);
+                bounds.Left, bounds.Top, bounds.Width, bounds.Height,
+                Guid.NewGuid().ToString("N"), bounds.Width, bounds.Height,
+                0, 0, bounds.Width, bounds.Height,
+                (double)output.Width / bounds.Width, (double)output.Height / bounds.Height,
+                dpiX, dpiY,
+                window == IntPtr.Zero ? 0 : bounds.Left, window == IntPtr.Zero ? 0 : bounds.Top,
+                window == IntPtr.Zero ? 0 : bounds.Width, window == IntPtr.Zero ? 0 : bounds.Height,
+                monitors);
         }
         finally
         {
@@ -1562,6 +1657,24 @@ public sealed class VisualDesktopController
         parameters.Param[0] = new EncoderParameter(Encoder.Quality, quality);
         bitmap.Save(stream, encoder, parameters);
         return stream.ToArray();
+    }
+
+    private static MonitorCaptureGeometry[] ReadMonitorGeometry()
+    {
+        return Screen.AllScreens.Select(screen =>
+        {
+            var bounds = screen.Bounds;
+            var center = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+            var monitor = MonitorFromPoint(center, 2);
+            var dpiX = 96u;
+            var dpiY = 96u;
+            if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out var actualX, out var actualY) == 0)
+            {
+                dpiX = actualX > 0 ? actualX : 96u;
+                dpiY = actualY > 0 ? actualY : 96u;
+            }
+            return new MonitorCaptureGeometry(bounds.Left, bounds.Top, bounds.Width, bounds.Height, (int)dpiX, (int)dpiY);
+        }).ToArray();
     }
 
     private static Rectangle GetVirtualBounds()
@@ -1986,6 +2099,8 @@ public sealed class VisualDesktopController
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(Point point, uint flags);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extraInfo);

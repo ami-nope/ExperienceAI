@@ -227,6 +227,39 @@ public sealed class VisualAutopilotGateTests
     }
 
     [Fact]
+    public void ScreenshotMappingAppliesCropOffsetsAndPhysicalMixedMonitorOrigin()
+    {
+        var physicalDesktopBounds = new Rectangle(-2560, -200, 5120, 1640);
+        var cropInSourcePixels = new Rectangle(300, 120, 3600, 1200);
+        var deliveredImage = new Size(1600, 533);
+
+        Assert.True(VisualDesktopController.TryMapScreenshotPoint(
+            physicalDesktopBounds, cropInSourcePixels, deliveredImage, 800, 266, out var x, out var y));
+
+        Assert.Equal(-460, x);
+        Assert.Equal(518, y);
+        Assert.False(VisualDesktopController.TryMapScreenshotPoint(
+            physicalDesktopBounds, cropInSourcePixels, deliveredImage, 1600, 266, out _, out _));
+        Assert.False(VisualDesktopController.TryMapScreenshotPoint(
+            physicalDesktopBounds, new Rectangle(0, 0, 6000, 100), deliveredImage, 10, 10, out _, out _));
+    }
+
+    [Theory]
+    [InlineData(100, 1600)]
+    [InlineData(125, 2000)]
+    [InlineData(150, 2400)]
+    [InlineData(200, 3200)]
+    public void ScreenshotMappingUsesPhysicalPixelsAtEachDpiScale(int dpiPercent, int physicalWidth)
+    {
+        var bounds = new Rectangle(-physicalWidth, 0, physicalWidth, physicalWidth / 2);
+        var image = new Size(1600, 800);
+        Assert.True(VisualDesktopController.TryMapScreenshotPoint(bounds, image, 800, 400, out var x, out var y));
+        Assert.Equal(-physicalWidth / 2, x);
+        Assert.Equal(physicalWidth / 4, y);
+        Assert.Equal(dpiPercent, physicalWidth * 100 / 1600);
+    }
+
+    [Fact]
     public void StaleOrChangedWindowObservationsAreRejected()
     {
         var capturedAt = DateTimeOffset.UtcNow;

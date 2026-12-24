@@ -39,7 +39,7 @@ func TestVisualFunctionValidationRejectsUnknownCapabilities(t *testing.T) {
 		{
 			name: "out-of-bounds click",
 			call: geminiFunctionCall{Name: "visual_action", Args: map[string]json.RawMessage{
-				"action": json.RawMessage(`"click"`), "x": json.RawMessage(`1600`), "y": json.RawMessage(`0`),
+				"action": json.RawMessage(`"click"`), "x": json.RawMessage(`32768`), "y": json.RawMessage(`0`),
 			}},
 		},
 		{
@@ -556,7 +556,7 @@ func TestVisualContextCompactionPreservesLatestToolExchange(t *testing.T) {
 			{Name: "old-action", Outcome: "executed", Result: "Opened previous app"},
 			{Name: "click_at", Outcome: "executed", Result: "clicked"},
 		}, model, []json.RawMessage{response}, image,
-		nil, false,
+		nil, nil, false,
 	)
 	encoded, err := json.Marshal(contents)
 	if err != nil {
@@ -645,6 +645,79 @@ func TestVisualCoordinateDiagnosticsHandleNegativeMultiMonitorOrigins(t *testing
 	if diagnostic == nil || diagnostic.DesktopX != 0 || diagnostic.DesktopY != 880 ||
 		diagnostic.ScaleX != 2.4 || diagnostic.ScaleY != 2.4 {
 		t.Fatalf("unexpected multi-monitor coordinate diagnostic: %#v", diagnostic)
+	}
+}
+
+func TestVisualCoordinatePreDispatchRejectionReturnsDimensionsAndAllowsCorrectedClick(t *testing.T) {
+	screenshot := &visualScreenshotDiagnostic{CaptureID: "capture-current", ImageWidth: 502, ImageHeight: 810, ScreenLeft: -1280, ScreenTop: 0, ScreenWidth: 1004, ScreenHeight: 1620, CropWidth: 1004, CropHeight: 1620, ResizeScaleX: .5, ResizeScaleY: .5, DpiX: 120, DpiY: 120}
+	call := geminiFunctionCall{ID: "bad", Name: "click_at", Args: map[string]json.RawMessage{"x": json.RawMessage(`700`), "y": json.RawMessage(`20`)}}
+	requested := command{Command: "visual_action", Action: "click", X: 700, Y: 20}
+	dispatched := false
+	failed, _, err := executeVisualFunctionCallObserved(context.Background(), testDeviceID, call, requested, screenshot, func(context.Context, string, command) (commandReply, bool, error) {
+		dispatched = true
+		return commandReply{}, true, nil
+	})
+	if err != nil || dispatched || !isCoordinatePreDispatchFailure(failed) || failed.action.Outcome != "not_executed" {
+		t.Fatalf("bad click was not safely rejected: %#v err=%v", failed, err)
+	}
+	if failed.result["image_width"] != 502 || failed.result["image_height"] != 810 || failed.result["capture_id"] != "capture-current" {
+		t.Fatalf("rejection omitted observation geometry: %#v", failed.result)
+	}
+	corrected := requested
+	corrected.X = 400
+	correctedCall := call
+	correctedCall.Args = map[string]json.RawMessage{"x": json.RawMessage(`400`), "y": json.RawMessage(`20`)}
+	correctedKey := visualActionSignature(corrected, screenshot.CaptureID)
+	failedKey := visualActionSignature(requested, screenshot.CaptureID)
+	if correctedKey == failedKey {
+		t.Fatal("corrected coordinates reused the failed action identity")
+	}
+	succeeded, _, err := executeVisualFunctionCallObserved(context.Background(), testDeviceID, correctedCall, corrected, screenshot, func(_ context.Context, _ string, got command) (commandReply, bool, error) {
+		dispatched = true
+		if got.X != 400 {
+			t.Errorf("unexpected corrected x=%d", got.X)
+		}
+		return commandReply{OK: true, Message: "clicked"}, true, nil
+	})
+	if err != nil || !dispatched || succeeded.action.Outcome != "executed" {
+		t.Fatalf("corrected click did not dispatch: %#v err=%v", succeeded, err)
+	}
+}
+
+func TestVisualPointerActionWithoutCurrentScreenshotIsStale(t *testing.T) {
+	requested := command{Command: "visual_action", Action: "click", X: 1, Y: 2}
+	called := false
+	outcome, _, err := executeVisualFunctionCallObserved(context.Background(), testDeviceID, geminiFunctionCall{Name: "click_at"}, requested, nil, func(context.Context, string, command) (commandReply, bool, error) {
+		called = true
+		return commandReply{}, true, nil
+	})
+	if err != nil || called || outcome.result["error_code"] != "stale_observation" {
+		t.Fatalf("stale screenshot did not prevent dispatch: %#v err=%v", outcome, err)
+	}
+}
+
+func TestVisualCoordinateTransformIncludesCropResizeDPIAndMonitorOrigin(t *testing.T) {
+	screenshot := &visualScreenshotDiagnostic{CaptureID: "crop-42", ImageWidth: 800, ImageHeight: 400, OriginalWidth: 4000, OriginalHeight: 2000, CropLeft: 200, CropTop: 100, CropWidth: 3200, CropHeight: 1600, ResizeScaleX: .25, ResizeScaleY: .25, DpiX: 144, DpiY: 144, ScreenLeft: -1920, ScreenTop: -120, ScreenWidth: 4000, ScreenHeight: 2000, Monitors: []visualMonitorGeometry{{Left: -1920, Top: -120, Width: 1920, Height: 1080, DpiX: 144, DpiY: 144}, {Left: 0, Top: 0, Width: 2560, Height: 1440, DpiX: 192, DpiY: 192}}}
+	transform := visualCoordinateTransform(command{Action: "click", X: 400, Y: 200}, screenshot)
+	if transform == nil || transform.CaptureID != "crop-42" || transform.DesktopX != -120 || transform.DesktopY != 780 || transform.DpiX != 144 || len(transform.Monitors) != 2 {
+		t.Fatalf("incorrect crop/DPI transform: %#v", transform)
+	}
+	if !strings.Contains(visualObservationInstructions(screenshot), "image=800 x 400") || !strings.Contains(visualObservationInstructions(screenshot), "capture_id=crop-42") {
+		t.Fatal("model observation omitted explicit screenshot geometry")
+	}
+}
+
+func TestScreenshotDiagnosticReadsJSONNumbersAndMonitorGeometry(t *testing.T) {
+	var result map[string]any
+	if err := json.Unmarshal([]byte(`{"captureId":"json-capture","imageWidth":800,"imageHeight":400,"originalWidth":1600,"originalHeight":800,"screenLeft":-1600,"screenTop":-100,"screenWidth":1600,"screenHeight":800,"dpiX":144,"dpiY":144,"monitors":[{"left":-1600,"top":-100,"width":1600,"height":800,"dpiX":144,"dpiY":144}]}`), &result); err != nil {
+		t.Fatal(err)
+	}
+	for source, target := range map[string]string{"captureId": "capture_id", "imageWidth": "image_width", "imageHeight": "image_height", "originalWidth": "original_width", "originalHeight": "original_height", "screenLeft": "screen_left", "screenTop": "screen_top", "screenWidth": "screen_width", "screenHeight": "screen_height", "dpiX": "dpi_x", "dpiY": "dpi_y", "monitors": "monitors"} {
+		result[target] = result[source]
+	}
+	screenshot := screenshotDiagnostic(result)
+	if screenshot.CaptureID != "json-capture" || screenshot.ImageWidth != 800 || screenshot.ImageHeight != 400 || screenshot.ScreenLeft != -1600 || screenshot.DpiX != 144 || len(screenshot.Monitors) != 1 || screenshot.Monitors[0].DpiY != 144 {
+		t.Fatalf("JSON geometry was lost: %#v", screenshot)
 	}
 }
 
@@ -809,10 +882,12 @@ func TestVisualLoopSummarizesUnchangedAccessibleControls(t *testing.T) {
 func TestVisualTaskStopsAfterAmbiguousActionWithoutRetry(t *testing.T) {
 	var providerCalls atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
-		providerCalls.Add(1)
-		writeGeminiParts(response, json.RawMessage(
-			`{"functionCall":{"id":"ambiguous-1","name":"click_at","args":{"x":4,"y":9}}}`,
-		))
+		call := providerCalls.Add(1)
+		if call == 1 {
+			writeGeminiParts(response, json.RawMessage(`{"functionCall":{"id":"capture-1","name":"capture_screen","args":{"target":"desktop"}}}`))
+		} else {
+			writeGeminiParts(response, json.RawMessage(`{"functionCall":{"id":"ambiguous-1","name":"click_at","args":{"x":4,"y":9}}}`))
+		}
 	}))
 	defer provider.Close()
 	cfg := defaultAIConfig()
@@ -823,16 +898,20 @@ func TestVisualTaskStopsAfterAmbiguousActionWithoutRetry(t *testing.T) {
 
 	run, err := client.runVisualTask(
 		context.Background(), "Click the button.", testDeviceID, testDeviceID, 5, 15000, 20000, 20,
-		func(context.Context, string, command) (commandReply, bool, error) {
+		func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
 			executions.Add(1)
+			if requested.Command == "capture_screen" {
+				capture, _ := json.Marshal(map[string]any{"mimeType": "image/jpeg", "imageBase64": "/9j/2Q==", "imageWidth": 100, "imageHeight": 80, "screenLeft": 0, "screenTop": 0, "screenWidth": 100, "screenHeight": 80, "captureId": "test-capture", "originalWidth": 100, "originalHeight": 80, "cropWidth": 100, "cropHeight": 80, "resizeScaleX": 1.0, "resizeScaleY": 1.0})
+				return commandReply{OK: true, Message: "captured", Data: capture}, true, nil
+			}
 			return commandReply{}, true, errors.New("agent response lost")
 		},
 		nil,
 		nil,
 		nil,
 	)
-	if err == nil || providerCalls.Load() != 1 || executions.Load() != 1 ||
-		len(run.actions) != 1 || run.actions[0].Outcome != "unknown" {
+	if err == nil || providerCalls.Load() != 2 || executions.Load() != 2 ||
+		len(run.actions) != 2 || run.actions[1].Outcome != "unknown" {
 		t.Fatalf("ambiguous action was retried or misreported: calls=%d executions=%d run=%#v err=%v",
 			providerCalls.Load(), executions.Load(), run, err)
 	}
