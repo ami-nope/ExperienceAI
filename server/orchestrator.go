@@ -39,6 +39,86 @@ type taskCheckpoint struct {
 	UpdatedAt          time.Time `json:"updated_at"`
 }
 
+// executionPlan is a compact, provider-neutral description of the work a visual
+// task is expected to perform. It is compiled from deterministic classification
+// and is updated from verified checkpoint progress; providers never control its
+// permissions or execution limits.
+type executionPlan struct {
+	Objective           string        `json:"objective"`
+	Steps               []plannedStep `json:"steps"`
+	CompletionCriteria  string        `json:"completion_criteria"`
+	ObservationMode     string        `json:"observation_mode"`
+	Complexity          string        `json:"complexity"`
+	EstimatedCost       string        `json:"estimated_cost"`
+	RequiredPermissions []string      `json:"required_permissions"`
+	Source              string        `json:"source"`
+}
+
+type plannedStep struct {
+	ID                   string   `json:"id"`
+	Goal                 string   `json:"goal"`
+	DependsOn            []string `json:"depends_on,omitempty"`
+	RequiredCapabilities []string `json:"required_capabilities"`
+	PreferredProvider    string   `json:"preferred_provider"`
+	AlternativeProviders []string `json:"alternative_providers,omitempty"`
+	Preconditions        []string `json:"preconditions,omitempty"`
+	Postconditions       []string `json:"postconditions,omitempty"`
+	Verification         string   `json:"verification"`
+	Observation          string   `json:"observation"`
+	TimeoutSeconds       int      `json:"timeout_seconds"`
+	RetryPolicy          string   `json:"retry_policy"`
+	Permission           string   `json:"permission"`
+	Status               string   `json:"status"`
+}
+
+func compileExecutionPlan(objective string, c taskClassification, primaryProvider string) executionPlan {
+	visualProvider := primaryProvider
+	if visualProvider == "" {
+		visualProvider = "gemini"
+	}
+	plan := executionPlan{
+		Objective:           truncateUTF8(strings.TrimSpace(objective), 240),
+		CompletionCriteria:  c.CompletionCriteria,
+		ObservationMode:     "on_demand",
+		Complexity:          "moderate",
+		EstimatedCost:       "unknown_until_provider_usage",
+		RequiredPermissions: []string{"local_visual_authorization"},
+		Source:              "deterministic_classifier",
+	}
+	if plan.CompletionCriteria == "" {
+		plan.CompletionCriteria = "Verify the requested task outcome before reporting completion."
+	}
+	step := func(id, goal, provider string, caps []string, deps []string, obs string) plannedStep {
+		return plannedStep{ID: id, Goal: goal, DependsOn: deps, RequiredCapabilities: caps,
+			PreferredProvider: provider, AlternativeProviders: []string{},
+			Verification: "Confirm the capability response and observed postcondition.", Observation: obs,
+			TimeoutSeconds: 30, RetryPolicy: "retry only confirmed pre-dispatch failures; never retry unknown outcomes",
+			Permission: "existing local capability authorization", Status: "pending"}
+	}
+	switch c.Kind {
+	case taskKindComplexBrowser:
+		plan.Complexity = "multi_step_browser"
+		plan.Steps = append(plan.Steps,
+			step("resolve_target", "Resolve the authorized browser window", "native", []string{"window_resolution"}, nil, "none"),
+			step("navigate", "Navigate to the requested site when required", "semantic_browser", []string{"browser_dom_action"}, []string{"resolve_target"}, "after_action"),
+			step("interact", "Complete the requested browser interaction", visualProvider, []string{"ui_automation", "visual_grounding"}, []string{"navigate"}, "on_demand"),
+			step("verify", "Verify the requested page or application state", "native", []string{"browser_state", "ui_automation"}, []string{"interact"}, "on_demand"),
+		)
+	case taskKindVisualAutopilot:
+		plan.Complexity = "multi_step_desktop"
+		plan.Steps = append(plan.Steps,
+			step("resolve_target", "Resolve and authorize the requested desktop window", "native", []string{"window_resolution"}, nil, "none"),
+			step("inspect", "Inspect the current authorized UI state", "ui_automation", []string{"ui_automation", "screenshot"}, []string{"resolve_target"}, "on_demand"),
+			step("execute", "Perform the requested UI actions with fresh state", "semantic_then_visual", []string{"ui_automation", "semantic_browser", "visual_grounding"}, []string{"inspect"}, "after_action"),
+			step("verify", "Verify the requested final state", "native_then_visual", []string{"ui_automation", "screenshot"}, []string{"execute"}, "on_demand"),
+		)
+	default:
+		plan.Complexity = "single_step"
+		plan.Steps = []plannedStep{step("execute", "Execute the classified native capability", "native", []string{"validated_native_command"}, nil, "none")}
+	}
+	return plan
+}
+
 func (b *bridge) execVisual(ctx context.Context, deviceID string, cmd command) (commandReply, bool, error) {
 	if b.visualExecutor != nil {
 		return b.visualExecutor(ctx, deviceID, cmd)
@@ -56,6 +136,15 @@ func (b *bridge) runHybridVisualTask(ctx context.Context, task *visualTask) {
 	task.setTaskKind(taskKindStr, time.Now())
 
 	providerName := b.visualAICfg.visualPrimary()
+	plan := compileExecutionPlan(status.Objective, classification, providerName)
+	if providerName == "azure" && b.visualAICfg.fallbackProvider == "aicredits" && b.visualAICfg.terraEnabled() {
+		for i := range plan.Steps {
+			if strings.Contains(strings.Join(plan.Steps[i].RequiredCapabilities, " "), "visual_grounding") {
+				plan.Steps[i].AlternativeProviders = []string{"aicredits"}
+			}
+		}
+	}
+	task.setPlan(plan, time.Now())
 	useTerra := providerName == "aicredits" || providerName == "azure"
 	task.setProvider(providerName, time.Now())
 

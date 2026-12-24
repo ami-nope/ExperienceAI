@@ -72,6 +72,7 @@ type visualTaskStatus struct {
 	ElapsedMS         int64                        `json:"elapsed_ms"`
 	TaskKind          string                       `json:"task_kind,omitempty"`
 	WorkflowID        string                       `json:"workflow_id,omitempty"`
+	Plan              *executionPlan               `json:"plan,omitempty"`
 	Checkpoint        *taskCheckpoint              `json:"checkpoint,omitempty"`
 	Actions           []visualTaskAction           `json:"actions"`
 	CreatedAt         time.Time                    `json:"created_at"`
@@ -359,6 +360,20 @@ func (task *visualTask) snapshot() visualTaskStatus {
 		cp.FailedActions = append([]string(nil), task.status.Checkpoint.FailedActions...)
 		status.Checkpoint = &cp
 	}
+	if task.status.Plan != nil {
+		plan := *task.status.Plan
+		plan.RequiredPermissions = append([]string(nil), task.status.Plan.RequiredPermissions...)
+		plan.Steps = make([]plannedStep, len(task.status.Plan.Steps))
+		for i, step := range task.status.Plan.Steps {
+			plan.Steps[i] = step
+			plan.Steps[i].DependsOn = append([]string(nil), step.DependsOn...)
+			plan.Steps[i].RequiredCapabilities = append([]string(nil), step.RequiredCapabilities...)
+			plan.Steps[i].AlternativeProviders = append([]string(nil), step.AlternativeProviders...)
+			plan.Steps[i].Preconditions = append([]string(nil), step.Preconditions...)
+			plan.Steps[i].Postconditions = append([]string(nil), step.Postconditions...)
+		}
+		status.Plan = &plan
+	}
 	return status
 }
 
@@ -414,6 +429,31 @@ func (task *visualTask) setCheckpoint(cp *taskCheckpoint, now time.Time) {
 	copied.RemainingSteps = append([]string(nil), cp.RemainingSteps...)
 	copied.FailedActions = append([]string(nil), cp.FailedActions...)
 	task.status.Checkpoint = &copied
+	if task.status.Plan != nil {
+		for i := range task.status.Plan.Steps {
+			step := &task.status.Plan.Steps[i]
+			step.Status = "pending"
+			for _, done := range cp.CompletedSteps {
+				if strings.Contains(strings.ToLower(done), strings.ToLower(step.ID)) {
+					step.Status = "verified"
+					break
+				}
+			}
+			if step.Status != "verified" && len(cp.FailedActions) > 0 && step.ID == "execute" {
+				step.Status = "recovery_required"
+			}
+		}
+	}
+	task.status.UpdatedAt = now
+}
+
+func (task *visualTask) setPlan(plan executionPlan, now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	copied := plan
+	copied.Steps = append([]plannedStep(nil), plan.Steps...)
+	copied.RequiredPermissions = append([]string(nil), plan.RequiredPermissions...)
+	task.status.Plan = &copied
 	task.status.UpdatedAt = now
 }
 
@@ -516,6 +556,20 @@ func (task *visualTask) finish(
 	task.status.TerminationReason = terminationReason
 	task.status.Model = model
 	task.status.TokenUsage = usage
+	if task.status.Plan != nil {
+		if status == "completed" {
+			for i := range task.status.Plan.Steps {
+				task.status.Plan.Steps[i].Status = "verified"
+			}
+		} else {
+			for i := range task.status.Plan.Steps {
+				if task.status.Plan.Steps[i].Status == "pending" {
+					task.status.Plan.Steps[i].Status = status
+					break
+				}
+			}
+		}
+	}
 	task.status.UpdatedAt = now
 	task.status.FinishedAt = &now
 	task.expiresAt = now.Add(ttl)

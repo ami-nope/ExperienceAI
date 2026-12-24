@@ -388,6 +388,37 @@ func TestTaskClassifierSeparatesNativeCalculatorGeminiBrowserAndVisual(t *testin
 	}
 }
 
+func TestCompiledPlanUsesProviderNeutralDependenciesAndBoundedObservation(t *testing.T) {
+	c := classifyTask("open Netflix and select profile Ami", defaultVisualAIConfig())
+	plan := compileExecutionPlan("open Netflix and select profile Ami", c, "azure")
+	if plan.Source != "deterministic_classifier" || plan.ObservationMode != "on_demand" || plan.CompletionCriteria == "" {
+		t.Fatalf("plan metadata missing or unsafe: %#v", plan)
+	}
+	if len(plan.Steps) != 4 || plan.Steps[0].PreferredProvider != "native" || plan.Steps[1].PreferredProvider != "semantic_browser" || plan.Steps[2].PreferredProvider != "azure" {
+		t.Fatalf("unexpected per-step routing: %#v", plan.Steps)
+	}
+	if len(plan.Steps[2].DependsOn) != 1 || plan.Steps[2].DependsOn[0] != "navigate" || plan.Steps[3].DependsOn[0] != "interact" {
+		t.Fatalf("dependency graph not preserved: %#v", plan.Steps)
+	}
+	if plan.Steps[2].RetryPolicy == "" || plan.Steps[2].TimeoutSeconds <= 0 || plan.Steps[2].Permission == "" {
+		t.Fatalf("step safety metadata missing: %#v", plan.Steps[2])
+	}
+}
+
+func TestVisualTaskSnapshotCopiesPlanState(t *testing.T) {
+	task := &visualTask{status: visualTaskStatus{}}
+	plan := compileExecutionPlan("look at my screen", classifyTask("look at my screen", defaultVisualAIConfig()), "azure")
+	task.setPlan(plan, time.Now())
+	snapshot := task.snapshot()
+	if snapshot.Plan == nil || len(snapshot.Plan.Steps) == 0 {
+		t.Fatal("task snapshot omitted the execution plan")
+	}
+	snapshot.Plan.Steps[0].Goal = "mutated snapshot"
+	if task.snapshot().Plan.Steps[0].Goal == "mutated snapshot" {
+		t.Fatal("caller mutation leaked into the task's plan state")
+	}
+}
+
 func TestProviderFailureWritesUsefulSanitizedDiagnostics(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Request-Id", "req-diagnostic-1")
