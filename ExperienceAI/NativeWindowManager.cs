@@ -288,6 +288,12 @@ internal sealed class NativeWindowManager(IWindowBackend? backend = null)
         var budget = timeout ?? DefaultActivationTimeout;
         var hwnd = target.Root.Handle;
 
+        if (_backend.IsForeground(target))
+        {
+            stopwatch.Stop();
+            return new WindowActivationResult(true, stopwatch.ElapsedMilliseconds, target);
+        }
+
         if (_backend.IsMinimized(hwnd))
             _ = _backend.ShowWindow(hwnd, SwRestore);
 

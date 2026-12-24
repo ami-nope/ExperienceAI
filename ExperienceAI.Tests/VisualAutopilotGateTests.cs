@@ -8,6 +8,12 @@ namespace ExperienceAI.Tests;
 public sealed class VisualAutopilotGateTests
 {
     [Fact]
+    public void ForegroundRecoveryUsesBoundedTwoPointFiveSecondDeadline()
+    {
+        Assert.Equal(2500, VisualDesktopController.ForegroundActivationRecoveryTimeoutMs);
+    }
+
+    [Fact]
     public async Task VisualChromeLaunchUsesNativeApplicationResolver()
     {
         var root = Directory.CreateTempSubdirectory("experienceai-visual-chrome-");

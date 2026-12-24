@@ -91,6 +91,53 @@ public sealed class NativeAutomationV3Tests
     }
 
     [Fact]
+    public async Task WindowManagerReturnsImmediatelyWhenTargetIsAlreadyForeground()
+    {
+        var calculator = MakeWindow(0x113, 2113, "Calculator", "Calculator");
+        var backend = new FakeWindowBackend([calculator], new WindowBounds(0, 0, 1920, 1080))
+        {
+            ForegroundHandle = calculator.Root.Handle,
+            AllowForegroundChanges = false
+        };
+        var manager = new NativeWindowManager(backend);
+
+        var result = await manager.ActivateAndVerifyAsync(calculator, TimeSpan.FromSeconds(3));
+
+        Assert.True(result.Focused);
+        Assert.Equal(0, result.ActivationMs);
+        Assert.Equal(0, backend.ForceForegroundCalls);
+    }
+
+    [Fact]
+    public async Task WindowManagerForegroundWaitHonorsCancellationPromptly()
+    {
+        var calculator = MakeWindow(0x114, 2114, "Calculator", "Calculator");
+        var backend = new FakeWindowBackend([calculator], new WindowBounds(0, 0, 1920, 1080));
+        var manager = new NativeWindowManager(backend);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
+        var started = System.Diagnostics.Stopwatch.StartNew();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            manager.WaitForForegroundAsync(calculator, TimeSpan.FromSeconds(3), cancellation.Token));
+
+        Assert.True(started.Elapsed < TimeSpan.FromMilliseconds(500), $"wait took {started.Elapsed}");
+    }
+
+    [Fact]
+    public async Task WindowManagerForegroundWaitReturnsAtItsDeadline()
+    {
+        var calculator = MakeWindow(0x115, 2115, "Calculator", "Calculator");
+        var backend = new FakeWindowBackend([calculator], new WindowBounds(0, 0, 1920, 1080));
+        var manager = new NativeWindowManager(backend);
+        var timeout = TimeSpan.FromMilliseconds(80);
+        var started = System.Diagnostics.Stopwatch.StartNew();
+
+        Assert.False(await manager.WaitForForegroundAsync(calculator, timeout, CancellationToken.None));
+
+        Assert.InRange(started.Elapsed, timeout, TimeSpan.FromMilliseconds(500));
+    }
+
+    [Fact]
     public void WindowManagerMatchesValorantAndUwpPackages()
     {
         var val = MakeWindow(0x301, 3001, "VALORANT-Win64-Shipping", "VALORANT");

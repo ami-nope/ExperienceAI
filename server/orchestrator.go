@@ -462,12 +462,16 @@ func (b *bridge) runTerraVisualLoop(
 	lastFrameHash := ""
 	unchangedFrames := 0
 	var latestScreenshot *visualScreenshotDiagnostic
+	lastScreenshotWindowTitle := ""
+	machine := &visualExecutionMachine{}
+	verificationStartedAt := time.Time{}
 	coordinateAttempts := make(map[string]int)
 	displayW, displayH := 1280, 720
 	taskSpentINR := 0.0
 	toolCalls := 0
 	toolFailure := false
 	pendingCoordinateRecovery := false
+	needsFreshObservation := false
 	maxCalls := b.aiConfig.maxVisualCalls
 	maxReqs := b.aiConfig.maxVisualRequests
 
@@ -481,13 +485,48 @@ func (b *bridge) runTerraVisualLoop(
 		if err := task.waitIfPaused(ctx); err != nil {
 			return run, recordedSteps, err
 		}
+		if needsFreshObservation {
+			machine.transition(visualStateObservation, "", machine.FrameID, "", "fresh target frame", "")
+			previous := latestScreenshot
+			if previous == nil && lastScreenshotWindowTitle != "" {
+				previous = &visualScreenshotDiagnostic{WindowTitle: lastScreenshotWindowTitle}
+			}
+			fresh, image, observeErr := acquireFreshVisualObservation(ctx, task.deviceID, status.TaskID, execute, previous)
+			if observeErr != nil {
+				return run, recordedSteps, fmt.Errorf("post-action observation failed: %w", observeErr)
+			}
+			var frame struct {
+				InlineData struct {
+					MimeType string `json:"mimeType"`
+					Data     string `json:"data"`
+				} `json:"inlineData"`
+			}
+			if len(image.Parts) == 0 || json.Unmarshal(image.Parts[0], &frame) != nil || frame.InlineData.Data == "" {
+				return run, recordedSteps, errors.New("post-action observation returned no image")
+			}
+			latestScreenshot = fresh
+			lastScreenshotWindowTitle = fresh.WindowTitle
+			machine.transition(visualStatePlanning, "", fresh.CaptureID, "observed", "plan from current frame", "")
+			displayW, displayH = fresh.ImageWidth, fresh.ImageHeight
+			imageURL := "data:" + frame.InlineData.MimeType + ";base64," + frame.InlineData.Data
+			input = append(input, map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "input_text", "text": visualObservationInstructions(fresh)},
+				map[string]any{"type": "input_image", "image_url": imageURL},
+			}})
+			needsFreshObservation = false
+		}
 		if providerName == "aicredits" && b.costLedger != nil {
 			if err := b.costLedger.CanSpendVisual(taskSpentINR); err != nil {
 				return run, recordedSteps, err
 			}
 		}
+		if !verificationStartedAt.IsZero() {
+			task.recordPhaseTiming("verification_and_replanning", time.Since(verificationStartedAt).Milliseconds())
+			verificationStartedAt = time.Time{}
+		}
 
 		reqStarted := time.Now()
+		machine.transition(visualStatePlanning, "", machine.FrameID, "", "select one next action", "")
 		res, err := client.createResponse(ctx, instructions, input, prevResponseID, maxGeminiOutputTokens, displayW, displayH)
 		latencyMS := time.Since(reqStarted).Milliseconds()
 		if err != nil {
@@ -573,6 +612,7 @@ func (b *bridge) runTerraVisualLoop(
 				return run, recordedSteps, errors.New("Terra did not return a user-visible summary")
 			}
 			run.reply = reply
+			machine.transition(visualStateComplete, "", machine.FrameID, "completed", "", reply)
 			return run, recordedSteps, nil
 		}
 		if b.visualAICfg.storeResponses && res.ResponseID == "" {
@@ -686,12 +726,36 @@ func (b *bridge) runTerraVisualLoop(
 
 			task.setStatus("running", "Executing "+requested.Command+".", time.Now())
 			gCall := geminiFunctionCall{ID: tc.CallID, Name: requested.Command}
+			if requested.Command == "capture_screen" {
+				machine.transition(visualStateWindowResolution, tc.CallID, captureID, "pending", "resolve selected target", "")
+				machine.transition(visualStateObservation, tc.CallID, captureID, "pending", "current screenshot", "")
+			} else {
+				if requested.Command == "launch_visual_app" || requested.Command == "list_windows" || requested.Action == "focus_window" {
+					machine.transition(visualStateWindowResolution, tc.CallID, captureID, "pending", "resolve selected target", "")
+				}
+				machine.transition(visualStateActionDispatch, tc.CallID, captureID, "pending", requested.Action, "")
+			}
+			executionStarted := time.Now()
 			outcome, image, execErr := executeVisualFunctionCallObserved(ctx, task.deviceID, gCall, requested, latestScreenshot, execute)
+			outcome.durationMS = time.Since(executionStarted).Milliseconds()
+			if requested.Command == "capture_screen" && outcome.action.OK != nil && *outcome.action.OK {
+				if observed, ok := outcome.result["capture_id"].(string); ok {
+					captureID = observed
+				}
+				machine.transition(visualStatePlanning, tc.CallID, captureID, "observed", "plan from current frame", "")
+			} else if outcome.action.OK != nil && *outcome.action.OK {
+				machine.transition(visualStateVerification, tc.CallID, captureID, outcome.action.Outcome, "verify visible state after action", outcome.action.Result)
+			} else {
+				machine.transition(visualStateRecovery, tc.CallID, captureID, outcome.action.Outcome, "recover from tool result", "")
+			}
 			run.actions = append(run.actions, outcome.action)
 			task.addAction(outcome.action, time.Now())
-			if isCoordinatePreDispatchFailure(outcome) {
+			if isRecoverablePointerObservationFailure(outcome) {
 				pendingCoordinateRecovery = true
 				captureID, _ = outcome.result["capture_id"].(string)
+				if outcome.result["error_code"] == "stale_observation" {
+					needsFreshObservation = true
+				}
 				failedCounts[actionSig]++
 				coordinateAttempts[captureID]++
 				outcome.result["recovery_attempt"] = coordinateAttempts[captureID]
@@ -714,12 +778,19 @@ func (b *bridge) runTerraVisualLoop(
 				diagnostic.Provider = providerName
 				diagnostic.TaskID = status.TaskID
 				b.logVisualInference(task, diagnostic)
+			} else if requested.Command == "capture_screen" && outcome.action.OK != nil && *outcome.action.OK {
+				diagnostic := visualToolDiagnostic(client.cfg.model, requested, outcome, screenshotDiagnostic(outcome.result))
+				diagnostic.Provider = providerName
+				diagnostic.TaskID = status.TaskID
+				b.logVisualInference(task, diagnostic)
 			}
 			if visualCommandMutatesDesktop(requested) {
 				latestScreenshot = nil
 			}
 			if isPointerVisualAction(requested.Action) && outcome.action.OK != nil && *outcome.action.OK {
 				pendingCoordinateRecovery = false
+				needsFreshObservation = true
+				verificationStartedAt = time.Now()
 			}
 
 			if execErr != nil {
@@ -793,18 +864,20 @@ func (b *bridge) runTerraVisualLoop(
 				}
 				if json.Unmarshal(image.Parts[0], &imgPart) == nil && imgPart.InlineData.Data != "" {
 					latestScreenshot = screenshotDiagnostic(outcome.result)
+					lastScreenshotWindowTitle = latestScreenshot.WindowTitle
 					sum := sha256.Sum256([]byte(imgPart.InlineData.Data))
 					hash := hex.EncodeToString(sum[:])
-					if hash == lastFrameHash {
+					unchanged := hash == lastFrameHash
+					if unchanged {
 						unchangedFrames++
-						if unchangedFrames >= 2 {
-							outcome.result["note"] = "screenshot unchanged from previous observation"
-						}
+						outcome.result["note"] = "screenshot unchanged from previous observation; existing frame retained"
 					} else {
 						lastFrameHash = hash
 						unchangedFrames = 0
 					}
-					imageDataURL = "data:" + imgPart.InlineData.MimeType + ";base64," + imgPart.InlineData.Data
+					if !unchanged {
+						imageDataURL = "data:" + imgPart.InlineData.MimeType + ";base64," + imgPart.InlineData.Data
+					}
 				}
 			}
 
@@ -827,7 +900,7 @@ func (b *bridge) runTerraVisualLoop(
 			}
 
 			// Stop batch after a fresh screenshot so the model observes the updated frame.
-			if imageDataURL != "" {
+			if imageDataURL != "" || (isPointerVisualAction(requested.Action) && outcome.action.OK != nil && *outcome.action.OK) {
 				break
 			}
 		}

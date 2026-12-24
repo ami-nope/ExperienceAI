@@ -127,12 +127,19 @@ func TestVisualTaskPassesScreenshotToGeminiAndExecutesValidatedAction(t *testing
 				`{"functionCall":{"id":"click-1","name":"click_at","args":{"x":10,"y":20}}}`,
 			))
 		case 3:
+			sawFreshFrame := false
 			for _, content := range payload.Contents {
 				for _, part := range content.Parts {
 					if strings.Contains(string(part), `"inlineData"`) {
-						t.Error("a pre-action screenshot was reused after the desktop changed")
+						sawFreshFrame = true
+					}
+					if strings.Contains(string(part), "Current screenshot observation:") {
+						sawFreshFrame = true
 					}
 				}
+			}
+			if !sawFreshFrame {
+				t.Error("the next inference did not receive a fresh post-click observation")
 			}
 			writeGeminiText(response, "The requested desktop task is complete.")
 		default:
@@ -175,7 +182,7 @@ func TestVisualTaskPassesScreenshotToGeminiAndExecutesValidatedAction(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if providerCalls.Load() != 3 || len(executed) != 2 || len(run.actions) != 2 ||
+	if providerCalls.Load() != 3 || len(executed) != 3 || len(run.actions) != 2 ||
 		run.reply != "The requested desktop task is complete." ||
 		run.actions[0].Outcome != "executed" || run.actions[1].Outcome != "executed" ||
 		len(recorded) != 2 || !strings.Contains(run.model, "gemini") || len(diagnostics) != 3 ||
@@ -459,15 +466,15 @@ func TestLocallyAuthorizedCalculatorCanSelectObserveAndProceed(t *testing.T) {
 	}
 	want := []string{
 		"launch_visual_app", "list_windows", "visual_action",
-		"capture_screen", "visual_action", "capture_screen",
+		"capture_screen", "visual_action", "capture_screen", "capture_screen",
 	}
-	if len(executed) != len(want) || len(run.actions) != len(want) ||
+	if len(executed) != len(want) || len(run.actions) != len(want)-1 ||
 		providerCalls.Load() != 7 || run.reply != "Calculator is visible and ready." {
 		t.Fatalf("Calculator flow did not progress: calls=%d executed=%#v run=%#v",
 			providerCalls.Load(), executed, run)
 	}
 	for index, name := range want {
-		if executed[index].Command != name || run.actions[index].Outcome != "executed" {
+		if executed[index].Command != name || (index < len(run.actions) && run.actions[index].Outcome != "executed") {
 			t.Fatalf("Calculator flow action %d was not confirmed: command=%#v actions=%#v",
 				index, executed[index], run.actions)
 		}
@@ -704,6 +711,35 @@ func TestVisualCoordinateTransformIncludesCropResizeDPIAndMonitorOrigin(t *testi
 	}
 	if !strings.Contains(visualObservationInstructions(screenshot), "image=800 x 400") || !strings.Contains(visualObservationInstructions(screenshot), "capture_id=crop-42") {
 		t.Fatal("model observation omitted explicit screenshot geometry")
+	}
+}
+
+func TestVisualTaskPhaseTimingReportsMedianAndP95PerTask(t *testing.T) {
+	task := &visualTask{phaseSamples: make(map[string][]int64)}
+	for _, duration := range []int64{10, 20, 30, 40, 100} {
+		task.recordPhaseTiming("provider_inference", duration)
+	}
+	status := task.snapshot()
+	timing, ok := status.PhaseTimings["provider_inference"]
+	if !ok || timing.Count != 5 || timing.MedianMS != 30 || timing.P95MS != 100 {
+		t.Fatalf("incorrect per-task phase timing summary: %#v", status.PhaseTimings)
+	}
+}
+
+func TestVisualExecutionStateMachineTracksFrameActionOutcomeAndVerifiedProgress(t *testing.T) {
+	var machine visualExecutionMachine
+	if !machine.transition(visualStateObservation, "", "frame-1", "", "current screenshot", "") ||
+		!machine.transition(visualStatePlanning, "", "frame-1", "observed", "select action", "") ||
+		!machine.transition(visualStateActionDispatch, "action-1", "frame-1", "pending", "display updated", "") ||
+		!machine.transition(visualStateVerification, "action-1", "frame-1", "executed", "display updated", "25 x 48 result shown") {
+		t.Fatalf("valid visual state progression was rejected: %#v", machine)
+	}
+	if machine.ActionID != "action-1" || machine.FrameID != "frame-1" || machine.ExecutionOutcome != "executed" || machine.ExpectedState != "display updated" || machine.VerifiedProgress != "25 x 48 result shown" {
+		t.Fatalf("execution state did not retain action/frame/progress: %#v", machine)
+	}
+	if !machine.transition(visualStateComplete, "", "", "completed", "", "") ||
+		machine.transition(visualStateActionDispatch, "", "", "", "", "") {
+		t.Fatal("terminal state accepted another action")
 	}
 }
 

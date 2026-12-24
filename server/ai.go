@@ -511,9 +511,10 @@ func (e *providerError) Error() string {
 func (e *providerError) Unwrap() error { return e.cause }
 
 type toolOutcome struct {
-	call   geminiFunctionCall
-	action chatAction
-	result map[string]any
+	call       geminiFunctionCall
+	action     chatAction
+	result     map[string]any
+	durationMS int64
 }
 
 type chatRun struct {

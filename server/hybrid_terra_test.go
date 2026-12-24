@@ -665,6 +665,136 @@ func TestInterruptedTerraBatchClosesOutstandingCallsWithoutExecutingThem(t *test
 	}
 }
 
+func TestTerraPointerBatchRefreshesAuthorizedFrameBeforeReplanning(t *testing.T) {
+	var providerCalls atomic.Int32
+	var observedFreshFrame atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Input []json.RawMessage `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		call := providerCalls.Add(1)
+		inputText := string(mustMarshal(request.Input))
+		w.Header().Set("Content-Type", "application/json")
+		switch call {
+		case 1:
+			_, _ = w.Write([]byte(`{"output":[{"type":"function_call","id":"f1","call_id":"observe-1","name":"capture_screen","arguments":"{\"target\":\"window\",\"window_title\":\"Calculator\"}"}]}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"output":[{"type":"function_call","id":"f2","call_id":"click-1","name":"click_at","arguments":"{\"x\":10,\"y\":20}"},{"type":"function_call","id":"f3","call_id":"click-2","name":"click_at","arguments":"{\"x\":30,\"y\":40}"}]}`))
+		case 3:
+			if !strings.Contains(inputText, "capture_id=capture-2") || !strings.Contains(inputText, "input_image") {
+				t.Errorf("replanning omitted fresh frame geometry/image: %s", inputText)
+			}
+			observedFreshFrame.Store(true)
+			_, _ = w.Write([]byte(`{"output":[{"type":"function_call","id":"f4","call_id":"corrected-click","name":"click_at","arguments":"{\"x\":40,\"y\":50}"}]}`))
+		case 4:
+			_, _ = w.Write([]byte(`{"output":[{"type":"message","content":[{"type":"output_text","text":"Calculator is ready."}]}]}`))
+		default:
+			t.Errorf("unexpected provider call %d", call)
+			http.Error(w, "unexpected call", http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	cfg := defaultVisualAIConfig()
+	cfg.provider, cfg.baseURL, cfg.apiKey = "openai_compatible", server.URL, "test-key"
+	cfg.storeResponses, cfg.useComputerTool = false, false
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg, b.terra, b.aiConfig = cfg, newTerraClient(cfg), defaultAIConfig()
+	var captures atomic.Int32
+	var pointerCoordinates []string
+	b.visualExecutor = func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
+		switch requested.Command {
+		case "capture_screen":
+			if requested.Action != "window" || requested.WindowTitle != "Calculator" {
+				t.Errorf("refreshed screenshot escaped the authorized target: %#v", requested)
+			}
+			id := captures.Add(1)
+			image, _ := json.Marshal(visualScreenData{
+				MimeType: "image/jpeg", ImageBase64: "/9j/2Q==", CaptureID: fmt.Sprintf("capture-%d", id),
+				ImageWidth: 800, ImageHeight: 450, OriginalWidth: 800, OriginalHeight: 450,
+				ScreenWidth: 800, ScreenHeight: 450, CropWidth: 800, CropHeight: 450, WindowTitle: "Calculator",
+			})
+			return commandReply{OK: true, Message: "Screenshot captured.", Data: image}, true, nil
+		case "visual_action":
+			if requested.Action != "click" {
+				t.Errorf("unexpected action: %#v", requested)
+			}
+			pointerCoordinates = append(pointerCoordinates, fmt.Sprintf("%d,%d", requested.X, requested.Y))
+			return commandReply{OK: true, Message: "Click completed."}, true, nil
+		default:
+			t.Errorf("unexpected native command: %#v", requested)
+			return commandReply{OK: true, Message: "ok"}, true, nil
+		}
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "fresh-frame-batch", "Use Calculator safely.", time.Now())
+	checkpoint := &taskCheckpoint{CurrentWindow: "Calculator"}
+	run, _, err := b.runTerraVisualLoop(context.Background(), task, checkpoint, b.terra)
+	if err != nil || run.reply != "Calculator is ready." || providerCalls.Load() != 4 || captures.Load() != 3 ||
+		!observedFreshFrame.Load() || strings.Join(pointerCoordinates, ";") != "10,20;40,50" {
+		t.Fatalf("dependent pointer calls were not refreshed and replanned: calls=%d captures=%d coords=%v run=%#v err=%v",
+			providerCalls.Load(), captures.Load(), pointerCoordinates, run, err)
+	}
+}
+
+func TestTerraInvalidCoordinateCanBeCorrectedWithoutDuplicateBlock(t *testing.T) {
+	var providerCalls atomic.Int32
+	var correctionReceived atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Input []json.RawMessage `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		call := providerCalls.Add(1)
+		inputText := string(mustMarshal(request.Input))
+		w.Header().Set("Content-Type", "application/json")
+		switch call {
+		case 1:
+			_, _ = w.Write([]byte(`{"output":[{"type":"function_call","id":"f1","call_id":"observe","name":"capture_screen","arguments":"{\"target\":\"window\",\"window_title\":\"Calculator\"}"}]}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"output":[{"type":"function_call","id":"f2","call_id":"bad-click","name":"click_at","arguments":"{\"x\":900,\"y\":30}"}]}`))
+		case 3:
+			if !strings.Contains(inputText, "invalid_coordinates_pre_dispatch") || !strings.Contains(inputText, "capture-1") || !strings.Contains(inputText, "image_width") {
+				t.Errorf("coordinate rejection omitted current screenshot context: %s", inputText)
+			}
+			correctionReceived.Store(true)
+			_, _ = w.Write([]byte(`{"output":[{"type":"function_call","id":"f3","call_id":"corrected-click","name":"click_at","arguments":"{\"x\":400,\"y\":30}"}]}`))
+		case 4:
+			_, _ = w.Write([]byte(`{"output":[{"type":"message","content":[{"type":"output_text","text":"Corrected click completed."}]}]}`))
+		default:
+			t.Errorf("unexpected provider call %d", call)
+			http.Error(w, "unexpected call", http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+	cfg := defaultVisualAIConfig()
+	cfg.provider, cfg.baseURL, cfg.apiKey = "openai_compatible", server.URL, "test-key"
+	cfg.storeResponses, cfg.useComputerTool = false, false
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg, b.terra, b.aiConfig = cfg, newTerraClient(cfg), defaultAIConfig()
+	var clicks atomic.Int32
+	b.visualExecutor = func(_ context.Context, _ string, requested command) (commandReply, bool, error) {
+		if requested.Command == "capture_screen" {
+			image, _ := json.Marshal(visualScreenData{MimeType: "image/jpeg", ImageBase64: "/9j/2Q==", CaptureID: "capture-1", ImageWidth: 800, ImageHeight: 450, ScreenWidth: 800, ScreenHeight: 450, CropWidth: 800, CropHeight: 450, WindowTitle: "Calculator"})
+			return commandReply{OK: true, Message: "Screenshot captured.", Data: image}, true, nil
+		}
+		if requested.Command == "visual_action" && requested.Action == "click" {
+			clicks.Add(1)
+			if requested.X != 400 || requested.Y != 30 {
+				t.Errorf("out-of-bounds prediction reached Windows: %#v", requested)
+			}
+			return commandReply{OK: true, Message: "Corrected click completed."}, true, nil
+		}
+		t.Errorf("unexpected command: %#v", requested)
+		return commandReply{OK: false}, true, nil
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "corrected-frame-action", "Click Calculator.", time.Now())
+	run, _, err := b.runTerraVisualLoop(context.Background(), task, &taskCheckpoint{CurrentWindow: "Calculator"}, b.terra)
+	if err != nil || run.reply != "Corrected click completed." || !correctionReceived.Load() || clicks.Load() != 1 || providerCalls.Load() != 4 {
+		t.Fatalf("corrected click was blocked or bad click dispatched: calls=%d clicks=%d run=%#v err=%v", providerCalls.Load(), clicks.Load(), run, err)
+	}
+}
+
 func validateStatelessToolTranscript(items []json.RawMessage) error {
 	calls := make(map[string]int)
 	outputs := make(map[string]int)

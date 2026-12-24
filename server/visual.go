@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -59,25 +60,85 @@ type visualTaskAction struct {
 }
 
 type visualTaskStatus struct {
-	TaskID            string             `json:"task_id"`
-	Status            string             `json:"status"`
-	Provider          string             `json:"provider,omitempty"`
-	Objective         string             `json:"objective"`
-	Progress          string             `json:"progress"`
-	Reply             string             `json:"reply,omitempty"`
-	Error             string             `json:"error,omitempty"`
-	TerminationReason string             `json:"termination_reason,omitempty"`
-	EstimatedCostINR  float64            `json:"estimated_cost_inr,omitempty"`
-	ElapsedMS         int64              `json:"elapsed_ms"`
-	TaskKind          string             `json:"task_kind,omitempty"`
-	WorkflowID        string             `json:"workflow_id,omitempty"`
-	Checkpoint        *taskCheckpoint    `json:"checkpoint,omitempty"`
-	Actions           []visualTaskAction `json:"actions"`
-	CreatedAt         time.Time          `json:"created_at"`
-	UpdatedAt         time.Time          `json:"updated_at"`
-	FinishedAt        *time.Time         `json:"finished_at,omitempty"`
-	Model             string             `json:"model,omitempty"`
-	TokenUsage        tokenUsage         `json:"token_usage,omitempty"`
+	TaskID            string                       `json:"task_id"`
+	Status            string                       `json:"status"`
+	Provider          string                       `json:"provider,omitempty"`
+	Objective         string                       `json:"objective"`
+	Progress          string                       `json:"progress"`
+	Reply             string                       `json:"reply,omitempty"`
+	Error             string                       `json:"error,omitempty"`
+	TerminationReason string                       `json:"termination_reason,omitempty"`
+	EstimatedCostINR  float64                      `json:"estimated_cost_inr,omitempty"`
+	ElapsedMS         int64                        `json:"elapsed_ms"`
+	TaskKind          string                       `json:"task_kind,omitempty"`
+	WorkflowID        string                       `json:"workflow_id,omitempty"`
+	Checkpoint        *taskCheckpoint              `json:"checkpoint,omitempty"`
+	Actions           []visualTaskAction           `json:"actions"`
+	CreatedAt         time.Time                    `json:"created_at"`
+	UpdatedAt         time.Time                    `json:"updated_at"`
+	FinishedAt        *time.Time                   `json:"finished_at,omitempty"`
+	Model             string                       `json:"model,omitempty"`
+	TokenUsage        tokenUsage                   `json:"token_usage,omitempty"`
+	PhaseTimings      map[string]visualPhaseTiming `json:"phase_timings,omitempty"`
+}
+
+type visualPhaseTiming struct {
+	Count    int   `json:"count"`
+	MedianMS int64 `json:"median_ms"`
+	P95MS    int64 `json:"p95_ms"`
+}
+
+type visualExecutionState string
+
+const (
+	visualStateWindowResolution visualExecutionState = "window_resolution"
+	visualStateObservation      visualExecutionState = "observation"
+	visualStatePlanning         visualExecutionState = "planning"
+	visualStateActionDispatch   visualExecutionState = "action_dispatch"
+	visualStateVerification     visualExecutionState = "verification"
+	visualStateRecovery         visualExecutionState = "recovery"
+	visualStateComplete         visualExecutionState = "complete"
+)
+
+type visualExecutionMachine struct {
+	State            visualExecutionState
+	ActionID         string
+	FrameID          string
+	ExecutionOutcome string
+	ExpectedState    string
+	VerifiedProgress string
+}
+
+func (machine *visualExecutionMachine) transition(next visualExecutionState, actionID, frameID, outcome, expected, verified string) bool {
+	allowed := map[visualExecutionState]map[visualExecutionState]bool{
+		"":                          {visualStateWindowResolution: true, visualStateObservation: true, visualStatePlanning: true},
+		visualStateWindowResolution: {visualStateObservation: true, visualStateActionDispatch: true, visualStatePlanning: true, visualStateRecovery: true},
+		visualStateObservation:      {visualStateWindowResolution: true, visualStatePlanning: true, visualStateActionDispatch: true, visualStateRecovery: true},
+		visualStatePlanning:         {visualStateWindowResolution: true, visualStateObservation: true, visualStateActionDispatch: true, visualStateComplete: true, visualStateRecovery: true},
+		visualStateActionDispatch:   {visualStateVerification: true, visualStateRecovery: true, visualStateObservation: true},
+		visualStateVerification:     {visualStateWindowResolution: true, visualStateObservation: true, visualStatePlanning: true, visualStateActionDispatch: true, visualStateRecovery: true, visualStateComplete: true},
+		visualStateRecovery:         {visualStateWindowResolution: true, visualStateObservation: true, visualStatePlanning: true, visualStateActionDispatch: true, visualStateComplete: true},
+	}
+	if !allowed[machine.State][next] {
+		return false
+	}
+	machine.State = next
+	if actionID != "" {
+		machine.ActionID = actionID
+	}
+	if frameID != "" {
+		machine.FrameID = frameID
+	}
+	if outcome != "" {
+		machine.ExecutionOutcome = outcome
+	}
+	if expected != "" {
+		machine.ExpectedState = expected
+	}
+	if verified != "" {
+		machine.VerifiedProgress = verified
+	}
+	return true
 }
 
 type visualTask struct {
@@ -93,6 +154,7 @@ type visualTask struct {
 	paused         bool
 	resumeCh       chan struct{}
 	expiresAt      time.Time
+	phaseSamples   map[string][]int64
 }
 
 type visualTaskManager struct {
@@ -144,12 +206,13 @@ func (m *visualTaskManager) create(caller, deviceID, requestID, objective string
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), m.taskTimeout)
 	task := &visualTask{
-		caller:      caller,
-		deviceID:    deviceID,
-		requestKey:  key,
-		fingerprint: fingerprint,
-		ctx:         ctx,
-		cancel:      cancel,
+		caller:       caller,
+		deviceID:     deviceID,
+		requestKey:   key,
+		fingerprint:  fingerprint,
+		ctx:          ctx,
+		cancel:       cancel,
+		phaseSamples: make(map[string][]int64),
 		status: visualTaskStatus{
 			TaskID: id, Status: "queued", Objective: objective, Progress: "Queued.",
 			Actions: []visualTaskAction{}, CreatedAt: now, UpdatedAt: now,
@@ -283,6 +346,12 @@ func (task *visualTask) snapshot() visualTaskStatus {
 		status.ElapsedMS = time.Since(status.CreatedAt).Milliseconds()
 	}
 	status.Actions = append([]visualTaskAction(nil), task.status.Actions...)
+	if task.status.PhaseTimings != nil {
+		status.PhaseTimings = make(map[string]visualPhaseTiming, len(task.status.PhaseTimings))
+		for name, timing := range task.status.PhaseTimings {
+			status.PhaseTimings[name] = timing
+		}
+	}
 	if task.status.Checkpoint != nil {
 		cp := *task.status.Checkpoint
 		cp.CompletedSteps = append([]string(nil), task.status.Checkpoint.CompletedSteps...)
@@ -291,6 +360,36 @@ func (task *visualTask) snapshot() visualTaskStatus {
 		status.Checkpoint = &cp
 	}
 	return status
+}
+
+func (task *visualTask) recordPhaseTiming(phase string, durationMS int64) {
+	if phase == "" || durationMS < 0 {
+		return
+	}
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	samples := task.phaseSamples[phase]
+	if len(samples) >= 512 {
+		samples = append(samples[:0], samples[1:]...)
+	}
+	samples = append(samples, durationMS)
+	task.phaseSamples[phase] = samples
+	sorted := append([]int64(nil), samples...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	median := sorted[len(sorted)/2]
+	if len(sorted)%2 == 0 {
+		median = (sorted[len(sorted)/2-1] + sorted[len(sorted)/2]) / 2
+	}
+	p95Index := int(math.Ceil(float64(len(sorted))*.95)) - 1
+	task.status.PhaseTimings = ensurePhaseTimings(task.status.PhaseTimings)
+	task.status.PhaseTimings[phase] = visualPhaseTiming{Count: len(sorted), MedianMS: median, P95MS: sorted[p95Index]}
+}
+
+func ensurePhaseTimings(values map[string]visualPhaseTiming) map[string]visualPhaseTiming {
+	if values == nil {
+		return make(map[string]visualPhaseTiming)
+	}
+	return values
 }
 
 func (task *visualTask) setProvider(provider string, now time.Time) {
@@ -703,6 +802,12 @@ func sanitizeVisualTaskFailure(cause error) string {
 }
 
 func (b *bridge) logVisualInference(task *visualTask, diagnostic visualInferenceDiagnostic) {
+	if diagnostic.LatencyMS > 0 && diagnostic.ToolName == "" {
+		task.recordPhaseTiming("provider_inference", diagnostic.LatencyMS)
+	}
+	for phase, duration := range diagnostic.PhaseDurationsMS {
+		task.recordPhaseTiming(phase, duration)
+	}
 	if b.logger == nil {
 		return
 	}
@@ -784,29 +889,34 @@ type visualWindowSummary struct {
 }
 
 type visualScreenshotDiagnostic struct {
-	CaptureID      string
-	ImageWidth     int
-	ImageHeight    int
-	ImageBytes     int
-	OriginalWidth  int
-	OriginalHeight int
-	CropLeft       int
-	CropTop        int
-	CropWidth      int
-	CropHeight     int
-	ResizeScaleX   float64
-	ResizeScaleY   float64
-	DpiX           int
-	DpiY           int
-	ScreenLeft     int
-	ScreenTop      int
-	ScreenWidth    int
-	ScreenHeight   int
-	WindowLeft     int
-	WindowTop      int
-	WindowWidth    int
-	WindowHeight   int
-	Monitors       []visualMonitorGeometry
+	CaptureID               string
+	ImageWidth              int
+	ImageHeight             int
+	ImageBytes              int
+	OriginalWidth           int
+	OriginalHeight          int
+	CropLeft                int
+	CropTop                 int
+	CropWidth               int
+	CropHeight              int
+	ResizeScaleX            float64
+	ResizeScaleY            float64
+	DpiX                    int
+	DpiY                    int
+	ScreenLeft              int
+	ScreenTop               int
+	ScreenWidth             int
+	ScreenHeight            int
+	WindowLeft              int
+	WindowTop               int
+	WindowWidth             int
+	WindowHeight            int
+	WindowTitle             string
+	CaptureDurationMS       int64
+	ImageEncodingDurationMS int64
+	WindowResolutionMS      int64
+	WindowActivationMS      int64
+	Monitors                []visualMonitorGeometry
 }
 
 type visualMonitorGeometry struct {
@@ -856,6 +966,7 @@ type visualInferenceDiagnostic struct {
 	Provider                 string                      `json:"provider,omitempty"`
 	Model                    string                      `json:"model"`
 	LatencyMS                int64                       `json:"latency_ms"`
+	PhaseDurationsMS         map[string]int64            `json:"phase_durations_ms,omitempty"`
 	InputTokens              int                         `json:"input_tokens"`
 	EstimatedInputTokens     int                         `json:"estimated_input_tokens"`
 	OutputTokens             int                         `json:"output_tokens"`
@@ -1084,16 +1195,46 @@ func (c *geminiClient) runVisualTask(
 	}
 	var latestScreenshot *visualScreenshotDiagnostic
 	var latestScreenshotPart json.RawMessage
+	lastScreenshotWindowTitle := ""
+	machine := &visualExecutionMachine{}
+	verificationStartedAt := time.Time{}
+	screenshotTimingPending := false
+	needsFreshObservation := false
 	var latestAccessibleElements []visualAccessibleElement
 	coordinateAttempts := make(map[string]int)
 	pendingCoordinateRecovery := false
 	hasAccessibleElementScan := false
 
 	for generation := 0; generation < maxRequests; generation++ {
+		if needsFreshObservation {
+			machine.transition(visualStateObservation, "", machine.FrameID, "", "fresh target frame", "")
+			previous := latestScreenshot
+			if previous == nil && lastScreenshotWindowTitle != "" {
+				previous = &visualScreenshotDiagnostic{WindowTitle: lastScreenshotWindowTitle}
+			}
+			fresh, image, observeErr := acquireFreshVisualObservation(ctx, deviceID, taskID, execute, previous)
+			if observeErr != nil {
+				return run, fmt.Errorf("post-action observation failed: %w", observeErr)
+			}
+			if screenshots >= maxVisualScreenshots {
+				return run, errors.New("visual screenshot limit reached")
+			}
+			screenshots++
+			latestScreenshot = fresh
+			lastScreenshotWindowTitle = fresh.WindowTitle
+			screenshotTimingPending = true
+			machine.transition(visualStatePlanning, "", fresh.CaptureID, "observed", "plan from current frame", "")
+			latestScreenshotPart = image.Parts[0]
+			geometry, _ := json.Marshal(map[string]string{"text": visualObservationInstructions(fresh)})
+			contents = append(contents, geminiContent{Role: "user", Parts: []json.RawMessage{geometry, latestScreenshotPart}})
+			needsFreshObservation = false
+		}
 		useTools := toolCalls < maxCalls
 		attachedScreenshots := 0
 		requestDiagnostics := make([]visualInferenceDiagnostic, 0, 3)
+		contextConstructionMS := int64(0)
 		beforeRequest := func(string) (int, error) {
+			contextStarted := time.Now()
 			estimatedTokens, attached, estimateErr := estimateVisualInputTokens(
 				contents, visualSystemInstruction, visualTools, latestScreenshot,
 			)
@@ -1104,9 +1245,22 @@ func (c *geminiClient) runVisualTask(
 				return 0, reserveErr
 			}
 			attachedScreenshots = attached
+			contextConstructionMS = time.Since(contextStarted).Milliseconds()
 			return estimatedTokens, nil
 		}
 		observeRequest := func(diagnostic visualInferenceDiagnostic) {
+			diagnostic.PhaseDurationsMS = map[string]int64{"context_construction": contextConstructionMS}
+			if screenshotTimingPending && latestScreenshot != nil {
+				diagnostic.PhaseDurationsMS["screenshot_capture"] = latestScreenshot.CaptureDurationMS
+				diagnostic.PhaseDurationsMS["image_encoding"] = latestScreenshot.ImageEncodingDurationMS
+				diagnostic.PhaseDurationsMS["window_resolution"] = latestScreenshot.WindowResolutionMS
+				diagnostic.PhaseDurationsMS["window_activation"] = latestScreenshot.WindowActivationMS
+				screenshotTimingPending = false
+			}
+			if !verificationStartedAt.IsZero() {
+				diagnostic.PhaseDurationsMS["verification_and_replanning"] = time.Since(verificationStartedAt).Milliseconds()
+				verificationStartedAt = time.Time{}
+			}
 			budget.reconcile(diagnostic.EstimatedInputTokens, tokenUsage{
 				PromptTokens: diagnostic.InputTokens, CandidateTokens: diagnostic.OutputTokens,
 				ThoughtsTokens: diagnostic.ThoughtsTokens, TotalTokens: diagnostic.TotalTokens,
@@ -1119,6 +1273,7 @@ func (c *geminiClient) runVisualTask(
 			}
 			requestDiagnostics = append(requestDiagnostics, diagnostic)
 		}
+		machine.transition(visualStatePlanning, "", machine.FrameID, "", "select one next action", "")
 		providerResponse, usedModel, _, err := c.generateWithToolSetMeasuredLimit(
 			ctx, activeModel, contents, useTools, visualSystemInstruction, visualTools, maxGeminiOutputTokens,
 			beforeRequest, observeRequest,
@@ -1154,6 +1309,7 @@ func (c *geminiClient) runVisualTask(
 			if strings.TrimSpace(run.reply) == "" {
 				return run, errors.New("Gemini did not return a user-visible task summary")
 			}
+			machine.transition(visualStateComplete, "", machine.FrameID, "completed", "", run.reply)
 			return run, nil
 		}
 
@@ -1178,6 +1334,19 @@ func (c *geminiClient) runVisualTask(
 				if err != nil {
 					outcome = rejectedToolOutcome(call, "invalid_visual_tool_call", err.Error())
 				} else {
+					captureID := ""
+					if latestScreenshot != nil {
+						captureID = latestScreenshot.CaptureID
+					}
+					if requested.Command == "capture_screen" {
+						machine.transition(visualStateWindowResolution, call.ID, captureID, "pending", "resolve selected target", "")
+						machine.transition(visualStateObservation, call.ID, captureID, "pending", "current screenshot", "")
+					} else {
+						if requested.Command == "launch_visual_app" || requested.Command == "list_windows" || requested.Action == "focus_window" {
+							machine.transition(visualStateWindowResolution, call.ID, captureID, "pending", "resolve selected target", "")
+						}
+						machine.transition(visualStateActionDispatch, call.ID, captureID, "pending", requested.Action, "")
+					}
 					if previous, duplicate := seen[call.ID]; call.ID != "" && duplicate &&
 						visualCommandMutatesDesktop(requested) {
 						if sameFunctionCall(previous.call, call) {
@@ -1193,10 +1362,25 @@ func (c *geminiClient) runVisualTask(
 						if progress != nil {
 							progress(requested.Command)
 						}
+						executionStarted := time.Now()
 						outcome, image, err = executeVisualFunctionCallObserved(ctx, deviceID, call, requested, latestScreenshot, execute)
-						if isCoordinatePreDispatchFailure(outcome) {
+						outcome.durationMS = time.Since(executionStarted).Milliseconds()
+						if requested.Command == "capture_screen" && outcome.action.OK != nil && *outcome.action.OK {
+							if observed, ok := outcome.result["capture_id"].(string); ok {
+								captureID = observed
+							}
+							machine.transition(visualStatePlanning, call.ID, captureID, "observed", "plan from current frame", "")
+						} else if outcome.action.OK != nil && *outcome.action.OK {
+							machine.transition(visualStateVerification, call.ID, captureID, outcome.action.Outcome, "verify visible state after action", outcome.action.Result)
+						} else {
+							machine.transition(visualStateRecovery, call.ID, captureID, outcome.action.Outcome, "recover from tool result", "")
+						}
+						if isPointerVisualAction(requested.Action) && isRecoverablePointerObservationFailure(outcome) {
 							pendingCoordinateRecovery = true
 							captureID, _ := outcome.result["capture_id"].(string)
+							if outcome.result["error_code"] == "stale_observation" {
+								needsFreshObservation = true
+							}
 							coordinateAttempts[captureID]++
 							outcome.result["recovery_attempt"] = coordinateAttempts[captureID]
 							if coordinateAttempts[captureID] > 3 {
@@ -1206,10 +1390,14 @@ func (c *geminiClient) runVisualTask(
 						}
 						if isPointerVisualAction(requested.Action) && outcome.action.OK != nil && *outcome.action.OK {
 							pendingCoordinateRecovery = false
+							needsFreshObservation = true
+							verificationStartedAt = time.Now()
 						}
 						if image != nil && len(image.Parts) > 0 {
 							latestScreenshotPart = image.Parts[0]
 							latestScreenshot = screenshotDiagnostic(outcome.result)
+							lastScreenshotWindowTitle = latestScreenshot.WindowTitle
+							screenshotTimingPending = true
 							screenshotForTool = latestScreenshot
 							latestAccessibleElements = nil
 							hasAccessibleElementScan = false
@@ -1235,7 +1423,7 @@ func (c *geminiClient) runVisualTask(
 							hasAccessibleElementScan = false
 							includeCachedUIA = false
 						}
-						if image == nil && visualCommandMutatesDesktop(requested) && !isCoordinatePreDispatchFailure(outcome) {
+						if image == nil && visualCommandMutatesDesktop(requested) && !isRecoverablePointerObservationFailure(outcome) {
 							latestScreenshot = nil
 							latestScreenshotPart = nil
 							latestAccessibleElements = nil
@@ -1400,6 +1588,11 @@ func isCoordinatePreDispatchFailure(outcome toolOutcome) bool {
 	return code == "invalid_coordinates_pre_dispatch"
 }
 
+func isRecoverablePointerObservationFailure(outcome toolOutcome) bool {
+	code, _ := outcome.result["error_code"].(string)
+	return code == "invalid_coordinates_pre_dispatch" || code == "stale_observation"
+}
+
 func isRecoverableStaleObservation(outcome toolOutcome) bool {
 	reason, _ := outcome.result["error_code"].(string)
 	return reason == "stale_observation" || reason == "target_window_changed"
@@ -1428,29 +1621,34 @@ func screenshotDiagnostic(result map[string]any) *visualScreenshotDiagnostic {
 		return nil
 	}
 	return &visualScreenshotDiagnostic{
-		CaptureID:      stringResult(result["capture_id"]),
-		ImageWidth:     numericResult(result["image_width"]),
-		ImageHeight:    numericResult(result["image_height"]),
-		ImageBytes:     numericResult(result["image_bytes"]),
-		OriginalWidth:  numericResult(result["original_width"]),
-		OriginalHeight: numericResult(result["original_height"]),
-		CropLeft:       numericResult(result["crop_left"]),
-		CropTop:        numericResult(result["crop_top"]),
-		CropWidth:      firstPositive(numericResult(result["crop_width"]), numericResult(result["screen_width"])),
-		CropHeight:     firstPositive(numericResult(result["crop_height"]), numericResult(result["screen_height"])),
-		ResizeScaleX:   floatResult(result["resize_scale_x"]),
-		ResizeScaleY:   floatResult(result["resize_scale_y"]),
-		DpiX:           firstPositive(numericResult(result["dpi_x"]), 96),
-		DpiY:           firstPositive(numericResult(result["dpi_y"]), 96),
-		ScreenLeft:     numericResult(result["screen_left"]),
-		ScreenTop:      numericResult(result["screen_top"]),
-		ScreenWidth:    numericResult(result["screen_width"]),
-		ScreenHeight:   numericResult(result["screen_height"]),
-		WindowLeft:     numericResult(result["window_left"]),
-		WindowTop:      numericResult(result["window_top"]),
-		WindowWidth:    numericResult(result["window_width"]),
-		WindowHeight:   numericResult(result["window_height"]),
-		Monitors:       monitorResult(result["monitors"]),
+		CaptureID:               stringResult(result["capture_id"]),
+		ImageWidth:              numericResult(result["image_width"]),
+		ImageHeight:             numericResult(result["image_height"]),
+		ImageBytes:              numericResult(result["image_bytes"]),
+		OriginalWidth:           numericResult(result["original_width"]),
+		OriginalHeight:          numericResult(result["original_height"]),
+		CropLeft:                numericResult(result["crop_left"]),
+		CropTop:                 numericResult(result["crop_top"]),
+		CropWidth:               firstPositive(numericResult(result["crop_width"]), numericResult(result["screen_width"])),
+		CropHeight:              firstPositive(numericResult(result["crop_height"]), numericResult(result["screen_height"])),
+		ResizeScaleX:            floatResult(result["resize_scale_x"]),
+		ResizeScaleY:            floatResult(result["resize_scale_y"]),
+		DpiX:                    firstPositive(numericResult(result["dpi_x"]), 96),
+		DpiY:                    firstPositive(numericResult(result["dpi_y"]), 96),
+		ScreenLeft:              numericResult(result["screen_left"]),
+		ScreenTop:               numericResult(result["screen_top"]),
+		ScreenWidth:             numericResult(result["screen_width"]),
+		ScreenHeight:            numericResult(result["screen_height"]),
+		WindowLeft:              numericResult(result["window_left"]),
+		WindowTop:               numericResult(result["window_top"]),
+		WindowWidth:             numericResult(result["window_width"]),
+		WindowHeight:            numericResult(result["window_height"]),
+		WindowTitle:             stringResult(result["window_title"]),
+		CaptureDurationMS:       int64(numericResult(result["capture_duration_ms"])),
+		ImageEncodingDurationMS: int64(numericResult(result["image_encoding_duration_ms"])),
+		WindowResolutionMS:      int64(numericResult(result["window_resolution_ms"])),
+		WindowActivationMS:      int64(numericResult(result["window_activation_ms"])),
+		Monitors:                monitorResult(result["monitors"]),
 	}
 }
 
@@ -1545,6 +1743,14 @@ func visualToolDiagnostic(
 		diagnostic.ScreenshotWidth = screenshot.ImageWidth
 		diagnostic.ScreenshotHeight = screenshot.ImageHeight
 		diagnostic.ScreenshotBytes = screenshot.ImageBytes
+		if requested.Command == "capture_screen" {
+			diagnostic.PhaseDurationsMS = map[string]int64{
+				"screenshot_capture": screenshot.CaptureDurationMS,
+				"image_encoding":     screenshot.ImageEncodingDurationMS,
+				"window_resolution":  screenshot.WindowResolutionMS,
+				"window_activation":  screenshot.WindowActivationMS,
+			}
+		}
 		diagnostic.CoordinateTransformation = visualCoordinateTransform(requested, screenshot)
 		if diagnostic.CoordinateTransformation != nil {
 			diagnostic.CoordinateTransformation.ValidationOutcome = outcome.action.Outcome
@@ -1555,6 +1761,18 @@ func visualToolDiagnostic(
 				diagnostic.CoordinateTransformation.RecoveryAttempt = attempt
 			}
 		}
+	}
+	if outcome.durationMS > 0 {
+		phase := "ui_automation_execution"
+		if isPointerVisualAction(requested.Action) {
+			phase = "physical_pointer_execution"
+		} else if requested.Command == "capture_screen" {
+			phase = "screenshot_transport_and_validation"
+		}
+		if diagnostic.PhaseDurationsMS == nil {
+			diagnostic.PhaseDurationsMS = make(map[string]int64)
+		}
+		diagnostic.PhaseDurationsMS[phase] = outcome.durationMS
 	}
 	return diagnostic
 }
@@ -2041,30 +2259,35 @@ func requiredIntArg(args map[string]json.RawMessage, key string) (int, error) {
 }
 
 type visualScreenData struct {
-	MimeType       string                  `json:"mimeType"`
-	ImageBase64    string                  `json:"imageBase64"`
-	CaptureID      string                  `json:"captureId"`
-	ImageWidth     int                     `json:"imageWidth"`
-	ImageHeight    int                     `json:"imageHeight"`
-	OriginalWidth  int                     `json:"originalWidth"`
-	OriginalHeight int                     `json:"originalHeight"`
-	CropLeft       int                     `json:"cropLeft"`
-	CropTop        int                     `json:"cropTop"`
-	CropWidth      int                     `json:"cropWidth"`
-	CropHeight     int                     `json:"cropHeight"`
-	ResizeScaleX   float64                 `json:"resizeScaleX"`
-	ResizeScaleY   float64                 `json:"resizeScaleY"`
-	DpiX           int                     `json:"dpiX"`
-	DpiY           int                     `json:"dpiY"`
-	ScreenLeft     int                     `json:"screenLeft"`
-	ScreenTop      int                     `json:"screenTop"`
-	ScreenWidth    int                     `json:"screenWidth"`
-	ScreenHeight   int                     `json:"screenHeight"`
-	WindowLeft     int                     `json:"windowLeft"`
-	WindowTop      int                     `json:"windowTop"`
-	WindowWidth    int                     `json:"windowWidth"`
-	WindowHeight   int                     `json:"windowHeight"`
-	Monitors       []visualMonitorGeometry `json:"monitors"`
+	MimeType                string                  `json:"mimeType"`
+	ImageBase64             string                  `json:"imageBase64"`
+	CaptureID               string                  `json:"captureId"`
+	ImageWidth              int                     `json:"imageWidth"`
+	ImageHeight             int                     `json:"imageHeight"`
+	OriginalWidth           int                     `json:"originalWidth"`
+	OriginalHeight          int                     `json:"originalHeight"`
+	CropLeft                int                     `json:"cropLeft"`
+	CropTop                 int                     `json:"cropTop"`
+	CropWidth               int                     `json:"cropWidth"`
+	CropHeight              int                     `json:"cropHeight"`
+	ResizeScaleX            float64                 `json:"resizeScaleX"`
+	ResizeScaleY            float64                 `json:"resizeScaleY"`
+	DpiX                    int                     `json:"dpiX"`
+	DpiY                    int                     `json:"dpiY"`
+	ScreenLeft              int                     `json:"screenLeft"`
+	ScreenTop               int                     `json:"screenTop"`
+	ScreenWidth             int                     `json:"screenWidth"`
+	ScreenHeight            int                     `json:"screenHeight"`
+	WindowLeft              int                     `json:"windowLeft"`
+	WindowTop               int                     `json:"windowTop"`
+	WindowWidth             int                     `json:"windowWidth"`
+	WindowHeight            int                     `json:"windowHeight"`
+	WindowTitle             string                  `json:"windowTitle"`
+	CaptureDurationMS       int64                   `json:"captureDurationMs"`
+	ImageEncodingDurationMS int64                   `json:"imageEncodingDurationMs"`
+	WindowResolutionMS      int64                   `json:"windowResolutionMs"`
+	WindowActivationMS      int64                   `json:"windowActivationMs"`
+	Monitors                []visualMonitorGeometry `json:"monitors"`
 }
 
 func compactWindowSummaries(data json.RawMessage) []visualWindowSummary {
@@ -2298,6 +2521,11 @@ func executeVisualFunctionCall(
 	outcome.result["window_top"] = data.WindowTop
 	outcome.result["window_width"] = data.WindowWidth
 	outcome.result["window_height"] = data.WindowHeight
+	outcome.result["window_title"] = firstNonEmpty(data.WindowTitle, requested.WindowTitle)
+	outcome.result["capture_duration_ms"] = data.CaptureDurationMS
+	outcome.result["image_encoding_duration_ms"] = data.ImageEncodingDurationMS
+	outcome.result["window_resolution_ms"] = data.WindowResolutionMS
+	outcome.result["window_activation_ms"] = data.WindowActivationMS
 	outcome.result["monitors"] = data.Monitors
 	imagePart, err := json.Marshal(map[string]any{
 		"inlineData": map[string]string{"mimeType": data.MimeType, "data": data.ImageBase64},
@@ -2362,8 +2590,38 @@ func addVisualScreenshotMetadata(result map[string]any, screenshot *visualScreen
 	result["window_top"] = screenshot.WindowTop
 	result["window_width"] = screenshot.WindowWidth
 	result["window_height"] = screenshot.WindowHeight
+	result["window_title"] = screenshot.WindowTitle
+	result["capture_duration_ms"] = screenshot.CaptureDurationMS
+	result["image_encoding_duration_ms"] = screenshot.ImageEncodingDurationMS
+	result["window_resolution_ms"] = screenshot.WindowResolutionMS
+	result["window_activation_ms"] = screenshot.WindowActivationMS
 	result["monitors"] = screenshot.Monitors
 	result["screenshot"] = screenshot
+}
+
+func acquireFreshVisualObservation(
+	ctx context.Context,
+	deviceID, taskID string,
+	execute visualCommandExecutor,
+	previous *visualScreenshotDiagnostic,
+) (*visualScreenshotDiagnostic, *geminiContent, error) {
+	requested := command{Command: "capture_screen", TaskID: taskID, Action: "desktop"}
+	args := map[string]json.RawMessage{"target": json.RawMessage(`"desktop"`)}
+	if previous != nil && strings.TrimSpace(previous.WindowTitle) != "" {
+		requested.Action = "window"
+		requested.WindowTitle = previous.WindowTitle
+		args["target"] = json.RawMessage(`"window"`)
+		args["window_title"], _ = json.Marshal(previous.WindowTitle)
+	}
+	call := geminiFunctionCall{ID: "local_observation", Name: "capture_screen", Args: args}
+	outcome, image, err := executeVisualFunctionCall(ctx, deviceID, call, requested, execute)
+	if err != nil {
+		return nil, nil, err
+	}
+	if outcome.action.OK == nil || !*outcome.action.OK || image == nil || len(image.Parts) == 0 {
+		return nil, nil, fmt.Errorf("fresh screenshot could not be acquired: %s", truncateUTF8(outcome.action.Result, 180))
+	}
+	return screenshotDiagnostic(outcome.result), image, nil
 }
 
 func isPointerVisualAction(action string) bool {
