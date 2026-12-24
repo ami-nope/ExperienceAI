@@ -128,9 +128,9 @@ func isDataQueryIntent(call geminiFunctionCall) bool {
 	case "bluetooth_action":
 		return op == "status" || op == "list" || op == "device_status"
 	case "browser_dom_action":
-		return op == "read_visible_text" || op == "read_headings" || op == "read_article" ||
+		return op == "read_visible_text" || op == "read_title" || op == "read_headings" || op == "read_article" ||
 			op == "find_section" || op == "list_tabs" || op == "read_tables" || op == "read_links" ||
-			op == "find_elements"
+			op == "find_elements" || op == "check_playback"
 	default:
 		return false
 	}

@@ -468,17 +468,21 @@ func TestAsyncTaskSurvivesSiriHTTPRequestCancellationAndReturnsTaskID(t *testing
 	b.visualAICfg = vCfg
 	b.terra = newTerraClient(vCfg)
 	b.costLedger = newCostLedger("", vCfg)
+	var visualStartCalled atomic.Bool
 	b.visualExecutor = func(ctx context.Context, _ string, cmd command) (commandReply, bool, error) {
 		if cmd.Command == "visual_task_start" {
+			visualStartCalled.Store(true)
+		}
+		if cmd.Command == "browser_dom_action" {
 			time.Sleep(120 * time.Millisecond)
 			if err := ctx.Err(); err != nil {
-				t.Errorf("background task inherited cancelled Siri request context: %v", err)
+				t.Errorf("background browser task inherited cancelled Siri request context: %v", err)
 			}
 			select {
 			case taskDone <- struct{}{}:
 			default:
 			}
-			return commandReply{OK: false, Message: "Stopped cleanly."}, true, nil
+			return commandReply{OK: false, ErrorCode: "extension_disconnected", Message: "Stopped cleanly."}, true, nil
 		}
 		return commandReply{OK: true}, true, nil
 	}
@@ -495,30 +499,16 @@ func TestAsyncTaskSurvivesSiriHTTPRequestCancellationAndReturnsTaskID(t *testing
 	case <-time.After(2 * time.Second):
 		t.Fatal("background task did not survive Siri HTTP context cancellation")
 	}
+	if visualStartCalled.Load() {
+		t.Fatal("browser task must not call visual_task_start")
+	}
 }
 
 func TestComplexBrowserWorkflowRoutesToTerraContinuesAndSavesMemory(t *testing.T) {
 	var terraCalls atomic.Int32
 	terraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/responses" {
-			http.NotFound(w, r)
-			return
-		}
-		n := terraCalls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		if n == 1 {
-			_, _ = w.Write([]byte(`{
-				"id":"resp_nf_1",
-				"output":[{"type":"function_call","call_id":"call_prof","name":"browser_dom_action","arguments":"{\"operation\":\"select_profile\",\"target\":\"Ami\"}"}],
-				"usage":{"input_tokens":80,"output_tokens":15,"total_tokens":95}
-			}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{
-			"id":"resp_nf_2",
-			"output":[{"type":"message","content":[{"type":"output_text","text":"Selected Ami profile on Netflix."}]}],
-			"usage":{"input_tokens":60,"output_tokens":12,"total_tokens":72}
-		}`))
+		terraCalls.Add(1)
+		http.Error(w, "Terra must not be called for deterministic Netflix browser workflow", http.StatusInternalServerError)
 	}))
 	defer terraSrv.Close()
 
@@ -535,13 +525,17 @@ func TestComplexBrowserWorkflowRoutesToTerraContinuesAndSavesMemory(t *testing.T
 	b.workflows = newWorkflowStore(t.TempDir())
 	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
 		switch cmd.Command {
-		case "visual_task_start", "visual_task_complete":
-			return commandReply{OK: true, Message: "ok"}, true, nil
+		case "visual_task_start", "capture_screen", "list_windows":
+			t.Fatalf("browser workflow entered desktop visual loop with %s", cmd.Command)
+			return commandReply{}, true, nil
 		case "browser_dom_action":
+			if cmd.Operation == "list_tabs" {
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{"execution_backend": "expaibr_dom", "tabs": []map[string]any{}})}, true, nil
+			}
 			if cmd.Operation == "find_elements" {
 				return commandReply{OK: true, Data: json.RawMessage(`[{"name":"Ami","role":"ControlType.Button","enabled":true}]`)}, true, nil
 			}
-			return commandReply{OK: true, Message: "Completed " + cmd.Operation}, true, nil
+			return commandReply{OK: true, Message: "Completed " + cmd.Operation, Data: json.RawMessage(`{"execution_backend":"expaibr_dom"}`)}, true, nil
 		default:
 			return commandReply{OK: true, Message: "ok"}, true, nil
 		}
@@ -550,16 +544,16 @@ func TestComplexBrowserWorkflowRoutesToTerraContinuesAndSavesMemory(t *testing.T
 	task1, _, _ := b.visualTasks.create("owner", testDeviceID, "nf-1", "open Netflix and select profile Ami", time.Now())
 	b.runVisualTask(task1)
 	st1 := task1.snapshot()
-	if st1.Status != "completed" || terraCalls.Load() != 2 || st1.WorkflowID == "" {
-		t.Fatalf("first Netflix task unexpected: status=%q terraCalls=%d wf=%q err=%q", st1.Status, terraCalls.Load(), st1.WorkflowID, st1.Error)
+	if st1.Status != "completed" || st1.ExecutionBackend != "expaibr_dom" || terraCalls.Load() != 0 || st1.WorkflowID == "" {
+		t.Fatalf("first Netflix task unexpected: status=%q backend=%q terraCalls=%d wf=%q err=%q", st1.Status, st1.ExecutionBackend, terraCalls.Load(), st1.WorkflowID, st1.Error)
 	}
 
-	// Second run replays the saved semantic workflow with ZERO additional Terra calls!
+	// Second run replays the saved semantic workflow via EXPaiBr with ZERO AI calls!
 	task2, _, _ := b.visualTasks.create("owner", testDeviceID, "nf-2", "open Netflix and select profile Ami", time.Now())
 	b.runVisualTask(task2)
 	st2 := task2.snapshot()
-	if st2.Status != "completed" || st2.Model != "workflow-memory" || terraCalls.Load() != 2 {
-		t.Fatalf("expected workflow memory replay with 0 new Terra calls: status=%q model=%q terraCalls=%d",
+	if st2.Status != "completed" || st2.Model != "workflow-memory" || terraCalls.Load() != 0 {
+		t.Fatalf("expected workflow memory replay with 0 Terra calls: status=%q model=%q terraCalls=%d",
 			st2.Status, st2.Model, terraCalls.Load())
 	}
 }
@@ -950,9 +944,14 @@ func TestFailedActionsDoNotRepeatOrProduceFalseSuccess(t *testing.T) {
 	b.visualAICfg = vCfg
 	b.terra = newTerraClient(vCfg)
 	b.costLedger = newCostLedger("", vCfg)
+	var clickAttempts atomic.Int32
 	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
 		if cmd.Command == "browser_dom_action" && cmd.Operation == "click_element" {
-			return commandReply{OK: false, ErrorCode: "element_not_found", Message: "MissingBtn not found"}, true, nil
+			clickAttempts.Add(1)
+			return commandReply{OK: false, ErrorCode: "dom_element_not_found", Message: "MissingBtn not found"}, true, nil
+		}
+		if cmd.Command == "browser_dom_action" && cmd.Operation == "list_tabs" {
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"tabs": []map[string]any{}})}, true, nil
 		}
 		return commandReply{OK: true, Message: "ok"}, true, nil
 	}
@@ -960,12 +959,13 @@ func TestFailedActionsDoNotRepeatOrProduceFalseSuccess(t *testing.T) {
 	task, _, _ := b.visualTasks.create("owner", testDeviceID, "fail-1", "open Netflix and click MissingBtn", time.Now())
 	b.runVisualTask(task)
 	st := task.snapshot()
-	// Because navigate succeeded before click_element failed, status must be partially_completed (never false completed!).
+	// Because navigate succeeded before click_element failed, status must be partially_completed (never false completed!)
+	// and must not repeatedly retry the failed click or waste paid Terra inference calls.
 	if st.Status != "partially_completed" {
-		t.Fatalf("expected partially_completed after partial progress + repeated failure, got %q (%q)", st.Status, st.Progress)
+		t.Fatalf("expected partially_completed after partial progress + failed click, got %q (%q)", st.Status, st.Progress)
 	}
-	if terraCalls.Load() != 2 {
-		t.Fatalf("expected task to stop on repeated failed action after 2 calls, got %d", terraCalls.Load())
+	if clickAttempts.Load() != 1 || terraCalls.Load() != 0 {
+		t.Fatalf("expected 1 click attempt and 0 Terra calls, got clicks=%d terra=%d", clickAttempts.Load(), terraCalls.Load())
 	}
 }
 

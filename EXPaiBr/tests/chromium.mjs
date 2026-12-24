@@ -52,10 +52,13 @@ try{
  console.log('armed Browser Autopilot on tab',id)
 
  if(process.env.EXPAIBR_HOST){
-  await until(s=>s.phase==='Completed'&&s.objective.startsWith('read_headings'),9000)
-  await until(s=>s.phase==='Completed'&&s.objective.startsWith('find_section'),9000)
+  // Peer runs all 10 real native-host commands sequentially (very fast: ~1.5s total);
+  // wait for its final play_media command and pipe close, then verify reconnect.
+  await until(s=>s.phase==='Completed'&&s.objective.startsWith('play_media'),15000)
   await until(s=>!s.connected,9000);await delay(650);await send('reconnect');await until(s=>s.connected,9000)
-  console.log('remote Windows -> native host -> EXPaiBr read_headings, find_section & reconnect passed')
+  console.log('remote Windows -> native host -> EXPaiBr read_title, read_headings(limit=3), find_section, switch_tab, errorCode, SPA profile->search->show->play_media & reconnect passed')
+  await page.goto(url)
+  await delay(200)
  }
 
  const run=async(text,expected='Completed')=>{
@@ -68,11 +71,17 @@ try{
  }
 
  await ui.bringToFront()
- // Wikipedia-style reads (title + headings + glossary section) with zero confirmation dialogs in Autopilot!
+ // Wikipedia-style reads (title + headings + glossary section + shadow DOM + same-origin iframe) with zero confirmation dialogs in Autopilot!
+ const titleRes=await run('read page title')
+ assert.match(titleRes.result,/Artificial Intelligence/)
  const headings=await run('read section headings')
  assert.match(headings.result,/Artificial Intelligence/)
  assert.match(headings.result,/Overview/)
  assert.match(headings.result,/Glossary/)
+ assert.match(headings.result,/Shadow Section/)
+ assert.match(headings.result,/Frame heading/)
+ const controlsRes=await run('controls')
+ assert.match(controlsRes.result,/Shadow Control/)
  const glossary=await run('find the glossary section of the current page')
  assert.match(glossary.result,/Postcondition:/)
  assert.match((await run('read article')).result,/Night skies/)
@@ -86,24 +95,24 @@ try{
  const afterSwap=await until(s=>!s.running)
  console.log('swap result:',afterSwap.phase,afterSwap.error)
 
- // Profile chooser -> delayed SPA load -> Breaking Bad search -> Show Details page (NO confirmation popup!)
+ // Profile chooser -> delayed SPA load -> hidden Search toggle -> Breaking Bad search -> Show Details page -> Play verified
  const profile=await run('click Choose AMIYA then wait for Search')
  assert.equal(profile.observed.dialogs,0)
  const search=await run('search for Breaking Bad')
  assert.match(await page.locator('#results').innerText(),/Results for Breaking Bad/)
  await run('click Breaking Bad Show Page')
  assert.match(await page.locator('main h1').innerText(),/Breaking Bad/)
- console.log('SPA profile -> search -> show page transition passed')
+ console.log('SPA profile -> search toggle -> search -> show page transition passed')
 
  // Scroll & lazy item
  await run('scroll bottom then wait for Lazy item')
 
- // Background tab open & switch without losing Autopilot permission
+ // Background tab open & switch by name without losing Autopilot permission
  await run('open '+url+'/more')
  const sAfterOpen=await send('get')
  assert.equal(sAfterOpen.p.mode,'Browser Autopilot')
  assert.ok(sAfterOpen.p.armed)
- await run('switch to tab '+id)
+ await run('switch to Artificial Intelligence')
 
  // Pause / resume / cancel
  await send('run',{text:'wait for Absent'});await until(s=>s.running);await send('pause');await until(s=>s.phase==='Paused');await send('resume');await send('cancel');await until(s=>s.phase==='Cancelled')

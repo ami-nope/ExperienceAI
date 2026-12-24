@@ -114,7 +114,11 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 				return
 			}
 		}
-		result := chatResponse{TaskID: task.snapshot().TaskID, Reply: "Queued a visual task for local authorization.", SessionID: body.SessionID, RequestID: requestID, Model: "hybrid-router", Actions: []chatAction{}}
+		ack := "Queued a visual task for local authorization."
+		if classified.Kind == taskKindComplexBrowser {
+			ack = "Queued browser task via EXPaiBr."
+		}
+		result := chatResponse{TaskID: task.snapshot().TaskID, Reply: ack, SessionID: body.SessionID, RequestID: requestID, Model: "hybrid-router", Actions: []chatAction{}}
 		b.aiSessions.cacheReply(entry, idempotencyKey, fingerprint, result, time.Now())
 		writeChatResponse(response, result)
 		return

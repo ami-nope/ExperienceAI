@@ -23,6 +23,8 @@ export function initial(){
   steps:[] as Step[],
   index:0,
   error:'',
+  lastErrorCode:'',
+  executionBackend:'expaibr_dom',
   result:'',
   approval:'',
   provider:'Native DOM',

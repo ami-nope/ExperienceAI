@@ -243,8 +243,10 @@ type command struct {
 	Width         int    `json:"width,omitempty"`
 	Height        int    `json:"height,omitempty"`
 	Direction     string `json:"direction,omitempty"`
-	Shortcut      string `json:"shortcut,omitempty"`
-	Refresh       bool   `json:"refresh,omitempty"`
+	Shortcut            string `json:"shortcut,omitempty"`
+	Refresh             bool   `json:"refresh,omitempty"`
+	Limit               int    `json:"limit,omitempty"`
+	AllowLegacyFallback bool   `json:"allow_legacy_fallback,omitempty"`
 
 	// Only the bridge may derive this selector from the current UIA observation.
 	ResultAutomationID string `json:"result_automation_id,omitempty"`
@@ -301,6 +303,8 @@ type deviceSession struct {
 	browserMu        sync.Mutex
 	browserState     string
 	browserMode      string
+	browserConnected bool
+	browserArmed     bool
 	browserAutopilot bool
 	browserUpdatedAt time.Time
 	browserRun       *browserRun
@@ -957,11 +961,15 @@ func validCommand(requested command) bool {
 		op := strings.ToLower(requested.Operation)
 		if !oneOf(op,
 			"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text",
-			"read_article", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab",
-			"scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links") {
+			"read_article", "read_title", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab",
+			"scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links",
+			"check_playback", "play_media") {
 			return false
 		}
 		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox") {
+			return false
+		}
+		if requested.Limit < 0 || requested.Limit > 50 {
 			return false
 		}
 		switch op {
@@ -975,6 +983,9 @@ func validCommand(requested command) bool {
 				label = strings.TrimSpace(requested.ElementName)
 			}
 			return label != "" && len(label) <= 160 && !containsCredentialKeyword(label)
+		case "play_media":
+			label := strings.TrimSpace(firstNonEmpty(requested.Target, requested.ElementName))
+			return label == "" || (len(label) <= 160 && !containsCredentialKeyword(label))
 		case "select_option", "insert_text":
 			label := strings.TrimSpace(requested.Target)
 			if label == "" {
@@ -990,7 +1001,11 @@ func validCommand(requested command) bool {
 			dir := strings.ToLower(strings.TrimSpace(firstNonEmpty(requested.Direction, firstNonEmpty(requested.Target, requested.Query))))
 			return oneOf(dir, "", "up", "down", "top", "bottom")
 		case "switch_tab":
-			return requested.Value > 0
+			if requested.Value > 0 {
+				return true
+			}
+			label := strings.TrimSpace(firstNonEmpty(requested.Target, requested.ElementName))
+			return label != "" && len(label) <= 160 && !containsCredentialKeyword(label)
 		default:
 			return true
 		}

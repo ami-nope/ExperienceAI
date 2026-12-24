@@ -38,10 +38,16 @@ var (
 	semanticOnlyPattern   = regexp.MustCompile(`(?i)\b(semantic\s+(?:controls?|interaction|calculator|mode|workflow|execution|task|steps?|grounding|elements?)|accessible\s+controls?|ui\s+automation|uia|element[_\s-]?ids?|select\s+the\s+actual\s+.+\s+controls?)\b`)
 	calculatorExprPattern = regexp.MustCompile(`(?i)(?:(?:open|launch|start|use)\s+(?:the\s+)?calculator\s+(?:and|to)\s+(?:calculate|compute|solve|evaluate|type)\s+([0-9.\s+\-*/%()x×÷]+)|(?:calculate|compute|evaluate)\s+([0-9.\s+\-*/%()x×÷]+)\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)`)
 	complexBrowserPattern = regexp.MustCompile(`(?i)\b(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|chatgpt|wikipedia)\b.*\b(and|profile|select|pick|choose|click|play|search|watch|continue|scroll|navigate|sign|find|glossary|section|show)\b|\b(in\s+(?:chrome|edge|brave|firefox)|open\s+(?:a\s+)?(?:website|webpage|page)\s+and|go\s+to\s+\S+\s+and)\b|\bselect\s+(?:my\s+|the\s+)?(?:[A-Za-z0-9 _-]{2,24}\s+)?profile\b|\bwho'?s\s+watching\b`)
-	browserReadHeadings   = regexp.MustCompile(`(?i)\bread\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page)\b.*\b(?:title|headings?|sections?)\b|\b(?:report|list|get)\s+(?:the\s+)?(?:page\s+)?title\s+and\s+(?:first\s+(?:three|3)\s+)?(?:section\s+)?headings?\b`)
+	browserReadTitle      = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:what(?:'s|\s+is)\s+(?:the\s+)?title\s+of\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page)|(?:read|get|show|report|tell\s+me)\s+(?:the\s+)?(?:current\s+)?(?:webpage|web\s*page|page)\s+title|current\s+page\s+title)\s*[.!?]*\s*$`)
+	browserReadHeadings   = regexp.MustCompile(`(?i)\bread\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page)\b.*\b(?:title|headings?|sections?)\b|\b(?:report|list|get)\s+(?:the\s+)?(?:page\s+)?title\s+and\s+(?:first\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+)?(?:section\s+)?headings?\b|^\s*(?:please\s+)?(?:read|list|show|get)\s+(?:the\s+)?(?:first\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+)?(?:section\s+)?headings?(?:\s+(?:of|on|in)\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page))?\s*[.!?]*\s*$`)
+	browserHeadingLimit   = regexp.MustCompile(`(?i)\bfirst\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:section\s+)?headings?\b`)
 	browserReadArticle    = regexp.MustCompile(`(?i)^\s*(?:please\s+)?read\s+(?:the\s+|this\s+)?(?:current\s+)?(?:article|webpage|web\s*page|page)(?:\s+text)?\s*[.!?]*\s*$`)
-	browserFindSection    = regexp.MustCompile(`(?i)^\s*(?:please\s+)?find\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 _-]{1,48})\s+section\s+(?:of|on|in)\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page)\s*[.!?]*\s*$`)
-	browserListTabs       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:list|show)\s+(?:my\s+|all\s+)?(?:open\s+|authorized\s+)?browser\s+tabs\s*[.!?]*\s*$`)
+	browserFindSection    = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:find|go\s+to|jump\s+to|locate)\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 _-]{1,48})\s+section(?:\s+(?:of|on|in)\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page))?\s*[.!?]*\s*$`)
+	browserListTabs       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:list|show)\s+(?:my\s+|all\s+)?(?:open\s+|authorized\s+)?(?:browser\s+)?tabs\s*[.!?]*\s*$`)
+	browserSwitchTabName  = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:switch|go|change)\s+to\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 ._-]{1,64})\s+tab\s*[.!?]*\s*$`)
+	browserPlayPattern    = regexp.MustCompile(`(?i)\b(?:and\s+)?(?:play|watch)\s+(?:the\s+(?:requested\s+)?(?:show|movie|video|episode)|it|this)\b|\b(?:and\s+)?(?:play|watch)\s+[A-Za-z0-9]`)
+	browserShowPattern    = regexp.MustCompile(`(?i)\b(?:show(?:'s)?\s+page|open\s+the\s+show|title\s+page|details\s+page)\b`)
+	browserClickPattern   = regexp.MustCompile(`(?i)\bclick\s+(?:the\s+)?["']?([A-Za-z0-9][A-Za-z0-9 _-]{0,60})["']?(?:\s+(?:button|link|and|then)\b|[,.!?]|$)`)
 	multiStepGuiPattern   = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?[a-z0-9 _.-]+\s+and\s+(?:click|press|select|choose|fill|navigate|find|read|check|verify|enter|submit|type)\b`)
 	extendedTaskPattern   = regexp.MustCompile(`(?i)\b(extended|thorough|long[- ]running|keep trying|complete workflow|multi[- ]step)\b`)
 	profileSelectPattern  = regexp.MustCompile(`(?i)\b(?:select|pick|choose)\s+(?:my\s+|the\s+)?(?:profile\s+)?["']?([A-Za-z0-9_-]{2,24})["']?(?:\s+profile)?\b`)
@@ -68,8 +74,39 @@ type taskClassification struct {
 	TargetApp          string
 	TargetSite         string
 	ProfileName        string
+	SearchQuery        string
+	ClickTarget        string
+	WantsPlay          bool
+	WantsShowPage      bool
+	WantsGlossary      bool
 	CompletionCriteria string
 	ExecutionMode      string
+}
+
+func parseHeadingLimit(text string) int {
+	m := browserHeadingLimit.FindStringSubmatch(text)
+	if len(m) != 2 {
+		return 0
+	}
+	raw := strings.ToLower(strings.TrimSpace(m[1]))
+	words := map[string]int{
+		"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+		"six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+	}
+	if n, ok := words[raw]; ok {
+		return n
+	}
+	n := 0
+	for _, r := range raw {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		n = n*10 + int(r-'0')
+	}
+	if n >= 1 && n <= 50 {
+		return n
+	}
+	return 0
 }
 
 func normalizeCalcExpression(raw string) (string, bool) {
@@ -172,11 +209,24 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 			return taskClassification{Kind: taskKindVisualAutopilot, ExecutionMode: "semantic", TargetApp: app, Deadline: visualDeadline, CompletionCriteria: "Verify requested controls and fresh display"}
 		}
 	}
-	// 2. Deterministic current-page EXPaiBr reads (0 AI calls, verbatim result).
-	if browserReadHeadings.MatchString(trimmed) {
+	// 2. Deterministic current-page EXPaiBr reads & tab switching (0 AI calls, verbatim result).
+	if browserReadTitle.MatchString(trimmed) {
 		return taskClassification{
 			Kind:          taskKindNativeCommand,
-			NativeCall:    nativeCall("browser_dom_action", map[string]any{"operation": "read_headings"}),
+			NativeCall:    nativeCall("browser_dom_action", map[string]any{"operation": "read_title"}),
+			HasNativeCall: true,
+			Cacheable:     false,
+			Deadline:      nativeRoutineDeadline,
+		}
+	}
+	if browserReadHeadings.MatchString(trimmed) {
+		args := map[string]any{"operation": "read_headings"}
+		if lim := parseHeadingLimit(trimmed); lim > 0 {
+			args["limit"] = lim
+		}
+		return taskClassification{
+			Kind:          taskKindNativeCommand,
+			NativeCall:    nativeCall("browser_dom_action", args),
 			HasNativeCall: true,
 			Cacheable:     false,
 			Deadline:      nativeRoutineDeadline,
@@ -208,6 +258,19 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 			HasNativeCall: true,
 			Cacheable:     false,
 			Deadline:      nativeRoutineDeadline,
+		}
+	}
+	if sm := browserSwitchTabName.FindStringSubmatch(trimmed); len(sm) == 2 {
+		tabName := strings.TrimSpace(sm[1])
+		lowerTab := strings.ToLower(tabName)
+		if lowerTab != "next" && lowerTab != "previous" && lowerTab != "last" && lowerTab != "first" && lowerTab != "new" && !containsCredentialKeyword(tabName) {
+			return taskClassification{
+				Kind:          taskKindNativeCommand,
+				NativeCall:    nativeCall("browser_dom_action", map[string]any{"operation": "switch_tab", "target": tabName}),
+				HasNativeCall: true,
+				Cacheable:     false,
+				Deadline:      nativeRoutineDeadline,
+			}
 		}
 	}
 
@@ -257,7 +320,7 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 		}
 	}
 
-	// 4. Complex browser / web-app workflow (prefers semantic browser_dom_action, then Terra).
+	// 4. Complex browser / web-app workflow (dedicated EXPaiBr browser-native executor).
 	if complexBrowserPattern.MatchString(trimmed) {
 		lower := strings.ToLower(trimmed)
 		site := ""
@@ -275,11 +338,30 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 				profile = candidate
 			}
 		}
+		searchQuery := ""
+		if sm := searchQueryPattern.FindStringSubmatch(trimmed); len(sm) == 2 {
+			searchQuery = strings.TrimSpace(sm[1])
+		}
+		wantsPlay := browserPlayPattern.MatchString(trimmed)
+		wantsShow := browserShowPattern.MatchString(trimmed)
+		wantsGlossary := strings.Contains(lower, "glossary")
+		clickTarget := ""
+		if cm := browserClickPattern.FindStringSubmatch(trimmed); len(cm) == 2 {
+			cand := strings.TrimSpace(cm[1])
+			if cand != "" && !containsCredentialKeyword(cand) && strings.ToLower(cand) != "profile" {
+				clickTarget = cand
+			}
+		}
 		return taskClassification{
 			Kind:               taskKindComplexBrowser,
 			Deadline:           visualDeadline,
 			TargetSite:         site,
 			ProfileName:        profile,
+			SearchQuery:        searchQuery,
+			ClickTarget:        clickTarget,
+			WantsPlay:          wantsPlay,
+			WantsShowPage:      wantsShow,
+			WantsGlossary:      wantsGlossary,
 			CompletionCriteria: "Verify the requested browser page transition or target action completed.",
 		}
 	}

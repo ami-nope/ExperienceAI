@@ -76,6 +76,8 @@ type visualTaskStatus struct {
 	EstimatedCostINR  float64                      `json:"estimated_cost_inr,omitempty"`
 	ElapsedMS         int64                        `json:"elapsed_ms"`
 	TaskKind          string                       `json:"task_kind,omitempty"`
+	ExecutionBackend  string                       `json:"execution_backend,omitempty"`
+	RouteReason       string                       `json:"route_reason,omitempty"`
 	WorkflowID        string                       `json:"workflow_id,omitempty"`
 	Plan              *executionPlan               `json:"plan,omitempty"`
 	Checkpoint        *taskCheckpoint              `json:"checkpoint,omitempty"`
@@ -501,6 +503,14 @@ func (task *visualTask) setTaskKind(kind string, now time.Time) {
 	task.status.UpdatedAt = now
 }
 
+func (task *visualTask) setBackend(backend, routeReason string, now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	task.status.ExecutionBackend = backend
+	task.status.RouteReason = routeReason
+	task.status.UpdatedAt = now
+}
+
 func (task *visualTask) addCostINR(cost float64, now time.Time) {
 	task.mu.Lock()
 	defer task.mu.Unlock()
@@ -782,6 +792,11 @@ func (b *bridge) runVisualTask(task *visualTask) {
 		return
 	}
 
+	classified := classifyTask(task.snapshot().Objective, b.visualAICfg)
+	if classified.Kind == taskKindComplexBrowser && classified.ExecutionMode != "visual_only" {
+		b.runBrowserNativeTask(ctx, task, classified)
+		return
+	}
 	b.runHybridVisualTask(ctx, task)
 }
 
@@ -3242,13 +3257,24 @@ func executeVisualFunctionCall(
 		outcome.result = map[string]any{"ok": true, "message": outcome.action.Result}
 		if requested.Command == "browser_dom_action" && len(reply.Data) > 0 {
 			var browser struct {
-				PageTitle        string `json:"page_title"`
-				PageURL          string `json:"page_url"`
-				NavigationStatus string `json:"navigation_status"`
-				VisibleText      string `json:"visible_text"`
-				SectionText      string `json:"section_text"`
-				Loading          bool   `json:"loading"`
-				Headings         []struct {
+				ExecutionBackend   string             `json:"execution_backend"`
+				ExtensionConnected *bool              `json:"extension_connected"`
+				BrowserAuthorized  *bool              `json:"browser_authorized"`
+				TabID              int                `json:"tab_id"`
+				TransportMS        int64              `json:"transport_ms"`
+				DomExecutionMS     int64              `json:"dom_execution_ms"`
+				PageWaitMS         int64              `json:"page_wait_ms"`
+				VerificationMS     int64              `json:"verification_ms"`
+				FallbackReason     string             `json:"fallback_reason"`
+				AlreadyCompleted   bool               `json:"already_completed"`
+				Playback           *browserPlayback   `json:"playback"`
+				PageTitle          string             `json:"page_title"`
+				PageURL            string             `json:"page_url"`
+				NavigationStatus   string             `json:"navigation_status"`
+				VisibleText        string             `json:"visible_text"`
+				SectionText        string             `json:"section_text"`
+				Loading            bool               `json:"loading"`
+				Headings           []struct {
 					Level int    `json:"level"`
 					Text  string `json:"text"`
 				} `json:"headings"`
@@ -3266,6 +3292,39 @@ func executeVisualFunctionCall(
 				} `json:"elements"`
 			}
 			if json.Unmarshal(reply.Data, &browser) == nil {
+				if browser.ExecutionBackend != "" {
+					outcome.result["execution_backend"] = browser.ExecutionBackend
+				}
+				if browser.ExtensionConnected != nil {
+					outcome.result["extension_connected"] = *browser.ExtensionConnected
+				}
+				if browser.BrowserAuthorized != nil {
+					outcome.result["browser_authorized"] = *browser.BrowserAuthorized
+				}
+				if browser.TabID > 0 {
+					outcome.result["tab_id"] = browser.TabID
+				}
+				if browser.TransportMS > 0 {
+					outcome.result["transport_ms"] = browser.TransportMS
+				}
+				if browser.DomExecutionMS > 0 {
+					outcome.result["dom_execution_ms"] = browser.DomExecutionMS
+				}
+				if browser.PageWaitMS > 0 {
+					outcome.result["page_wait_ms"] = browser.PageWaitMS
+				}
+				if browser.VerificationMS > 0 {
+					outcome.result["verification_ms"] = browser.VerificationMS
+				}
+				if browser.FallbackReason != "" {
+					outcome.result["fallback_reason"] = browser.FallbackReason
+				}
+				if browser.AlreadyCompleted {
+					outcome.result["already_completed"] = true
+				}
+				if browser.Playback != nil {
+					outcome.result["playback"] = browser.Playback
+				}
 				if browser.PageTitle != "" {
 					outcome.result["page_title"] = truncateUTF8(redactSensitiveText(browser.PageTitle), 200)
 				}
@@ -3562,7 +3621,7 @@ func visualCommandMutatesDesktop(requested command) bool {
 		return true
 	case "browser_dom_action":
 		switch requested.Operation {
-		case "find_elements", "read_visible_text", "read_article", "read_headings", "find_section", "list_tabs", "read_tables", "read_links", "wait_transition":
+		case "find_elements", "read_visible_text", "read_title", "read_article", "read_headings", "find_section", "list_tabs", "read_tables", "read_links", "wait_transition", "check_playback":
 			return false
 		default:
 			return true

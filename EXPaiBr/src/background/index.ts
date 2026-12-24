@@ -1,6 +1,6 @@
 import {z} from 'zod'
-import {arm,check,list,hasBroadPermission,resolveTargetTab,active,describeTabStatus} from '../permissions/access'
-import {clean,defaults,plan,site,allowed,danger,type Step,type Phase,type Control,type Evidence} from '../browser/schema.ts'
+import {arm,check,list,hasBroadPermission,resolveTargetTab,active,describeTabStatus,findAuthorizedTabByTarget} from '../permissions/access'
+import {clean,defaults,plan,site,allowed,danger,BrowserActionError,type Step,type Phase,type Control,type Evidence} from '../browser/schema.ts'
 import {ask,send,connect,ping,probeCapabilities,type Request} from '../bridge/native'
 import {dom,transition,frame,digest} from '../browser/observe'
 import {parse,enforce} from '../intelligence/plan'
@@ -56,7 +56,7 @@ function phase(value:Phase){
  s.phase=value
  if(s.events.at(-1)!==value)s.events.push(value)
  s.elapsed=Date.now()-s.started
- send('state',{phase:value,mode:p.mode,autopilot:p.armed&&p.mode==='Browser Autopilot'&&p.autopilotGranted,running:s.running,run})
+ send('state',{phase:value,mode:p.mode,connected:true,armed:p.armed,autopilot:p.armed&&p.mode==='Browser Autopilot'&&p.autopilotGranted,running:s.running,run})
  update()
 }
 
@@ -142,39 +142,78 @@ function isAutopilot(){
  return p.armed&&p.mode==='Browser Autopilot'&&p.autopilotGranted
 }
 
+function isPastProfileChooser(ev:Evidence){
+ if(ev.dialogs>0)return false
+ const lowerText=(ev.text||'').toLowerCase()
+ const lowerTitle=(ev.title||'').toLowerCase()
+ if(lowerText.includes("who's watching")||lowerText.includes('manage profiles')||lowerTitle.includes("who's watching"))return false
+ try{
+  const path=new URL(ev.url).pathname.toLowerCase()
+  if(/\/(browse|title|search|watch|latest)\b/.test(path))return true
+ }catch{}
+ return ev.controls.some(c=>/^(search|searchbox)$/.test(c.role)||/^search$/i.test(c.name))
+}
+
 async function execute(a:Step,signal:AbortSignal){
  if(a.op==='tabs'){
   const tabs=await list(p)
-  s.observed={controls:[],text:tabs.map(t=>t.id+' · '+t.title+' '+t.origin).join('\n'),url:p.origin,title:s.title,tabs,readyMs:0,queryMs:0,actionMs:0,verifyMs:0,loading:false,dialogs:0}
+  s.observed={controls:[],text:tabs.map(t=>t.id+' · '+t.title+' '+t.origin).join('\n'),url:p.origin,title:s.title,tabs,tabId:p.tab||undefined,readyMs:0,queryMs:0,actionMs:0,verifyMs:0,loading:false,dialogs:0}
   s.result=s.observed.text||'No authorized tabs open.'
   return
+ }
+ if(a.op==='switch'){
+  let destId=0
+  if('tab' in a){
+   destId=a.tab
+  }else{
+   const matched=await findAuthorizedTabByTarget(p,a.target)
+   if(!matched?.id)throw new BrowserActionError('target_tab_unavailable','No authorized tab matched "'+a.target+'".')
+   destId=matched.id
+  }
+  const dest=await check(p,destId);signal.throwIfAborted()
+  await chrome.tabs.update(destId,{active:true})
+  if(!(await check(p,destId)).active)throw new BrowserActionError('action_verification_failed','Tab switch not verified')
+  p.tab=destId;p.origin=site(dest.url);save()
+  s.observed={controls:[],text:clean(dest.title||''),url:p.origin,title:clean(dest.title||''),tabId:destId,readyMs:0,queryMs:0,actionMs:0,verifyMs:0,loading:false,dialogs:0}
+  s.result='Switched to '+(clean(dest.title||'')||p.origin)
+  return
+ }
+ if(a.op==='navigate'){
+  if(p.mode!=='Browser Autopilot'&&!allowed(p,p.tab,a.url))throw new BrowserActionError('permission_denied','Destination outside authorized origins')
+  if(p.mode==='Browser Autopilot'&&!p.autopilotGranted)throw new BrowserActionError('browser_authorization_missing','Browser Autopilot host permission is not granted')
+  const existing=await findAuthorizedTabByTarget(p,a.url)
+  if(existing?.id){
+   const targetOrigin=site(a.url)
+   p.tab=existing.id;p.origin=site(existing.url)||targetOrigin;save()
+   if(site(existing.url)===targetOrigin&&existing.status!=='loading'){
+    const ev=await observe({op:'status'},signal)
+    ev.tabId=existing.id
+    ev.alreadyCompleted=true
+    s.result=ev.title+' · '+ev.url
+    return
+   }
+  }
  }
  const allowCreate=a.op==='open'||a.op==='navigate'
  const t=await resolveTargetTab(p,allowCreate)
  const tab=t.id!
  await boundary(signal)
  s.provider='Native DOM'
- if(a.op==='switch'){
-  const dest=await check(p,a.tab);signal.throwIfAborted()
-  await chrome.tabs.update(a.tab,{active:true})
-  if(!(await check(p,a.tab)).active)throw Error('Tab switch not verified')
-  p.tab=a.tab;p.origin=site(dest.url);save()
-  return
- }else if(a.op==='close'){
+ if(a.op==='close'){
   await waitForUser('Close '+p.origin+'?',signal)
   await check(p,tab);signal.throwIfAborted()
   await chrome.tabs.remove(tab)
-  if((await chrome.tabs.query({})).some(x=>x.id===tab))throw Error('Tab still open')
+  if((await chrome.tabs.query({})).some(x=>x.id===tab))throw new BrowserActionError('action_verification_failed','Tab still open')
   s.observed=undefined;s.title=''
   if(!isAutopilot())p.armed=false
   p.tab=0;p.origin=''
   save();s.result='Tab closed';return
  }else if(a.op==='open'||a.op==='navigate'||a.op==='back'||a.op==='forward'||a.op==='reload'){
-  if('url'in a&&p.mode!=='Browser Autopilot'&&!allowed(p,tab,a.url))throw Error('Destination outside authorized origins')
-  if('url'in a&&p.mode==='Browser Autopilot'&&!p.autopilotGranted)throw Error('Browser Autopilot host permission is not granted')
+  if('url'in a&&p.mode!=='Browser Autopilot'&&!allowed(p,tab,a.url))throw new BrowserActionError('permission_denied','Destination outside authorized origins')
+  if('url'in a&&p.mode==='Browser Autopilot'&&!p.autopilotGranted)throw new BrowserActionError('browser_authorization_missing','Browser Autopilot host permission is not granted')
   let navigating=tab
   if(a.op==='open'){
-   if(p.mode==='Restricted')throw Error('Opening another tab needs Trusted sites or Browser Autopilot access')
+   if(p.mode==='Restricted')throw new BrowserActionError('permission_denied','Opening another tab needs Trusted sites or Browser Autopilot access')
    const created=await chrome.tabs.create({active:false,url:'about:blank'})
    navigating=created.id!
   }
@@ -185,11 +224,12 @@ async function execute(a:Step,signal:AbortSignal){
    return a.op==='back'?chrome.tabs.goBack(tab):chrome.tabs.goForward(tab)
   },'url' in a?a.url:undefined)
   const dest=await check(p,navigating)
-  if(['back','forward'].includes(a.op)&&t.url===dest.url)throw Error('History navigation did not change the URL')
+  if(['back','forward'].includes(a.op)&&t.url===dest.url)throw new BrowserActionError('action_verification_failed','History navigation did not change the URL')
   signal.throwIfAborted()
   p.tab=navigating;p.origin=site(dest.url);save()
   const ev=await observe({op:'status'},signal)
   ev.transitionMs=transitionMs
+  ev.tabId=navigating
   s.result=ev.title+' · '+ev.url
   return
  }else if(a.op==='snapshot'){
@@ -198,23 +238,63 @@ async function execute(a:Step,signal:AbortSignal){
  }
  phase('Observing')
  if(a.op==='wait')phase('Waiting for page')
- if(a.op==='search'||('target'in a&&a.op!=='wait'&&a.op!=='section')){
+ if(a.op==='select_profile'){
   const pre=await observe({op:'controls'},signal)
+  const needle=a.target.toLowerCase()
   const candidates=pre.controls
-  let options=a.op==='search'
-   ?candidates.filter(c=>/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
-   :candidates.filter(c=>c.name.toLowerCase()===a.target.toLowerCase())
-  if(!options.length&&'target'in a)options=candidates.filter(c=>c.name.toLowerCase().includes(a.target.toLowerCase()))
-  const hint=await workflow.choose(pre.url,candidates,options,a.op)
-  let target=hint?.target||options[0]
-  if(options.length>1&&!hint?.target){
-   if(options.length>12)throw Error('Too many matches. Use a more specific name.')
+  let options=candidates.filter(c=>c.name.toLowerCase()===needle)
+  if(!options.length)options=candidates.filter(c=>c.name.toLowerCase().includes(needle))
+  if(!options.length){
+   const status=await observe({op:'read'},signal)
+   if(isPastProfileChooser(status)){
+    status.alreadyCompleted=true
+    status.tabId=tab
+    s.observed=status
+    s.result='Profile already selected; browse interface is ready.'
+    return
+   }
+   throw new BrowserActionError('dom_element_not_found','Profile "'+a.target+'" was not found on the current page.')
+  }
+  let target=options[0]
+  if(options.length>1){
+   if(options.length>12)throw new BrowserActionError('action_verification_failed','Too many matching profile controls.')
    const choice=await assist('choose',signal,options,{url:pre.url,title:pre.title})
    target=options[choice.index??-1]
   }
-  if(!target)throw Error('No matching control found. Use "controls" to inspect visible elements.')
+  if(!target)throw new BrowserActionError('dom_element_not_found','No matching profile control found.')
+  await boundary(signal);phase('Executing')
+  const clickStep:Step={op:'click',target:a.target}
+  const after=await observe(clickStep,signal,target.id,isAutopilot())
+  after.tabId=tab
+  s.result='Selected profile '+target.name+(after.title?' ('+after.title+')':'')
+  return
+ }
+ if(a.op==='search'||('target'in a&&a.target&&a.op!=='wait'&&a.op!=='section'&&a.op!=='play_media')){
+  let pre=await observe({op:'controls'},signal)
+  let candidates=pre.controls
+  let options=a.op==='search'
+   ?candidates.filter(c=>/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
+   :candidates.filter(c=>c.name.toLowerCase()===a.target!.toLowerCase())
+  if(a.op==='search'&&!options.length){
+   // SPA pattern (e.g. Netflix): click Search toggle button to reveal the search input first.
+   const toggle=candidates.find(c=>/^(button|link)$/.test(c.role)&&/\bsearch\b/i.test(c.name))
+   if(toggle){
+    await boundary(signal);phase('Executing')
+    pre=await observe({op:'click',target:toggle.name},signal,toggle.id,isAutopilot())
+    candidates=pre.controls
+    options=candidates.filter(c=>/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
+   }
+  }
+  if(!options.length&&'target'in a&&a.target)options=candidates.filter(c=>c.name.toLowerCase().includes(a.target!.toLowerCase()))
+  const hint=await workflow.choose(pre.url,candidates,options,a.op)
+  let target=hint?.target||options[0]
+  if(options.length>1&&!hint?.target){
+   if(options.length>12)throw new BrowserActionError('action_verification_failed','Too many matches. Use a more specific name.')
+   const choice=await assist('choose',signal,options,{url:pre.url,title:pre.title})
+   target=options[choice.index??-1]
+  }
+  if(!target)throw new BrowserActionError('dom_element_not_found','No matching control found. Use "controls" to inspect visible elements.')
   hint?.record(target)
-  // In persistent Browser Autopilot mode, routine non-dangerous operations execute automatically.
   const isRisky=danger.test(target.name)
   let approved=isAutopilot()&&!isRisky
   if(isRisky||(!isAutopilot()&&(remote||options.length>1||a.op==='search'||a.op==='insert'||a.op==='select'||a.op==='click'||a.op==='expand'))){
@@ -234,6 +314,7 @@ async function execute(a:Step,signal:AbortSignal){
   }else{
    after=await observe(a,signal,target.id,approved)
   }
+  after.tabId=tab
   s.result='Verified '+a.op+' · '+target.name+(after.title?' ('+after.title+')':'')
   if(p.capture==='Change-gated'){
    const next=await digest(after.url+after.controls.map(c=>c.name).join('|'))
@@ -243,6 +324,7 @@ async function execute(a:Step,signal:AbortSignal){
  }
  if(a.op==='scroll')phase('Executing')
  const evidence=await observe(a,signal)
+ evidence.tabId=tab
  if(a.op==='controls')s.result=evidence.controls.map(c=>c.role+' · '+c.name).join('\n')||'No controls found'
  if(!evidence.text&&a.op!=='controls')s.result=evidence.title+' · '+evidence.url
 }
@@ -253,18 +335,22 @@ function remotePlan(m:Request):Step[]{
   case 'wait_transition':return [{op:'status'}]
   case 'read_visible_text':return [{op:'read'}]
   case 'read_article':return [{op:'article'}]
-  case 'read_headings':return [{op:'headings'}]
+  case 'read_title':return [{op:'title'}]
+  case 'read_headings':return [{op:'headings',...(m.limit?{limit:m.limit}:{})}]
   case 'read_tables':return [{op:'tables'}]
   case 'read_links':return [{op:'links'}]
   case 'find_section':return [{op:'section',target:m.target||''}]
   case 'list_tabs':return [{op:'tabs'}]
-  case 'switch_tab':return [{op:'switch',tab:Number(m.value||m.target||0)}]
+  case 'switch_tab':return m.value?[{op:'switch',tab:Number(m.value)}]:[{op:'switch',target:m.target||''}]
   case 'open_tab':return [{op:'open',url:m.url||''}]
   case 'go_back':return [{op:'back'}]
   case 'go_forward':return [{op:'forward'}]
   case 'scroll':return [{op:'scroll',value:(m.direction||m.query||m.target||'down') as 'up'|'down'|'top'|'bottom'}]
   case 'select_option':return [{op:'select',target:m.target||'',value:m.query||''}]
   case 'insert_text':return [{op:'insert',target:m.target||'',value:m.query||''}]
+  case 'select_profile':return [{op:'select_profile',target:m.target||''}]
+  case 'check_playback':return [{op:'check_playback'}]
+  case 'play_media':return [{op:'play_media',...(m.target?{target:m.target}:{})}]
   case 'search':return [{op:'search',value:m.query||''}]
   case 'navigate':return [{op:'navigate',url:m.url||''}]
   default:return [{op:'click',target:m.target||''}]
@@ -272,11 +358,11 @@ function remotePlan(m:Request):Step[]{
 }
 
 async function start(text:string,m?:Request,remaining?:Step[]){
- if(s.running)throw Error('A browser task is already running.')
- if(!p.armed)throw Error('Authorize a tab or enable Browser Autopilot first.')
+ if(s.running)throw new BrowserActionError('action_verification_failed','A browser task is already running.')
+ if(!p.armed)throw new BrowserActionError('browser_authorization_missing','Authorize a tab or enable Browser Autopilot first.')
  task=new AbortController();const signal=task.signal
  run=crypto.randomUUID();remote=m?.id||'';calls=0;lastFrame=lastSignature='';workflow=new Workflow()
- Object.assign(s,{running:true,started:Date.now(),objective:text,error:'',result:'',index:0,steps:[],events:[],usage:[],frames:0,learned:false,observed:undefined,provider:'Native DOM'})
+ Object.assign(s,{running:true,started:Date.now(),objective:text,error:'',lastErrorCode:'',executionBackend:'expaibr_dom',result:'',index:0,steps:[],events:[],usage:[],frames:0,learned:false,observed:undefined,provider:'Native DOM'})
  phase('Queued')
  try{
   const allowCreate=!!(m&&(m.operation==='navigate'||m.operation==='open_tab'))
@@ -305,7 +391,7 @@ async function start(text:string,m?:Request,remaining?:Step[]){
     const a=await assist('plan',signal,pre.controls,{url:pre.url,title:pre.title,headings:pre.headings?.map(h=>h.text)})
     s.steps=plan.parse(a.plan)
     enforce(text,s.steps,true)
-    const riskyPlan=s.steps.some(st=>st.op==='close'||st.op==='snapshot'||('target'in st&&danger.test(st.target)))
+    const riskyPlan=s.steps.some(st=>st.op==='close'||st.op==='snapshot'||('target'in st&&!!st.target&&danger.test(st.target)))
     if(riskyPlan||!isAutopilot()){
      await waitForUser('Run suggested plan? '+s.steps.map(x=>x.op).join(' → '),signal)
     }
@@ -334,6 +420,7 @@ async function start(text:string,m?:Request,remaining?:Step[]){
   s.phase='Completed'
  }catch(e){
   s.error=signal.aborted?'Stopped locally. Inspect the tab before retrying.':e instanceof z.ZodError?'Invalid or unsupported browser plan. Use a direct command.':(e as Error).message
+  s.lastErrorCode=signal.aborted?'action_verification_failed':e instanceof BrowserActionError?e.code:e instanceof z.ZodError?'unsupported_operation':'action_verification_failed'
   s.phase=signal.aborted?'Cancelled':s.error.includes('Budget')?'Budget exhausted':s.index?'Partially completed':'Failed'
  }finally{
   s.running=false;remote='';task=undefined;resume=undefined
@@ -348,12 +435,19 @@ async function start(text:string,m?:Request,remaining?:Step[]){
  return {
   success:s.phase==='Completed',
   message:s.error||s.result||('EXPaiBr verified '+(m?.operation||'task')),
+  errorCode:s.phase==='Completed'?undefined:(s.lastErrorCode||'action_verification_failed'),
+  executionBackend:'expaibr_dom',
+  extensionConnected:true,
+  browserAuthorized:p.armed,
+  tabId:ev?.tabId??(p.tab||undefined),
   pageTitle:ev?.title,
   pageURL:ev?.url,
   visibleText:ev?.text,
   headings:ev?.headings,
   sectionText:ev?.sectionText,
   tabs:ev?.tabs,
+  playback:ev?.playback,
+  alreadyCompleted:ev?.alreadyCompleted,
   timings,
   loading:ev?.loading??false,
   elements:ev?.controls.map(c=>({name:c.name,role:c.role,automationId:c.id,enabled:true}))
@@ -361,7 +455,7 @@ async function start(text:string,m?:Request,remaining?:Step[]){
 }
 
 const reconnect=connect(
- ()=>({armed:p.armed,autopilot:isAutopilot()}),
+ ()=>({armed:p.armed,autopilot:isAutopilot(),mode:p.mode}),
  h=>{
   Object.assign(s,{
    connected:h.connected,
@@ -383,7 +477,14 @@ const reconnect=connect(
   if(m.kind==='cancel'&&m.id===remote)stop()
   if(m.kind==='execute'){
    const text=m.operation+' '+(m.target||m.query||'')
-   void start(text,m).catch(err=>({success:false,message:(err as Error).message||'Browser busy or access disabled'})).then(result=>send('reply',{id:m.id,result}))
+   void start(text,m).catch(err=>({
+    success:false,
+    message:(err as Error).message||'Browser busy or access disabled',
+    errorCode:err instanceof BrowserActionError?err.code:'action_verification_failed',
+    executionBackend:'expaibr_dom',
+    extensionConnected:true,
+    browserAuthorized:p.armed
+   })).then(result=>send('reply',{id:m.id,result}))
   }
  }
 )

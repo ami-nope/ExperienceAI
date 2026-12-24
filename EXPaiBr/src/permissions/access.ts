@@ -19,6 +19,36 @@ export async function list(p:Settings){
   .map(t=>({id:t.id!,title:clean(t.title||''),origin:site(t.url),active:!!t.active}))
 }
 
+export async function findAuthorizedTabByTarget(p:Settings,targetOrUrl:string){
+ const raw=targetOrUrl.trim()
+ if(!raw)return undefined
+ const needle=raw.toLowerCase()
+ const wantOrigin=site(raw)
+ let wantHost=''
+ try{if(wantOrigin)wantHost=new URL(wantOrigin).hostname.replace(/^www\./i,'').toLowerCase()}catch{}
+ const tabs=await chrome.tabs.query({})
+ const auth=tabs.filter(t=>t.id!=null&&allowed(p,t.id,t.url||'',t.incognito))
+ if(wantOrigin){
+  const byOrigin=auth.find(t=>site(t.url)===wantOrigin)
+  if(byOrigin)return byOrigin
+  if(wantHost){
+   const byHost=auth.find(t=>{
+    try{return new URL(t.url||'').hostname.replace(/^www\./i,'').toLowerCase()===wantHost}catch{return false}
+   })
+   if(byHost)return byHost
+  }
+ }
+ const exactTitle=auth.find(t=>clean(t.title||'').toLowerCase()===needle)
+ if(exactTitle)return exactTitle
+ return auth.find(t=>{
+  const title=clean(t.title||'').toLowerCase()
+  const origin=site(t.url).toLowerCase()
+  let host=''
+  try{if(origin)host=new URL(origin).hostname.replace(/^www\./i,'')}catch{}
+  return title.includes(needle)||host===needle||host.startsWith(needle+'.')||origin.includes(needle)
+ })
+}
+
 export async function active(){
  return (await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0]
 }

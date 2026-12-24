@@ -256,13 +256,58 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 			return reply, attempted, err
 		}
 		outcome := executeFunctionCall(execCtx, b.siriDeviceID, call, measuredExecute)
+		if call.Name == "browser_dom_action" {
+			var op, msg string
+			var replyObj commandReply
+			if rawOp, exists := call.Args["operation"]; exists {
+				_ = json.Unmarshal(rawOp, &op)
+			}
+			// Re-run structured log from the captured outcome.
+			replyObj.OK = outcome.action.OK != nil && *outcome.action.OK
+			replyObj.Message = outcome.action.Result
+			if code, ok := outcome.result["error_code"].(string); ok {
+				replyObj.ErrorCode = code
+			} else if code, ok := outcome.result["error"].(string); ok {
+				replyObj.ErrorCode = code
+			}
+			var bData browserReplyData
+			if be, ok := outcome.result["execution_backend"].(string); ok {
+				bData.ExecutionBackend = be
+			}
+			if ec, ok := outcome.result["extension_connected"].(bool); ok {
+				bData.ExtensionConnected = &ec
+			}
+			if ba, ok := outcome.result["browser_authorized"].(bool); ok {
+				bData.BrowserAuthorized = &ba
+			}
+			if tid, ok := outcome.result["tab_id"].(int); ok {
+				bData.TabID = tid
+			}
+			if tm, ok := outcome.result["transport_ms"].(int64); ok {
+				bData.TransportMS = tm
+			}
+			if dm, ok := outcome.result["dom_execution_ms"].(int64); ok {
+				bData.DomExecutionMS = dm
+			}
+			if wm, ok := outcome.result["page_wait_ms"].(int64); ok {
+				bData.PageWaitMS = wm
+			}
+			if vm, ok := outcome.result["verification_ms"].(int64); ok {
+				bData.VerificationMS = vm
+			}
+			if fr, ok := outcome.result["fallback_reason"].(string); ok {
+				bData.FallbackReason = fr
+			}
+			msg = replyObj.ErrorCode
+			b.logBrowserOperation("", "", b.siriDeviceID, "deterministic_browser_read", op, replyObj, bData, 0, "none", 0, msg, nil)
+		}
 		succeeded := outcome.action.Outcome == "executed" && outcome.action.OK != nil && *outcome.action.OK
 		reply := conciseSiriActionReply(outcome.action)
 		model := "native-router"
 
 		if succeeded {
-			if isDataQueryIntent(call) || call.Name == "calculator_action" {
-				// Preserve live hardware/status/Bluetooth/Calculator verified results verbatim with zero AI calls.
+			if isDataQueryIntent(call) || call.Name == "calculator_action" || call.Name == "browser_dom_action" {
+				// Preserve live hardware/status/Bluetooth/Calculator/EXPaiBr verified results verbatim with zero AI calls.
 				if len(reply) > siriMaxReplyBytes {
 					reply = truncateUTF8(reply, siriMaxReplyBytes-3) + "..."
 				}
@@ -292,6 +337,10 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 					}
 				}
 			}
+		} else if call.Name == "browser_dom_action" {
+			if len(reply) > siriMaxReplyBytes {
+				reply = truncateUTF8(reply, siriMaxReplyBytes-3) + "..."
+			}
 		} else {
 			reply = limitSiriOneLiner(reply, siriPersonalityMaxWords)
 		}
@@ -310,9 +359,9 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		return res
 	}
 
-	if (classified.Kind == taskKindComplexBrowser || classified.Kind == taskKindVisualAutopilot) &&
-		((b.terra != nil && (b.visualAICfg.terraEnabled() || b.visualAICfg.azureConfigured())) || (b.ai != nil && b.ai.apiKey != "")) {
-		if b.terra != nil && b.visualAICfg.visualPrimary() == "aicredits" && b.costLedger != nil && !(classified.ExecutionMode == "semantic" && len(controlList(message)) > 0) {
+	if classified.Kind == taskKindComplexBrowser || (classified.Kind == taskKindVisualAutopilot &&
+		((b.terra != nil && (b.visualAICfg.terraEnabled() || b.visualAICfg.azureConfigured())) || (b.ai != nil && b.ai.apiKey != ""))) {
+		if classified.Kind == taskKindVisualAutopilot && b.terra != nil && b.visualAICfg.visualPrimary() == "aicredits" && b.costLedger != nil && !(classified.ExecutionMode == "semantic" && len(controlList(message)) > 0) {
 			if err := b.costLedger.CanSpendVisual(0); err != nil {
 				msg := "Visual AI budget reached, try later."
 				if errors.Is(err, errVisualCreditsExhausted) {
@@ -326,16 +375,19 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		taskReqID := "siri-" + siriFingerprint(message)[:16] + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 		task, created, err := b.visualTasks.create(callerFingerprint(b.siriToken), b.siriDeviceID, taskReqID, message, time.Now())
 		if err != nil {
-			res := siriResponse{OK: false, Reply: "Could not queue visual task.", Model: "hybrid-router", LatencyMS: time.Since(started).Milliseconds()}
+			res := siriResponse{OK: false, Reply: "Could not queue browser/visual task.", Model: "hybrid-router", LatencyMS: time.Since(started).Milliseconds()}
 			b.logSiriRequest(res, lat, "failed")
 			return res
 		}
 		taskID := task.snapshot().TaskID
 		task.setTaskKind(string(classified.Kind), time.Now())
+		if classified.Kind == taskKindComplexBrowser {
+			task.setBackend("expaibr_dom", "dedicated_browser_native_route", time.Now())
+		}
 		if created {
 			if err := b.visualTasks.enqueue(task, b.runVisualTask); err != nil {
 				b.visualTasks.discard(task)
-				res := siriResponse{OK: false, Reply: "Visual task queue is full.", Model: "hybrid-router", LatencyMS: time.Since(started).Milliseconds()}
+				res := siriResponse{OK: false, Reply: "Task queue is full.", Model: "hybrid-router", LatencyMS: time.Since(started).Milliseconds()}
 				b.logSiriRequest(res, lat, "busy")
 				return res
 			}
@@ -344,15 +396,22 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		if len(shortID) > 8 {
 			shortID = shortID[:8]
 		}
+		modelName := "hybrid-router"
+		routeName := "async_visual"
+		ackReply := "Started task " + shortID + " on your PC."
+		if classified.Kind == taskKindComplexBrowser {
+			routeName = "async_browser"
+			ackReply = "Started browser task " + shortID + " via EXPaiBr."
+		}
 		// Immediately acknowledge with task ID; execution is fully decoupled from the Siri HTTP request context.
 		res := siriResponse{
 			OK:        true,
-			Reply:     "Started task " + shortID + " on your PC.",
-			Model:     "hybrid-router",
+			Reply:     ackReply,
+			Model:     modelName,
 			LatencyMS: time.Since(started).Milliseconds(),
 			TaskID:    taskID,
 		}
-		b.logSiriRequest(res, lat, "async_visual")
+		b.logSiriRequest(res, lat, routeName)
 		return res
 	}
 

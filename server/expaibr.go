@@ -24,6 +24,8 @@ type browserEvent struct {
 	Run             string   `json:"run,omitempty"`
 	Phase           string   `json:"phase,omitempty"`
 	Mode            string   `json:"mode,omitempty"`
+	Connected       *bool    `json:"connected,omitempty"`
+	Armed           *bool    `json:"armed,omitempty"`
 	Autopilot       bool     `json:"autopilot,omitempty"`
 	Objective       string   `json:"objective,omitempty"`
 	Operation       string   `json:"operation,omitempty"`
@@ -42,8 +44,22 @@ type browserEvent struct {
 type browserSessionStatus struct {
 	Phase     string    `json:"phase"`
 	Mode      string    `json:"mode,omitempty"`
+	Connected bool      `json:"connected"`
+	Armed     bool      `json:"armed"`
 	Autopilot bool      `json:"autopilot"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (b *bridge) deviceBrowserStatus(deviceID string) (connected, authorized bool, mode string) {
+	b.sessionsM.RLock()
+	session := b.sessions[deviceID]
+	b.sessionsM.RUnlock()
+	if session == nil {
+		return false, false, ""
+	}
+	session.browserMu.Lock()
+	defer session.browserMu.Unlock()
+	return session.browserConnected, session.browserArmed || session.browserAutopilot, session.browserMode
 }
 
 type browserRun struct {
@@ -53,7 +69,7 @@ type browserRun struct {
 }
 
 var browserKey = regexp.MustCompile("^[a-fA-F0-9-]{32,36}$")
-var browserPhase = regexp.MustCompile("^(Idle|Queued|Thinking|Observing|Executing|Waiting for page|Waiting for user|Recovering|Paused|Completed|Partially completed|Failed|Cancelled|Budget exhausted)$")
+var browserPhase = regexp.MustCompile("^(Idle|Ready|Queued|Thinking|Observing|Executing|Waiting for page|Waiting for user|Recovering|Paused|Completed|Partially completed|Failed|Cancelled|Budget exhausted|Disconnected)$")
 var browserModeLabel = regexp.MustCompile("^(Restricted|Trusted sites|Browser Autopilot)$")
 
 func (b *bridge) browserCapabilities(id string) map[string]any {
@@ -92,10 +108,18 @@ func (b *bridge) handleBrowser(s *deviceSession, e browserEvent) {
 	case "state":
 		if browserPhase.MatchString(e.Phase) {
 			s.browserState = e.Phase
-			mode := s.browserMode
 			if browserModeLabel.MatchString(e.Mode) {
-				mode = e.Mode
-				s.browserMode = mode
+				s.browserMode = e.Mode
+			}
+			if e.Connected != nil {
+				s.browserConnected = *e.Connected
+			} else {
+				s.browserConnected = e.Phase != "Disconnected"
+			}
+			if e.Armed != nil {
+				s.browserArmed = *e.Armed
+			} else if e.Autopilot {
+				s.browserArmed = true
 			}
 			s.browserAutopilot = e.Autopilot
 			s.browserUpdatedAt = time.Now().UTC()

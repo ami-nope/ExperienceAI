@@ -2,44 +2,49 @@
 
 Date: 2026-12-24
 
-This document strictly distinguishes **automated tests**, **real local Chromium + native messaging host tests**, and **unverified live VPS / iPhone Siri checks**.
+This document strictly distinguishes **automated mock tests**, **real local Chromium + native messaging host tests**, and **unverified live VPS / signed-in Netflix / iPhone Siri checks**.
 
-## Verification Matrix
+## Root Causes Fixed After `e4bf9e7`
 
-| # | Requirement | Test Scope | Status | Evidence |
+1. **Complex browser tasks entered desktop Visual Autopilot**: `taskKindComplexBrowser` routed into `runHybridVisualTask`, sending `visual_task_start`, calling `list_windows`, focusing Chrome, capturing desktop screenshots, and spending 5 Luna turns. Replaced with dedicated `runBrowserNativeTask` in `server/browser_executor.go`.
+2. **Desktop Visual Autopilot gated `browser_dom_action`**: `RestrictedCommandDispatcher.cs` rejected task-scoped `browser_dom_action` when `_visualGate.IsEnabled == false`. Removed `"browser_dom_action"` from the desktop visual gate check so Browser Autopilot operates independently.
+3. **Ambiguous `null`-based silent fallback & missing provenance**: Replaced `BrowserCompanion.TryExecute` returning `null` with explicit `BrowserCompanion.ExecuteAsync` returning `execution_backend`, `extension_connected`, `browser_authorized`, explicit error codes (including `action_outcome_unknown` vs `transport_timeout`), and phase timings. `NativeBrowserAutomation.cs` never silently falls back to `Win32BrowserAutomationBackend`.
+4. **JSON camelCase serialization mismatch**: `NativeBrowserAutomation.cs` used default PascalCase `JsonSerializer.SerializeToElement` instead of `JsonSerializerDefaults.Web`; caught by `Native.ps1` and fixed with `WebJson`.
+5. **SPA Search toggle transition bug**: In `EXPaiBr/src/content/index.ts`, replacing `<button aria-label="Search">` with `<input aria-label="Search">` fooled the post-click check `find(label).length === 0`. Fixed with `!el.isConnected || (!visible(el) && !find(label).some(c => role(c) === origRole))`.
+6. **Spurious `native_action_cancel` on task completion**: In `server/browser_executor.go`, calling `task.finish` cancelled `ctx`, triggering the cancel watcher goroutine after completion. Guarded with `stopWatch()` before `finish`.
+7. **Omitted `inference_requests: 0` in JSONL**: Changed `logRecord.InferenceRequests` to `*int` so `"inference_requests":0` is emitted on every `browser_operation` record.
+
+## Measured Local Performance vs Targets
+
+| Operation | Target | Measured (Real Chromium + `EXPaiBr.Host.exe`) | AI Calls | Screenshots |
 | --- | --- | --- | --- | --- |
-| 1 | Extension installation & ID pinning | Real Chromium 161.0.8219.4 (`tests/chromium.mjs`) | Verified | Loaded `chrome-extension://nkjnkkpibenkbdadagcoakomaklaebei/worker.js` |
-| 2 | Native messaging registration & host build | Windows HKCU + `EXPaiBr.Host.exe` (`tests/Native.ps1`) | Verified | `native messaging pong ms 1`; registry backed up & restored cleanly |
-| 3 | Windows client connectivity & pipe pinning | Windows `BrowserCompanion` + `Peer.exe` (`tests/Native.ps1`) | Verified | `read_headings`, `find_section`, disconnect & reconnect passed (`NATIVE_E2E=0`) |
-| 4 | VPS communication & protocol v2 probe | Go WebSocket test (`TestBrowserCapabilitiesProbeV2`) + C# `BrowserCompanionTests` | Verified (simulated) | Verified `probe` -> `capabilities` v2 handshake and older-v1 mismatch diagnostic |
-| 5 | Server assistance (Gemini, Luna Decisions, fenced JSON, timeout reply) | Go tests (`expaibr_test.go`) | Verified (simulated) | Verified `choose`, `classify_state`, markdown-fence stripping, and correlated replies |
-| 6 | Persistent Browser Autopilot permission | Unit (`core.test.mjs`) + Chromium (`chromium.mjs`) | Verified | Persisted in `chrome.storage.local`, reconciled against `chrome.permissions.contains`, survived tab close/open |
-| 7 | Direct DOM reading (title + headings + glossary + article + tables) | Real Chromium (`site.html`) + Go Siri router tests | Verified | `read section headings` (46 ms), `find the glossary section` (9 ms), `read article` (7 ms), `tables` (6 ms) |
-| 8 | Background tab navigation & switch | Real Chromium (`chromium.mjs`) | Verified | `open /more` (55 ms) kept Autopilot armed; `switch to tab` (6 ms) |
-| 9 | Search execution (SPA form + results) | Real Chromium (`chromium.mjs`) | Verified | `search for Breaking Bad` (246 ms) updated `#results` |
-| 10 | Delayed SPA loading & transitions | Real Chromium (`chromium.mjs`) | Verified | `click Choose AMIYA then wait for Search` (325 ms, `aria-busy` cleared, 0 dialogs) |
-| 11 | Dynamic DOM transition (`history.pushState`) | Real Chromium (`chromium.mjs`) | Verified | `click Breaking Bad Show Page` (24 ms) updated `main h1` |
-| 12 | Cancellation & pause/resume | Real Chromium (`chromium.mjs`) | Verified | `wait for Absent` -> pause -> resume -> cancel -> `Cancelled` |
-| 13 | Emergency stop | Real Chromium (`chromium.mjs`) | Verified | `stop` cancelled task and disarmed immediately |
-| 14 | Website permission revocation | Real Chromium (`chromium.mjs`) + unit test | Verified | `revoke` cleared `armed=false`, `mode=Restricted`, storage, and history |
-| 15 | Siri-compatible remote browser task execution | Go `TestRemoteSiriBrowserReadsAndConcreteMultiStepPlans` | Verified (simulated) | Zero-AI `read_headings` & `find_section` verbatim replies; concrete multi-step Netflix & Wikipedia plans |
-| 16 | Reconnection after component restart | C# `ClearVpsForward` delegate fix + `Native.ps1` | Verified | Stale disconnect no longer clears reconnected socket |
-| 17 | Stale element rejection | Real Chromium (`chromium.mjs`) | Verified | Checked against live DOM `refs` validity before dispatch |
-| 18 | Smooth ~60 FPS animated orb | Real Chromium (`chromium.mjs`) | Verified | Measured `rAF Hz 59.8` with GPU-composited transforms |
+| Native messaging ping/pong | — | `2 ms` | 0 | 0 |
+| `read_title` (warm) | < 1,000 ms | `13 ms` | 0 | 0 |
+| `read_headings` (`limit: 3`, incl. Shadow DOM + same-origin iframe) | < 1,000 ms | `8 ms` | 0 | 0 |
+| `find_section` (`glossary`) | < 1,000 ms | `8 ms` | 0 | 0 |
+| `read_article` | < 1,000 ms | `8 ms` | 0 | 0 |
+| `list_tabs` | < 1,000 ms | `2 ms` | 0 | 0 |
+| `switch_tab` (by title) | < 1,000 ms | `11 ms` | 0 | 0 |
+| `select_profile` (`AMIYA`, 220 ms SPA load) | — | `322 ms` | 0 | 0 |
+| `select_profile` (already selected skip) | — | `ok=true, already_completed=true` | 0 | 0 |
+| `search` (hidden Search toggle → input → submit, 160 ms SPA load) | — | `314 ms` | 0 | 0 |
+| `click_element` (show page transition) | — | `25 ms` | 0 | 0 |
+| `play_media` (real `<video>` playing & advancing) | — | `801 ms` (`transport_ms: 12`, `dom_execution_ms: 790`, `readyState: 4`) | 0 | 0 |
+| UI orb animation | ~60 FPS | `59.8 Hz` | 0 | 0 |
 
-## Automated Suites Executed
+## Automated & Local Integration Suites Executed
 
 - **EXPaiBr unit tests**: `npm test` — `4 pass, 0 fail`
 - **EXPaiBr production build**: `npm run build` (`tsc --noEmit && vite build && node bundle.mjs`) — `0 errors`, output in `EXPaiBr/dist/`
-- **EXPaiBr real Chromium integration**: `node tests/chromium.mjs` — `PASS 161.0.8219.4`
-- **End-to-end Windows Native Messaging Host + Chromium**: `EXPaiBr\tests\Native.ps1` — `NATIVE_E2E=0` (`pong 1 ms`, remote `read_headings` & `find_section`, reconnect verified; also caught & fixed `"providers": null` Zod rejection!)
-- **Go server test suite with race detector**: `go test -C server -race -count=1 ./...` — `PASS` (`5.095s`)
-- **Go vet & build**: `go vet -C server ./...` and `go build` — `PASS`
-- **.NET test suite**: `dotnet test ExperienceAI.Tests\ExperienceAI.Tests.csproj -c Debug` — `112 passed, 0 failed`
-- **Windows Release build**: `dotnet build ExperienceAI\ExperienceAI.csproj -c Release` — `0 Warnings, 0 Errors`
-- **Native Messaging Host build**: `dotnet build EXPaiBr\native-host\EXPaiBr.Host.csproj -c Release` — `0 Warnings, 0 Errors`
+- **Real Chromium integration**: `node tests/chromium.mjs` — `PASS 161.0.8219.4` (Shadow DOM, same-origin iframe, SPA Search toggle, profile→search→show transition, background tab open, title-based tab switch, pause/resume/cancel, Emergency Stop, permission revocation)
+- **Real Windows Native Messaging Host + Chromium (`EXPaiBr\tests\Native.ps1`)**: **PASS** (exit `0`), with desktop Visual Autopilot **OFF**: verified `read_title`, `read_headings(limit=3)`, `find_section`, `switch_tab`, `dom_element_not_found`, `select_profile`, already-selected `select_profile`, hidden-toggle `search`, `click_element`, `play_media` (`playback.playing=true, advancing=true`), camelCase JSON provenance (`execution_backend: "expaibr_dom"`), and disconnect/reconnect.
+- **Go server test suite with race detector**: `go test -C server -race -count=1 ./...` — `PASS` (`5.100s`), including `server/browser_executor_test.go` covering: no desktop fallback, skipped already-selected profile, rejected paused playback, `action_outcome_unknown` no-retry stop, disconnected actionable failure, all 6 natural-language 0-LLM reads/tab switches, Luna Decisions disambiguation on ambiguous results, `native_action_cancel` propagation, auth state sync, and 17-field JSONL observability logs.
+- **Go vet & build**: `go vet -C server ./...` (`0 issues`) & `go build -C server` (`0 errors`).
+- **.NET unit tests**: `dotnet test ExperienceAI.Tests\ExperienceAI.Tests.csproj -c Debug` — `114 passed, 0 failed` (plus re-run of `BrowserCompanionTests` `5/5 passed` after `WebJson` fix).
+- **Windows Release build**: `dotnet build ExperienceAI\ExperienceAI.csproj -c Release` — `0 Warnings, 0 Errors`.
+- **Native Messaging Host Release build & install**: `EXPaiBr.Host.exe` rebuilt and registered via `Install.ps1` pointing to `ExperienceAI\bin\Release\net10.0-windows10.0.19041.0\ExperienceAI.exe`.
 
-## Not Yet Verified Live
+## Not Yet Verified Against Live Production Services
 
-- **Live deployed VPS WebSocket & AI providers** (Gemini, Luna Decisions, GPT-6 Luna, GPT-6.1 Terra, Azure): provider API keys and the production VPS service are not hosted on this Windows development machine. Deploy `server/` to the VPS first and re-probe from EXPaiBr's **Advanced diagnostics** panel.
-- **Live iPhone Siri Shortcut invocation**: must be executed from the iPhone after deploying the updated Go server and restarting `ExperienceAI.exe`.
+- **Live VPS deployment & remote WebSocket/Siri chain**: `https://experienceai.amii.lol/healthz` responded `200 {"status":"ok"}`, but SSH deployment access and the production Siri bearer token are not present in this workspace. Deploy `server/` from this commit to the VPS and restart `experienceai-bridge` before running a live iPhone Siri request.
+- **Live signed-in Chrome Netflix session**: This environment only ran headless Chromium against the deterministic local SPA fixture (`EXPaiBr/tests/site.html`). After deploying the updated VPS binary and reloading `EXPaiBr/dist` in Chrome, test `"Open Netflix, select my AMIYA profile, search for Breaking Bad, and play the requested show."` on your real signed-in Chrome Netflix session (note: DRM/autoplay prompts remain respected and will report `partially_completed` / `action_verification_failed` rather than faking playback).

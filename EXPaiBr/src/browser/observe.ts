@@ -1,4 +1,4 @@
-import {allowed,site,type Settings,type Step,type Evidence} from './schema.ts'
+import {allowed,site,BrowserActionError,type Settings,type Step,type Evidence,type BrowserErrorCode} from './schema.ts'
 import {check} from '../permissions/access'
 
 export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false):Promise<Evidence>{
@@ -11,7 +11,10 @@ export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,i
  try{
   const res=await chrome.tabs.sendMessage(tab,{kind:'dom',origin:site(t.url),run,id,action,approved,overlay:p.overlay},{frameId:0})
   signal.throwIfAborted()
-  if(!res?.data)throw Error(res?.error||'No page evidence')
+  if(!res?.data){
+   if(res?.errorCode)throw new BrowserActionError(res.errorCode as BrowserErrorCode,res?.error||'No page evidence')
+   throw Error(res?.error||'No page evidence')
+  }
   await check(p,tab)
   return res.data
  }finally{signal.removeEventListener('abort',stop)}

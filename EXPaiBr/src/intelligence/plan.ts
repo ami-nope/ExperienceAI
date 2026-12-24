@@ -4,7 +4,7 @@ export function parse(text:string){
  for(const raw of text.split(/\s+then\s+(?=(?:[^"]*"[^"]*")*[^"]*$)/i)){
   const s=raw.trim().replace(/^please\s+/i,'')
   const sec=s.match(/^find (?:the )?([A-Za-z0-9 _-]{2,48}) section(?: (?:of|on|in) (?:the |this )?(?:current )?(?:webpage|page))?$/i)
-  const m=s.match(/^(click|focus|expand|wait for|play|pause|scroll|search(?: for)?|open|navigate(?: to)?|go to|switch to tab) (.+)$/i)
+  const m=s.match(/^(click|focus|expand|wait for|play|pause|scroll|search(?: for)?|open|navigate(?: to)?|go to|switch to tab|switch to) (.+)$/i)
   const pair=s.match(/^(insert|select) "([^"]+)" (?:in|into|from) (.+)$/i)
   if(sec)actions.push({op:'section',target:sec[1].trim()})
   else if(pair)actions.push({op:pair[1].toLowerCase(),target:pair[3],value:pair[2]})
@@ -12,12 +12,13 @@ export function parse(text:string){
    const verb=m[1].toLowerCase(), v=m[2].replace(/^"(.*)"$/,'$1')
    if(verb.startsWith('search'))actions.push({op:'search',value:v})
    else if(verb==='scroll')actions.push({op:verb,value:v})
-   else if(verb.startsWith('switch'))actions.push({op:'switch',tab:Number(v)})
+   else if(verb==='switch to tab')actions.push({op:'switch',tab:Number(v)})
+   else if(verb==='switch to')actions.push({op:'switch',target:v.replace(/\s+tab$/i,'').trim()})
    else if(/^(open|navigate|go)/.test(verb))actions.push({op:verb==='open'?'open':'navigate',url:v})
    else actions.push({op:verb==='wait for'?'wait':verb,target:v})
   }else{
    const key=s.toLowerCase().replace(/^(read |show |list |extract |go |capture )/,'').replace(/^(the |visible )/,'').replace(/ (page|tab)$/,'')
-   const op=({text:'read',page:'read',screenshot:'snapshot','authorized tabs':'tabs','section headings':'headings'} as Record<string,string>)[key]??key
+   const op=({text:'read',page:'read',screenshot:'snapshot','authorized tabs':'tabs','section headings':'headings','page title':'title','title':'title'} as Record<string,string>)[key]??key
    actions.push({op})
   }
  }

@@ -8,12 +8,37 @@ export function site(raw=''){
 export function clean(s:string,n=100){return sensitive.test(s)?'':s.replace(/https?:\/\/\S+/g,'[link]').replace(/\S+@\S+\.\S+/g,'[email]').replace(/[\w-]{32,}/g,'[redacted]').replace(/\s+/g,' ').trim().slice(0,n)}
 const name=z.string().min(1).max(160).refine(v=>!sensitive.test(v))
 const url=z.string().max(512).refine(v=>!!site(v))
+export type BrowserErrorCode=
+ |'extension_disconnected'
+ |'browser_authorization_missing'
+ |'target_tab_unavailable'
+ |'unsupported_operation'
+ |'permission_denied'
+ |'dom_element_not_found'
+ |'page_loading'
+ |'action_verification_failed'
+ |'transport_timeout'
+ |'action_outcome_unknown'
+ |'sensitive_field_blocked'
+
+export class BrowserActionError extends Error{
+ code:BrowserErrorCode
+ constructor(code:BrowserErrorCode,message:string){
+  super(message)
+  this.name='BrowserActionError'
+  this.code=code
+ }
+}
+
 export const step=z.union([
- z.strictObject({op:z.enum(['read','article','headings','paragraphs','tables','links','controls','status','tabs','reload','back','forward','close','snapshot'])}),
+ z.strictObject({op:z.enum(['read','article','title','check_playback','paragraphs','tables','links','controls','status','tabs','reload','back','forward','close','snapshot'])}),
+ z.strictObject({op:z.literal('headings'),limit:z.number().int().min(1).max(50).optional()}),
  z.strictObject({op:z.enum(['navigate','open']),url}),
  z.strictObject({op:z.literal('switch'),tab:z.number().int().positive()}),
+ z.strictObject({op:z.literal('switch'),target:name}),
  z.strictObject({op:z.literal('scroll'),value:z.enum(['up','down','top','bottom'])}),
- z.strictObject({op:z.enum(['click','expand','focus','play','pause','wait','section']),target:name}),
+ z.strictObject({op:z.enum(['click','expand','focus','play','pause','wait','section','select_profile']),target:name}),
+ z.strictObject({op:z.literal('play_media'),target:name.optional()}),
  z.strictObject({op:z.enum(['insert','select']),target:name,value:name}),
  z.strictObject({op:z.literal('search'),value:name})
 ])
@@ -22,6 +47,15 @@ export type Step=z.infer<typeof step>
 export type Control={id:string,name:string,role:string,link?:string}
 export type Heading={level:number,text:string}
 export type TabSummary={id:number,title:string,origin:string,active:boolean}
+export type PlaybackState={
+ playing:boolean,
+ paused:boolean,
+ readyState:number,
+ currentTime:number,
+ duration:number,
+ advancing:boolean,
+ srcPresent:boolean
+}
 export type Evidence={
  controls:Control[],
  text:string,
@@ -30,6 +64,9 @@ export type Evidence={
  headings?:Heading[],
  sectionText?:string,
  tabs?:TabSummary[],
+ playback?:PlaybackState,
+ alreadyCompleted?:boolean,
+ tabId?:number,
  readyMs:number,
  queryMs:number,
  actionMs:number,

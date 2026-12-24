@@ -120,7 +120,7 @@ function App({panel}:{panel:boolean}){
   </form>
 
   {s.approval&&<div className="notice">{s.approval}<button onClick={()=>act('approve')}>Approve once</button></div>}
-  {(error||s.error)&&<div className="notice">{error||s.error}{s.error&&<p>Last verified: {s.steps[s.index-1]?.op||'none'} · Remaining: {s.steps.slice(s.index).map(a=>a.op).join(', ')||s.objective}</p>}</div>}
+  {(error||s.error)&&<div className="notice">{error||s.error}{s.error&&<p>Backend: {s.executionBackend}{s.lastErrorCode?' · Error: '+s.lastErrorCode:''} · Last verified: {s.steps[s.index-1]?.op||'none'} · Remaining: {s.steps.slice(s.index).map(a=>a.op).join(', ')||s.objective}</p>}</div>}
 
   <nav className="flex items-center gap-2">
    <button disabled={!s.running||!!s.approval} onClick={()=>act(s.phase==='Paused'?'resume':'pause')}>{s.phase==='Paused'?<><Play/> Resume</>:<><Pause/> Pause</>}</button>
@@ -155,6 +155,7 @@ function App({panel}:{panel:boolean}){
      <p>Protocol compatible: {s.vpsProtocolCompatible?'Yes (v'+s.protocolVersion+')':'No'}</p>
      <p>Broad host permission: {p.autopilotGranted?'Granted':'Not granted'}</p>
      <p>Active mode: {p.mode} · Armed: {String(p.armed)}</p>
+     <p>Execution backend: {s.executionBackend}{s.lastErrorCode?' · Last error code: '+s.lastErrorCode:''}</p>
      <p>Diagnostic: {s.serverDiagnostic||'Healthy'}</p>
      <button onClick={()=>act('probe')}>Re-probe VPS capabilities</button>
     </div>

@@ -146,12 +146,24 @@ sudo systemctl status experienceai-bridge --no-pager
 
 | Category | Operations |
 | --- | --- |
-| Read-only (0 mutations) | `read_visible_text`, `read_article`, `read_headings`, `find_section`, `read_tables`, `read_links`, `find_elements`, `list_tabs`, `wait_transition` |
-| Navigation & tabs | `navigate`, `open_tab`, `switch_tab`, `go_back`, `go_forward` |
-| Interaction | `click_element`, `select_profile`, `search`, `insert_text`, `select_option`, `scroll` |
+| Read-only (0 mutations) | `read_title`, `read_visible_text`, `read_article`, `read_headings` (optional `limit`), `find_section`, `read_tables`, `read_links`, `find_elements`, `list_tabs`, `wait_transition`, `check_playback` |
+| Navigation & tabs | `navigate`, `open_tab`, `switch_tab` (by numeric tab ID or title/origin), `go_back`, `go_forward` |
+| Interaction | `click_element`, `select_profile` (skips cleanly if already selected), `search` (handles hidden SPA search toggles), `insert_text`, `select_option`, `scroll`, `play_media` (verifies real `<video>` playback) |
 
 Deterministic Siri examples (0 AI calls, verbatim observed results):
-- `"Read the current webpage and report its title and first three section headings."`
-- `"Find the glossary section of the current page."`
-- `"Read the article on this page."`
-- `"List open browser tabs."`
+- `"What is the title of the current webpage?"`
+- `"Read the first three headings."`
+- `"Find the glossary section."`
+- `"Read this article."`
+- `"List my browser tabs."`
+- `"Switch to the Netflix tab."`
+
+## Dedicated Browser-Native Architecture & Observability
+
+Complex browser tasks (`taskKindComplexBrowser`) run through `server/browser_executor.go` (`runBrowserNativeTask`) — completely independent of desktop Visual Autopilot (`visual_task_start`), `list_windows`, physical foreground focus, and desktop screenshots:
+
+- **No silent fallback**: `BrowserCompanion.ExecuteAsync` returns explicit error codes (`extension_disconnected`, `browser_authorization_missing`, `target_tab_unavailable`, `unsupported_operation`, `permission_denied`, `dom_element_not_found`, `page_loading`, `action_verification_failed`, `transport_timeout`, `action_outcome_unknown`, `sensitive_field_blocked`). `legacy_win32` is never invoked silently.
+- **No retry after unknown outcomes**: Timed-out or mid-flight disconnected mutating operations return `action_outcome_unknown` and halt immediately without retrying.
+- **Structured JSONL logs** (`event: "browser_operation"`): `task_id`, `request_id`, `execution_backend`, `route_reason`, `extension_connected`, `browser_authorized`, `operation`, `tab_id`, `transport_ms`, `dom_execution_ms`, `page_wait_ms`, `verification_ms`, `inference_requests`, `provider`, `total_tokens`, `fallback_reason`, `termination_reason`.
+- **Backends distinguished**: `expaibr_dom`, `legacy_win32`, `desktop_uia`, `desktop_visual`, `luna_decisions`, `luna`, `terra`.
+- ExperienceAI's activity log displays `Backend: expaibr_dom` (and any `fallback_reason` / `error_code`), and EXPaiBr's error notice & **Advanced diagnostics** panel show `execution_backend` and `lastErrorCode`.

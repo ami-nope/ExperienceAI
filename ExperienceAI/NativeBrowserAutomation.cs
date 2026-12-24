@@ -11,6 +11,15 @@ internal sealed record BrowserHeadingInfo(int Level, string Text);
 
 internal sealed record BrowserTabInfo(int Id, string Title, string Origin, bool Active);
 
+internal sealed record BrowserPlaybackInfo(
+    bool Playing,
+    bool Paused,
+    int ReadyState,
+    double CurrentTime,
+    double Duration,
+    bool Advancing,
+    bool SrcPresent);
+
 internal sealed record BrowserDomResult(
     bool Success,
     string Message,
@@ -24,7 +33,18 @@ internal sealed record BrowserDomResult(
     string? SectionText = null,
     IReadOnlyList<BrowserTabInfo>? Tabs = null,
     IReadOnlyDictionary<string, double>? Timings = null,
-    bool Loading = false);
+    bool Loading = false,
+    string? ExecutionBackend = null,
+    bool? ExtensionConnected = null,
+    bool? BrowserAuthorized = null,
+    int? TabId = null,
+    long? TransportMs = null,
+    long? DomExecutionMs = null,
+    long? PageWaitMs = null,
+    long? VerificationMs = null,
+    string? FallbackReason = null,
+    BrowserPlaybackInfo? Playback = null,
+    bool AlreadyCompleted = false);
 
 internal interface IBrowserAutomationBackend
 {
@@ -408,6 +428,10 @@ internal sealed class NativeBrowserAutomationCapability(
 {
     private static readonly string[] BlockedCredentialTerms =
         ["password", "passcode", "cookie", "secret", "token", "otp", "2fa", "cvv", "api key"];
+    private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
     private readonly IBrowserAutomationBackend _backend = backend ?? new Win32BrowserAutomationBackend(windowManager, apps);
 
     internal async Task<CommandReply> ExecuteAsync(RemoteCommand command, CancellationToken cancellationToken)
@@ -415,8 +439,9 @@ internal sealed class NativeBrowserAutomationCapability(
         var op = command.Operation?.Trim().ToLowerInvariant();
         if (op is not (
             "navigate" or "find_elements" or "click_element" or "select_profile" or "search" or "wait_transition" or "read_visible_text" or
-            "read_article" or "read_headings" or "find_section" or "list_tabs" or "switch_tab" or "open_tab" or
-            "scroll" or "select_option" or "insert_text" or "go_back" or "go_forward" or "read_tables" or "read_links"))
+            "read_article" or "read_title" or "read_headings" or "find_section" or "list_tabs" or "switch_tab" or "open_tab" or
+            "scroll" or "select_option" or "insert_text" or "go_back" or "go_forward" or "read_tables" or "read_links" or
+            "check_playback" or "play_media"))
         {
             return Failure(command,
                 "operation is not on the browser_dom_action allowlist.",
@@ -431,38 +456,73 @@ internal sealed class NativeBrowserAutomationCapability(
         }
         if (op == "search" && ContainsCredentialTerm(command.Query ?? command.Text))
             return Failure(command, "Credential-related queries are blocked.", "sensitive_field_blocked");
-        if (op is "click_element" or "select_profile" or "find_section" && ContainsCredentialTerm(command.ElementName ?? command.Target))
+        if (op is "click_element" or "select_profile" or "find_section" or "switch_tab" && ContainsCredentialTerm(command.ElementName ?? command.Target))
             return Failure(command, "Interacting with credential fields is blocked.", "sensitive_field_blocked");
         if (op is "insert_text" or "select_option" &&
             (ContainsCredentialTerm(command.ElementName ?? command.Target) || ContainsCredentialTerm(command.Text ?? command.Query)))
             return Failure(command, "Credential-related text or option inputs are blocked.", "sensitive_field_blocked");
 
-        var companion = _backend is Win32BrowserAutomationBackend
-            ? await BrowserCompanion.TryExecute(command, cancellationToken).ConfigureAwait(false) : null;
-        var res = companion ?? await _backend.ExecuteAsync(command, cancellationToken).ConfigureAwait(false);
+        BrowserDomResult res;
+        if (_backend is Win32BrowserAutomationBackend)
+        {
+            res = await BrowserCompanion.ExecuteAsync(command, cancellationToken).ConfigureAwait(false);
+            // NO silent fallback. Only fall back to legacy Win32 when explicitly authorized and safe.
+            var canExplicitFallback = !res.Success &&
+                                      command.AllowLegacyFallback == true &&
+                                      res.ErrorCode is "extension_disconnected" or "unsupported_operation";
+            if (canExplicitFallback)
+            {
+                var fallbackReason = res.ErrorCode ?? "extension_unavailable";
+                var legacy = await _backend.ExecuteAsync(command, cancellationToken).ConfigureAwait(false);
+                res = legacy with
+                {
+                    ExecutionBackend = "legacy_win32",
+                    ExtensionConnected = res.ExtensionConnected,
+                    BrowserAuthorized = res.BrowserAuthorized,
+                    FallbackReason = fallbackReason
+                };
+            }
+        }
+        else
+        {
+            var custom = await _backend.ExecuteAsync(command, cancellationToken).ConfigureAwait(false);
+            res = custom with { ExecutionBackend = custom.ExecutionBackend ?? "custom_backend" };
+        }
+
+        var data = JsonSerializer.SerializeToElement(new
+        {
+            operation = op,
+            execution_backend = res.ExecutionBackend ?? "expaibr_dom",
+            extension_connected = res.ExtensionConnected,
+            browser_authorized = res.BrowserAuthorized,
+            tab_id = res.TabId,
+            transport_ms = res.TransportMs,
+            dom_execution_ms = res.DomExecutionMs,
+            page_wait_ms = res.PageWaitMs,
+            verification_ms = res.VerificationMs,
+            fallback_reason = res.FallbackReason,
+            page_title = res.PageTitle,
+            page_url = res.PageURL,
+            navigation_status = res.Message,
+            visible_text = res.VisibleText,
+            section_text = res.SectionText,
+            headings = res.Headings,
+            tabs = res.Tabs,
+            playback = res.Playback,
+            already_completed = res.AlreadyCompleted,
+            timings = res.Timings,
+            loading = res.Loading,
+            elements = res.Elements
+        }, WebJson);
+
         if (!res.Success)
         {
-            return new CommandReply(command.Id, false, res.Message,
-                res.PageTitle is null ? null : JsonSerializer.SerializeToElement(new { page_title = res.PageTitle }),
+            return new CommandReply(command.Id, false, res.Message, data,
                 ErrorCode: res.ErrorCode ?? "browser_dom_failed",
                 WindowActivationMs: res.WindowActivationMs);
         }
 
-        return new CommandReply(command.Id, true, res.Message,
-            JsonSerializer.SerializeToElement(new
-            {
-                operation = op,
-                page_title = res.PageTitle,
-                page_url = res.PageURL,
-                navigation_status = res.Message,
-                visible_text = res.VisibleText,
-                section_text = res.SectionText,
-                headings = res.Headings,
-                tabs = res.Tabs,
-                timings = res.Timings,
-                loading = res.Loading,
-                elements = res.Elements
-            }),
+        return new CommandReply(command.Id, true, res.Message, data,
             WindowActivationMs: res.WindowActivationMs);
     }
 

@@ -142,6 +142,12 @@ public sealed class RemoteCommand
 
     [JsonPropertyName("refresh")]
     public bool? Refresh { get; set; }
+
+    [JsonPropertyName("limit")]
+    public int? Limit { get; set; }
+
+    [JsonPropertyName("allow_legacy_fallback")]
+    public bool? AllowLegacyFallback { get; set; }
 }
 
 public sealed record NativeActionStatus(bool Active, string Action, string Target, string? CommandId = null);
@@ -312,7 +318,7 @@ public sealed class RestrictedCommandDispatcher
                 {
                     return new CommandReply(command.Id, false, "Visual action cancelled.", ErrorCode: "task_cancelled");
                 }
-            case "browser_dom_action" or "calculator_action" or "calculator_read_display" when command.TaskId is { Length: > 0 } taskId:
+            case "calculator_action" or "calculator_read_display" when command.TaskId is { Length: > 0 } taskId:
             {
                 if (!_visualGate.TryGetTaskToken(taskId, out var taskToken))
                     return new CommandReply(command.Id, false, "Visual task not locally enabled.", ErrorCode: "task_cancelled");

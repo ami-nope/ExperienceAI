@@ -20,7 +20,7 @@ internal static class BrowserCompanion
     internal const int ExpectedProtocolVersion = 2;
 
     private static readonly SemaphoreSlim Writer = new(1);
-    private static readonly ConcurrentDictionary<string, TaskCompletionSource<BrowserDomResult>> Pending = new();
+    private static readonly ConcurrentDictionary<string, (TaskCompletionSource<BrowserDomResult> Source, bool Mutating)> Pending = new();
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
@@ -30,7 +30,9 @@ internal static class BrowserCompanion
     private static volatile NamedPipeServerStream? _peer;
     private static volatile bool _armed;
     private static volatile bool _autopilot;
+    private static volatile string _mode = "Restricted";
     private static volatile Func<byte[], Task>? _forward;
+    internal static Func<RemoteCommand, CancellationToken, Task<BrowserDomResult>>? ExecuteOverride;
     private static volatile bool _vpsProtocolCompatible;
     private static volatile bool _serverAssistanceAvailable;
     private static int _vpsProtocolVersion;
@@ -45,6 +47,9 @@ internal static class BrowserCompanion
     internal static event Action<string, bool>? Status;
     internal static event Action<BrowserHealthSnapshot>? HealthChanged;
     internal static Func<bool>? CanSample;
+
+    internal static (bool Connected, bool Armed, bool Autopilot, string Mode) GetAuthorizationState() =>
+        (_peer != null, _armed, _autopilot, _mode);
 
     internal static BrowserHealthSnapshot GetHealth()
     {
@@ -195,10 +200,38 @@ internal static class BrowserCompanion
             }
             _probeCts?.Cancel();
             PublishHealth();
+            _ = PushBrowserStateToVpsAsync("Ready");
             return;
         }
 
         await Send(message).ConfigureAwait(false);
+    }
+
+    private static async Task PushBrowserStateToVpsAsync(string phase)
+    {
+        var forward = _forward;
+        if (forward is null)
+            return;
+        try
+        {
+            var connected = _peer != null;
+            var payload = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                v = 1,
+                kind = "state",
+                id = Guid.NewGuid().ToString("D"),
+                phase = connected ? phase : "Disconnected",
+                mode = _mode,
+                connected,
+                armed = connected && _armed,
+                autopilot = connected && _autopilot,
+                running = false
+            }, Json);
+            await forward(payload).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Net.WebSockets.WebSocketException)
+        {
+        }
     }
 
     private static void PublishHealth()
@@ -249,9 +282,19 @@ internal static class BrowserCompanion
                     if (id.Length > 64 || (!greeted && kind != "hello")) break;
                     if (kind is "hello" or "ping")
                     {
+                        var wasArmed = _armed;
+                        var wasAutopilot = _autopilot;
+                        var wasMode = _mode;
                         greeted = true;
                         _armed = msg.TryGetProperty("armed", out var armEl) && armEl.ValueKind == JsonValueKind.True;
                         _autopilot = msg.TryGetProperty("autopilot", out var autoEl) && autoEl.ValueKind == JsonValueKind.True;
+                        if (msg.TryGetProperty("mode", out var modeEl) && modeEl.ValueKind == JsonValueKind.String &&
+                            modeEl.GetString() is { Length: > 0 and < 32 } nextMode)
+                        {
+                            _mode = nextMode;
+                        }
+                        if (kind == "hello" || wasArmed != _armed || wasAutopilot != _autopilot || wasMode != _mode)
+                            _ = PushBrowserStateToVpsAsync("Idle");
                         if (kind == "hello" && _forward != null && !_vpsProtocolCompatible)
                             _ = Task.Run(ProbeVpsCapabilitiesAsync);
                         var snap = GetHealth();
@@ -282,18 +325,25 @@ internal static class BrowserCompanion
                         _ = Task.Run(() => Sample(title, id, sample));
                     }
                     else if (kind == "halt") _sampling?.Cancel();
-                    else if (kind == "reply" && Pending.TryRemove(id, out var source))
+                    else if (kind == "reply" && Pending.TryRemove(id, out var pendingEntry))
                     {
                         var res = msg.GetProperty("result").Deserialize<BrowserDomResult>(Json);
-                        source.TrySetResult(res ?? new BrowserDomResult(false, "Malformed reply from EXPaiBr."));
+                        pendingEntry.Source.TrySetResult(res ?? new BrowserDomResult(false, "Malformed reply from EXPaiBr.",
+                            ErrorCode: "action_verification_failed", ExecutionBackend: "expaibr_dom",
+                            ExtensionConnected: true, BrowserAuthorized: _armed || _autopilot));
                     }
                     else if (kind is "state" or "assist" or "cancelAI" or "learn")
                     {
                         if (kind == "state")
                         {
                             var state = msg.GetProperty("phase").GetString()!;
+                            if (msg.TryGetProperty("armed", out var armedState))
+                                _armed = armedState.ValueKind == JsonValueKind.True;
                             if (msg.TryGetProperty("autopilot", out var autoState))
                                 _autopilot = autoState.ValueKind == JsonValueKind.True;
+                            if (msg.TryGetProperty("mode", out var modeState) && modeState.ValueKind == JsonValueKind.String &&
+                                modeState.GetString() is { Length: > 0 and < 32 } updatedMode)
+                                _mode = updatedMode;
                             if (state.Length < 32 && state.All(c => char.IsAsciiLetter(c) || c == ' '))
                                 Status?.Invoke(state, msg.GetProperty("running").GetBoolean());
                         }
@@ -326,8 +376,20 @@ internal static class BrowserCompanion
                 _sampling?.Cancel();
                 _armed = false;
                 _autopilot = false;
+                _mode = "Restricted";
                 foreach (var entry in Pending)
-                    entry.Value.TrySetResult(new(false, "EXPaiBr disconnected"));
+                {
+                    if (Pending.TryRemove(entry.Key, out var pending))
+                    {
+                        var code = pending.Mutating ? "action_outcome_unknown" : "extension_disconnected";
+                        var text = pending.Mutating
+                            ? "EXPaiBr disconnected after dispatching the action; outcome is unknown and will not be retried."
+                            : "EXPaiBr disconnected before completing the read.";
+                        pending.Source.TrySetResult(new(false, text, ErrorCode: code,
+                            ExecutionBackend: "expaibr_dom", ExtensionConnected: false, BrowserAuthorized: false));
+                    }
+                }
+                _ = PushBrowserStateToVpsAsync("Disconnected");
                 Status?.Invoke("Disconnected", false);
                 HealthChanged?.Invoke(GetHealth());
             }
@@ -357,7 +419,9 @@ internal static class BrowserCompanion
         _sampling?.Cancel();
         _armed = false;
         _autopilot = false;
+        _mode = "Restricted";
         _ = Send(new { v = 1, kind = "stop" });
+        _ = PushBrowserStateToVpsAsync("Cancelled");
     }
 
     // Upper bound of four local samples. No pixels or window titles leave the client.
@@ -392,12 +456,50 @@ internal static class BrowserCompanion
         finally { _sampling = null; }
     }
 
-    internal static async Task<BrowserDomResult?> TryExecute(RemoteCommand command, CancellationToken token)
+    private static bool IsMutatingOperation(string? operation) =>
+        operation?.Trim().ToLowerInvariant() is
+            "click_element" or "select_profile" or "search" or "insert_text" or
+            "select_option" or "play_media" or "navigate" or "open_tab" or
+            "go_back" or "go_forward" or "scroll" or "switch_tab";
+
+    internal static async Task<BrowserDomResult> ExecuteAsync(RemoteCommand command, CancellationToken token)
     {
-        if ((!_armed && !_autopilot) || _peer == null || command.Browser is "firefox") return null;
+        if (ExecuteOverride is { } overrideFn)
+            return await overrideFn(command, token).ConfigureAwait(false);
+
+        if (_peer == null)
+        {
+            return new BrowserDomResult(false,
+                "EXPaiBr extension is disconnected. Open your browser with EXPaiBr running.",
+                ErrorCode: "extension_disconnected",
+                ExecutionBackend: "expaibr_dom",
+                ExtensionConnected: false,
+                BrowserAuthorized: false);
+        }
+        if (!_armed && !_autopilot)
+        {
+            return new BrowserDomResult(false,
+                "Browser Autopilot is not authorized in EXPaiBr. Enable Browser Autopilot in the extension.",
+                ErrorCode: "browser_authorization_missing",
+                ExecutionBackend: "expaibr_dom",
+                ExtensionConnected: true,
+                BrowserAuthorized: false);
+        }
+        if (string.Equals(command.Browser, "firefox", StringComparison.OrdinalIgnoreCase))
+        {
+            return new BrowserDomResult(false,
+                "EXPaiBr only supports Chromium browsers; Firefox is not supported.",
+                ErrorCode: "unsupported_operation",
+                ExecutionBackend: "expaibr_dom",
+                ExtensionConnected: true,
+                BrowserAuthorized: true);
+        }
+
         var id = Guid.NewGuid().ToString("N");
+        var mutating = IsMutatingOperation(command.Operation);
         var source = new TaskCompletionSource<BrowserDomResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Pending[id] = source;
+        Pending[id] = (source, mutating);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             token.ThrowIfCancellationRequested();
@@ -412,14 +514,57 @@ internal static class BrowserCompanion
                 url = command.Url,
                 browser = command.Browser,
                 direction = command.Direction,
-                value = command.Value
-            });
-            return await source.Task.WaitAsync(TimeSpan.FromSeconds(45), token);
+                value = command.Value,
+                limit = command.Limit
+            }).ConfigureAwait(false);
+            var raw = await source.Task.WaitAsync(TimeSpan.FromSeconds(45), token).ConfigureAwait(false);
+            sw.Stop();
+            long? domMs = null, waitMs = null, verifyMs = null;
+            if (raw.Timings is { } t)
+            {
+                double action = t.TryGetValue("actionMs", out var a) ? a : 0;
+                double query = t.TryGetValue("queryMs", out var q) ? q : 0;
+                double ready = t.TryGetValue("readyMs", out var r) ? r : 0;
+                double trans = t.TryGetValue("transitionMs", out var tr) ? tr : 0;
+                double verify = t.TryGetValue("verifyMs", out var v) ? v : 0;
+                domMs = (long)Math.Round(Math.Max(0, action + query));
+                waitMs = (long)Math.Round(Math.Max(0, ready + trans));
+                verifyMs = (long)Math.Round(Math.Max(0, verify));
+            }
+            var transportMs = Math.Max(0, sw.ElapsedMilliseconds - (domMs ?? 0) - (waitMs ?? 0) - (verifyMs ?? 0));
+            return raw with
+            {
+                ExecutionBackend = "expaibr_dom",
+                ExtensionConnected = true,
+                BrowserAuthorized = true,
+                TransportMs = transportMs,
+                DomExecutionMs = domMs,
+                PageWaitMs = waitMs,
+                VerificationMs = verifyMs
+            };
         }
-        catch (TimeoutException) { return new(false, "EXPaiBr verification timed out", ErrorCode: "browser_timeout"); }
+        catch (TimeoutException)
+        {
+            sw.Stop();
+            return mutating
+                ? new BrowserDomResult(false,
+                    "EXPaiBr timed out after dispatching the action; outcome is unknown and will not be retried.",
+                    ErrorCode: "action_outcome_unknown",
+                    ExecutionBackend: "expaibr_dom",
+                    ExtensionConnected: _peer != null,
+                    BrowserAuthorized: _armed || _autopilot,
+                    TransportMs: sw.ElapsedMilliseconds)
+                : new BrowserDomResult(false,
+                    "EXPaiBr timed out waiting for DOM observation.",
+                    ErrorCode: "transport_timeout",
+                    ExecutionBackend: "expaibr_dom",
+                    ExtensionConnected: _peer != null,
+                    BrowserAuthorized: _armed || _autopilot,
+                    TransportMs: sw.ElapsedMilliseconds);
+        }
         finally
         {
-            if (Pending.TryRemove(id, out _)) await Send(new { v = 1, kind = "cancel", id });
+            if (Pending.TryRemove(id, out _)) await Send(new { v = 1, kind = "cancel", id }).ConfigureAwait(false);
         }
     }
 }

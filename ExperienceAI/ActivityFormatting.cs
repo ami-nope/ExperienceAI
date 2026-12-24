@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
 using MediaColor = System.Windows.Media.Color;
@@ -185,23 +186,37 @@ internal static class ActivityEntryFormatter
             timing.Add($"Focus {actMs} ms");
         var metaLine = $"Command: {cmdName}{opSuffix}" + (timing.Count > 0 ? " · " + string.Join(" · ", timing) : "");
 
-        var detailLines = new List<string>(3);
+        var detailLines = new List<string>(4);
+        string? backend = null;
+        string? fallbackReason = null;
+        if (reply.Data is { ValueKind: JsonValueKind.Object } dataObj)
+        {
+            if (dataObj.TryGetProperty("execution_backend", out var beEl) && beEl.ValueKind == JsonValueKind.String)
+                backend = beEl.GetString();
+            if (dataObj.TryGetProperty("fallback_reason", out var frEl) && frEl.ValueKind == JsonValueKind.String)
+                fallbackReason = frEl.GetString();
+        }
+        var backendSuffix = string.IsNullOrWhiteSpace(backend)
+            ? ""
+            : (string.IsNullOrWhiteSpace(fallbackReason)
+                ? $" · Backend: {backend}"
+                : $" · Backend: {backend} (fallback: {fallbackReason})");
         string logLine;
         if (passed)
         {
             detailLines.Add($"Result: {message}");
-            detailLines.Add(metaLine);
-            logLine = $"{title}: PASS | Result: {message}";
+            detailLines.Add(metaLine + backendSuffix);
+            logLine = $"{title}: PASS | Result: {message}{backendSuffix}";
         }
         else
         {
             detailLines.Add($"Reason: {message}");
             if (!string.IsNullOrWhiteSpace(reply.ErrorCode))
                 detailLines.Add($"Error: {reply.ErrorCode}");
-            detailLines.Add(metaLine);
+            detailLines.Add(metaLine + backendSuffix);
             logLine = string.IsNullOrWhiteSpace(reply.ErrorCode)
-                ? $"{title}: FAILED | Reason: {message}"
-                : $"{title}: FAILED | Reason: {message} | Error: {reply.ErrorCode}";
+                ? $"{title}: FAILED | Reason: {message}{backendSuffix}"
+                : $"{title}: FAILED | Reason: {message} | Error: {reply.ErrorCode}{backendSuffix}";
         }
 
         return new FormattedCommandActivity(title, statusLabel, passed, string.Join(Environment.NewLine, detailLines), logLine);

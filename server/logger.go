@@ -54,6 +54,18 @@ type logRecord struct {
 	ToolOutcomes       string                     `json:"tool_outcomes,omitempty"`
 	Outcome            string                     `json:"outcome,omitempty"`
 	TerminationReason  string                     `json:"termination_reason,omitempty"`
+	ExecutionBackend   string                     `json:"execution_backend,omitempty"`
+	RouteReason        string                     `json:"route_reason,omitempty"`
+	ExtensionConnected *bool                      `json:"extension_connected,omitempty"`
+	BrowserAuthorized  *bool                      `json:"browser_authorized,omitempty"`
+	Operation          string                     `json:"operation,omitempty"`
+	TabID              int                        `json:"tab_id,omitempty"`
+	TransportMS        int64                      `json:"transport_ms,omitempty"`
+	DomExecutionMS     int64                      `json:"dom_execution_ms,omitempty"`
+	PageWaitMS         int64                      `json:"page_wait_ms,omitempty"`
+	VerificationMS     int64                      `json:"verification_ms,omitempty"`
+	InferenceRequests  *int                       `json:"inference_requests,omitempty"`
+	FallbackReason     string                     `json:"fallback_reason,omitempty"`
 	VisualInference    *visualInferenceDiagnostic `json:"visual_inference,omitempty"`
 }
 

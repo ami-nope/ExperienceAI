@@ -15,15 +15,16 @@ const healthFields={
 }
 const executeOps=z.enum([
  'navigate','select_profile','search','click_element','read_visible_text','find_elements','wait_transition',
- 'read_article','read_headings','find_section','list_tabs','switch_tab','open_tab',
- 'scroll','select_option','insert_text','go_back','go_forward','read_tables','read_links'
+ 'read_article','read_title','read_headings','find_section','list_tabs','switch_tab','open_tab',
+ 'scroll','select_option','insert_text','go_back','go_forward','read_tables','read_links',
+ 'check_playback','play_media'
 ])
 const message=z.discriminatedUnion('kind',[
  z.object({...base,kind:z.literal('pong'),...healthFields}),
  z.object({...base,kind:z.literal('health'),...healthFields}),
  z.object({...base,kind:z.literal('capabilities'),protocolVersion:z.number().int().optional(),serverAssistance:z.boolean().optional(),providers:providersSchema}),
  z.object({...base,kind:z.literal('answer'),protocolVersion:z.number().int().optional(),provider:z.string().optional(),error_code:z.string().optional(),error:z.string().optional(),plan:z.unknown().optional(),index:z.number().int().optional(),state:z.string().optional(),confidence:z.number().optional(),text:z.string().optional(),tokens:z.number().optional(),ms:z.number().optional(),cost:z.number().optional()}),
- z.object({...base,kind:z.literal('execute'),operation:executeOps,target:z.string().nullish(),query:z.string().nullish(),url:z.string().nullish(),browser:z.string().nullish(),direction:z.string().nullish(),value:z.number().nullish()}),
+ z.object({...base,kind:z.literal('execute'),operation:executeOps,target:z.string().nullish(),query:z.string().nullish(),url:z.string().nullish(),browser:z.string().nullish(),direction:z.string().nullish(),value:z.number().nullish(),limit:z.number().int().positive().max(50).nullish()}),
  z.object({...base,kind:z.literal('cancel')}),
  z.object({v:z.literal(1),kind:z.literal('stop')})
 ])
@@ -55,7 +56,7 @@ let interval:ReturnType<typeof setInterval>|undefined
 let pingAt=0
 let last=0
 const pending=new Map<string,PendingEntry>()
-let statusFlags:()=>({armed:boolean,autopilot:boolean})=()=>({armed:false,autopilot:false})
+let statusFlags:()=>({armed:boolean,autopilot:boolean,mode:string})=()=>({armed:false,autopilot:false,mode:'Restricted'})
 
 export function send(kind:string,body:object={}){
  try{port?.postMessage({v:1,kind,id:crypto.randomUUID(),...body})}catch{port?.disconnect()}
@@ -64,7 +65,7 @@ export function send(kind:string,body:object={}){
 export function ping(hello=false){
  pingAt=Date.now()
  const flags=statusFlags()
- send(hello?'hello':'ping',{armed:flags.armed,autopilot:flags.autopilot})
+ send(hello?'hello':'ping',{armed:flags.armed,autopilot:flags.autopilot,mode:flags.mode})
 }
 
 export function probeCapabilities(){
@@ -72,7 +73,7 @@ export function probeCapabilities(){
 }
 
 export function connect(
- enabled:()=>({armed:boolean,autopilot:boolean}),
+ enabled:()=>({armed:boolean,autopilot:boolean,mode:string}),
  onHealth:(h:HealthUpdate)=>void,
  dispatch:(m:Exclude<Msg,{kind:'answer'|'pong'|'health'|'capabilities'}>)=>void
 ){

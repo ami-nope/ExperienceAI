@@ -21,7 +21,6 @@ public sealed class VisualAutopilotGateTests
     }
 
     [Theory]
-    [InlineData("browser_dom_action")]
     [InlineData("calculator_action")]
     [InlineData("calculator_read_display")]
     public async Task TaskScopedNativeOperationsRequireLocalAuthorization(string capability)

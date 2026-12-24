@@ -19,6 +19,8 @@
     <p>Agent: An automated component that observes state and takes bounded actions.</p>
     <p>Postcondition: The verified state required after an action completes.</p>
   </article>
+  <div id="shadow-host"></div>
+  <iframe id="same-origin-frame" srcdoc="<html><body><h3>Frame heading</h3><p>Same-origin frame note.</p></body></html>" style="width:260px;height:60px;border:1px solid #444"></iframe>
   <label for="quality">Mode</label>
   <select id="quality"><option>Standard</option><option>High</option></select>
   <table><tr><th>Station</th><td>North</td></tr></table>
@@ -27,9 +29,14 @@
   <button>Inert action</button>
   <details><summary>Details</summary>More information</details>
   <div id="results" data-results></div>
+  <div id="player-slot"></div>
   <div style="height:140vh"></div>
 </main>
 <script>
+const shadowHost=document.getElementById('shadow-host')
+const shadow=shadowHost.attachShadow({mode:'open'})
+shadow.innerHTML='<div><h3>Shadow Section</h3><button id="shadow-btn">Shadow Control</button></div>'
+
 function load(profile){
   document.body.setAttribute('aria-busy','true')
   setTimeout(()=>{
@@ -37,24 +44,54 @@ function load(profile){
     const badge=document.createElement('div')
     badge.setAttribute('role','status')
     badge.textContent='Profile: '+profile
-    const form=document.createElement('form')
-    form.innerHTML='<input aria-label="Search" type="search"><button>Go</button>'
-    form.onsubmit=e=>{
-      e.preventDefault()
-      const q=form.firstChild.value
-      history.pushState({},'', '/results')
-      document.body.setAttribute('aria-busy','true')
-      setTimeout(()=>{
-        document.body.removeAttribute('aria-busy')
-        results.innerHTML='Results for '+q+' <a href="/show" id="showLink">'+q+' Show Page</a>'
-        document.getElementById('showLink').onclick=ev=>{
-          ev.preventDefault()
-          history.pushState({},'', '/show')
-          document.querySelector('main h1').textContent=q+' — Show Details'
-        }
-      },160)
+    // Netflix-style hidden search launcher button that reveals the search input when clicked.
+    const toggle=document.createElement('button')
+    toggle.id='search-toggle'
+    toggle.setAttribute('aria-label','Search')
+    toggle.textContent='Search'
+    toggle.onclick=()=>{
+      toggle.remove()
+      const form=document.createElement('form')
+      form.innerHTML='<input aria-label="Search" type="search"><button>Go</button>'
+      form.onsubmit=e=>{
+        e.preventDefault()
+        const q=form.firstChild.value
+        history.pushState({},'', '/results')
+        document.body.setAttribute('aria-busy','true')
+        setTimeout(()=>{
+          document.body.removeAttribute('aria-busy')
+          results.innerHTML='Results for '+q+' <a href="/show" id="showLink">'+q+' Show Page</a>'
+          document.getElementById('showLink').onclick=ev=>{
+            ev.preventDefault()
+            history.pushState({},'', '/show')
+            document.querySelector('main h1').textContent=q+' — Show Details'
+            const slot=document.getElementById('player-slot')
+            slot.innerHTML='<button id="playBtn">Play</button>'
+            document.getElementById('playBtn').onclick=()=>{
+              const v=document.createElement('video')
+              v.muted=true
+              v.width=160
+              v.height=90
+              v.style.display='block'
+              // Synthesize advancing playback properties via canvas captureStream (works offline in headless Chromium).
+              const canvas=document.createElement('canvas')
+              canvas.width=64;canvas.height=36
+              const ctx=canvas.getContext('2d')
+              let frame=0
+              setInterval(()=>{ctx.fillStyle=frame++%2?'#226':'#262';ctx.fillRect(0,0,64,36)},50)
+              if(canvas.captureStream){
+                v.srcObject=canvas.captureStream(10)
+              }
+              slot.appendChild(v)
+              v.play().catch(()=>{})
+            }
+          }
+        },160)
+      }
+      document.querySelector('main').prepend(form)
+      form.firstChild.focus()
     }
-    document.querySelector('main').prepend(badge,form)
+    document.querySelector('main').prepend(badge,toggle)
   },220)
 }
 addEventListener('scroll',()=>{
