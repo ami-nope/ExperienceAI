@@ -176,6 +176,7 @@ public sealed class RestrictedCommandDispatcher
     private readonly object _activeNativeSync = new();
     private CancellationTokenSource? _activeNativeCts;
     private string? _activeNativeId;
+    private string? _activeNativeTaskId;
     private int _activeVisualCount;
 
     internal VisualDesktopController Desktop => _visualDesktop;
@@ -225,7 +226,10 @@ public sealed class RestrictedCommandDispatcher
         {
             if (_activeNativeCts is null)
                 return false;
-            if (!string.IsNullOrEmpty(commandId) && !string.Equals(_activeNativeId, commandId, StringComparison.Ordinal))
+            var matchesId = string.Equals(_activeNativeId, commandId, StringComparison.Ordinal);
+            var matchesTask = !string.IsNullOrEmpty(_activeNativeTaskId) &&
+                              string.Equals(_activeNativeTaskId, commandId, StringComparison.Ordinal);
+            if (!string.IsNullOrEmpty(commandId) && !matchesId && !matchesTask)
                 return false;
             cts = _activeNativeCts;
         }
@@ -368,6 +372,7 @@ public sealed class RestrictedCommandDispatcher
             {
                 _activeNativeCts = linked;
                 _activeNativeId = command.Id;
+                _activeNativeTaskId = command.TaskId;
             }
         }
         var (action, target) = DescribeNativeAction(command);
@@ -406,6 +411,7 @@ public sealed class RestrictedCommandDispatcher
                     {
                         _activeNativeCts = null;
                         _activeNativeId = null;
+                        _activeNativeTaskId = null;
                     }
                 }
             }

@@ -764,7 +764,7 @@ func (b *bridge) cancelVisualTask(response http.ResponseWriter, request *http.Re
 		writeAPIError(response, http.StatusNotFound, "visual task not found")
 		return
 	}
-	if task.requestCancel(time.Now()) {
+	if task.requestCancel(time.Now()) && task.snapshot().TaskKind != string(taskKindComplexBrowser) {
 		go b.notifyVisualTaskCancel(task)
 	}
 	response.Header().Set("Content-Type", "application/json")

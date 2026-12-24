@@ -241,6 +241,65 @@ public sealed class BrowserCompanionTests
         }
     }
 
+    [Fact]
+    public async Task NativeActionCancelMatchesTaskIdAndIgnoresOtherTasks()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        BrowserCompanion.ExecuteOverride = async (cmd, token) =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return new BrowserDomResult(true, "unreachable");
+        };
+        try
+        {
+            var root = Directory.CreateTempSubdirectory("exp-browser-cancel-");
+            try
+            {
+                var dispatcher = new RestrictedCommandDispatcher(new VisualAutopilotGate(), (_, _) => Task.FromResult(false), _ => { }, new NativeSettingsStore(root.FullName));
+                var runTask = dispatcher.DispatchAsync(new RemoteCommand
+                {
+                    Id = "cmd-req-1",
+                    TaskId = "browser-task-42",
+                    Command = "browser_dom_action",
+                    Operation = "search",
+                    Query = "Breaking Bad"
+                }, CancellationToken.None);
+
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+                var wrongCancel = await dispatcher.DispatchAsync(new RemoteCommand
+                {
+                    Id = "cancel-wrong",
+                    TaskId = "other-task-99",
+                    Command = "native_action_cancel"
+                }, CancellationToken.None);
+                Assert.False(wrongCancel.Ok);
+                Assert.False(runTask.IsCompleted);
+
+                var rightCancel = await dispatcher.DispatchAsync(new RemoteCommand
+                {
+                    Id = "cancel-right",
+                    TaskId = "browser-task-42",
+                    Command = "native_action_cancel"
+                }, CancellationToken.None);
+                Assert.True(rightCancel.Ok);
+
+                var finalReply = await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.False(finalReply.Ok);
+                Assert.Equal("cancelled", finalReply.ErrorCode);
+            }
+            finally
+            {
+                root.Delete(true);
+            }
+        }
+        finally
+        {
+            BrowserCompanion.ExecuteOverride = null;
+        }
+    }
+
     private sealed class RecordingBrowserBackend : IBrowserAutomationBackend
     {
         public Task<BrowserDomResult> ExecuteAsync(RemoteCommand command, CancellationToken cancellationToken) =>

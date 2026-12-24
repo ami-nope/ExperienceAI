@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -62,7 +60,10 @@ func (b *bridge) execBrowser(ctx context.Context, deviceID string, cmd command) 
 	if b.visualExecutor != nil {
 		return b.visualExecutor(ctx, deviceID, cmd)
 	}
-	return b.executeCommand(ctx, deviceID, cmd)
+	if !validCommand(cmd) {
+		return commandReply{}, false, errors.New("command is not allowlisted")
+	}
+	return b.sendCommandWithMode(ctx, deviceID, cmd, browserCommandTimeout, true)
 }
 
 func parseBrowserReplyData(raw json.RawMessage) browserReplyData {
@@ -145,15 +146,27 @@ func (b *bridge) logBrowserOperation(
 	})
 }
 
-func isFatalBrowserError(code string) bool {
-	switch code {
-	case "extension_disconnected", "browser_authorization_missing", "permission_denied",
-		"action_outcome_unknown", "transport_timeout", "sensitive_field_blocked",
-		"unsupported_operation", "target_tab_unavailable":
-		return true
-	default:
-		return false
+func classifyStepError(ctx context.Context, err error, attempted, hasProgress bool) (state, reason string) {
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		if !attempted {
+			return "cancelled", "cancelled_before_dispatch"
+		}
+		return "cancelled", "cancelled"
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		if attempted {
+			return "timed_out", "action_outcome_unknown"
+		}
+		return "timed_out", "step_timeout"
+	}
+	state = "failed"
+	if hasProgress {
+		state = "partially_completed"
+	}
+	if attempted {
+		return state, "action_outcome_unknown"
+	}
+	return state, "transport_error"
 }
 
 func originHostMatches(rawURL, targetSite string) bool {
@@ -195,35 +208,6 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 	}
 	task.setCheckpoint(cp, time.Now())
 
-	// Propagate genuine external cancellation to EXPaiBr via native_action_cancel
-	// (never fire after task.finish calls task.cancel internally).
-	stopCancelWatch := make(chan struct{})
-	var cancelWatchOnce sync.Once
-	var taskFinished atomic.Bool
-	stopWatch := func() {
-		taskFinished.Store(true)
-		cancelWatchOnce.Do(func() { close(stopCancelWatch) })
-	}
-	defer stopWatch()
-	go func() {
-		select {
-		case <-ctx.Done():
-			select {
-			case <-stopCancelWatch:
-				return
-			default:
-			}
-			if !taskFinished.Load() && errors.Is(ctx.Err(), context.Canceled) {
-				cancelCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				_, _, _ = b.execBrowser(cancelCtx, task.deviceID, command{
-					Command: "native_action_cancel",
-				})
-			}
-		case <-stopCancelWatch:
-		}
-	}()
-
 	var totalUsage tokenUsage
 	inferenceRequests := 0
 	var recordedSteps []workflowStep
@@ -231,7 +215,17 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 	var verifiedParts []string
 
 	execStep := func(stepCmd command, stepRoute string, stepProvider string) (commandReply, browserReplyData, bool, error) {
+		if stepProvider == "" {
+			stepProvider = "none"
+		}
+		if err := ctx.Err(); err != nil {
+			b.logBrowserOperation(taskID, "", task.deviceID, stepRoute, stepCmd.Operation, commandReply{}, browserReplyData{}, inferenceRequests, stepProvider, totalUsage.TotalTokens, "cancelled_before_dispatch", err)
+			task.addAction(chatAction{Name: "browser_dom_action", Outcome: "not_executed", Result: "Cancelled before dispatch."}, time.Now())
+			return commandReply{}, browserReplyData{}, false, err
+		}
 		if err := task.waitIfPaused(ctx); err != nil {
+			b.logBrowserOperation(taskID, "", task.deviceID, stepRoute, stepCmd.Operation, commandReply{}, browserReplyData{}, inferenceRequests, stepProvider, totalUsage.TotalTokens, "cancelled_before_dispatch", err)
+			task.addAction(chatAction{Name: "browser_dom_action", Outcome: "not_executed", Result: "Cancelled before dispatch."}, time.Now())
 			return commandReply{}, browserReplyData{}, false, err
 		}
 		stepCmd.TaskID = taskID
@@ -240,19 +234,39 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 			stepCmd.Browser = "default"
 		}
 		task.setStatus("running", "Browser: "+stepCmd.Operation, time.Now())
-		stepCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		stepCtx, cancel := context.WithTimeout(ctx, browserCommandTimeout)
 		reply, attempted, err := b.execBrowser(stepCtx, task.deviceID, stepCmd)
 		cancel()
+
+		// Propagate cancellation synchronously using a bounded, non-cancelled cleanup context
+		// whenever an action was already dispatched and cancelled or timed out in flight.
+		cancelledInFlight := errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled)
+		timedOutInFlight := errors.Is(err, context.DeadlineExceeded)
+		if attempted && (cancelledInFlight || timedOutInFlight) {
+			cancelCtx, cancelCleanup := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _, _ = b.executeNativeCancel(cancelCtx, task.deviceID, taskID)
+			cancelCleanup()
+			if err == nil {
+				err = ctx.Err()
+				if err == nil {
+					err = context.Canceled
+				}
+			}
+		}
+
 		data := parseBrowserReplyData(reply.Data)
 		if data.ExecutionBackend != "" {
 			task.setBackend(data.ExecutionBackend, stepRoute, time.Now())
 		}
-		if stepProvider == "" {
-			stepProvider = "none"
-		}
 		term := ""
 		if err != nil {
-			if attempted {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				if attempted {
+					term = "cancelled"
+				} else {
+					term = "cancelled_before_dispatch"
+				}
+			} else if attempted {
 				term = "action_outcome_unknown"
 			} else {
 				term = "transport_error"
@@ -279,7 +293,6 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 	}
 
 	failTask := func(state, msg, reason string, cause error) {
-		stopWatch()
 		if state == "" {
 			state = "failed"
 		}
@@ -293,7 +306,6 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 	}
 
 	completeTask := func(reply, usedModel string) {
-		stopWatch()
 		task.finish("completed", "Task completed.", reply, "", "completed", usedModel, totalUsage, b.visualTasks.ttl, time.Now())
 		b.logVisualTask(task)
 	}
@@ -319,6 +331,10 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 				return
 			}
 			b.workflows.RecordOutcome(wf.ID, false)
+			if errors.Is(ctx.Err(), context.Canceled) {
+				failTask("cancelled", "Browser workflow was cancelled.", "cancelled", ctx.Err())
+				return
+			}
 			if cp.Uncertain {
 				failTask("failed", "Workflow action outcome is unknown; stopped without retry.", "action_outcome_unknown", errMissingEvidence)
 				return
@@ -335,13 +351,7 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 		if c.TargetSite != "" {
 			tabsReply, tabsData, attempted, err := execStep(command{Operation: "list_tabs"}, "deterministic_tab_resolution", "none")
 			if err != nil {
-				state := "failed"
-				reason := "transport_error"
-				if errors.Is(err, context.Canceled) {
-					state, reason = "cancelled", "cancelled"
-				} else if attempted {
-					reason = "action_outcome_unknown"
-				}
+				state, reason := classifyStepError(ctx, err, attempted, len(cp.CompletedSteps) > 0)
 				failTask(state, "Could not list browser tabs: "+err.Error(), reason, err)
 				return
 			}
@@ -362,11 +372,8 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 				if !targetActive {
 					swReply, swData, swAttempted, swErr := execStep(command{Operation: "switch_tab", Value: targetTabID}, "deterministic_tab_switch", "none")
 					if swErr != nil {
-						reason := "transport_error"
-						if swAttempted {
-							reason = "action_outcome_unknown"
-						}
-						failTask("failed", "Could not switch to existing tab: "+swErr.Error(), reason, swErr)
+						state, reason := classifyStepError(ctx, swErr, swAttempted, len(cp.CompletedSteps) > 0)
+						failTask(state, "Could not switch to existing tab: "+swErr.Error(), reason, swErr)
 						return
 					}
 					if !swReply.OK {
@@ -381,12 +388,7 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 			} else {
 				navReply, navData, navAttempted, navErr := execStep(command{Operation: "navigate", URL: c.TargetSite}, "deterministic_navigate", "none")
 				if navErr != nil {
-					state, reason := "failed", "transport_error"
-					if errors.Is(navErr, context.Canceled) {
-						state, reason = "cancelled", "cancelled"
-					} else if navAttempted {
-						reason = "action_outcome_unknown"
-					}
+					state, reason := classifyStepError(ctx, navErr, navAttempted, len(cp.CompletedSteps) > 0)
 					failTask(state, "Navigation failed: "+navErr.Error(), reason, navErr)
 					return
 				}
@@ -414,12 +416,7 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 		if c.ProfileName != "" {
 			profReply, profData, profAttempted, profErr := execStep(command{Operation: "select_profile", Target: c.ProfileName}, "deterministic_select_profile", "none")
 			if profErr != nil {
-				state, reason := "failed", "transport_error"
-				if errors.Is(profErr, context.Canceled) {
-					state, reason = "cancelled", "cancelled"
-				} else if profAttempted {
-					reason = "action_outcome_unknown"
-				}
+				state, reason := classifyStepError(ctx, profErr, profAttempted, len(cp.CompletedSteps) > 0)
 				failTask(state, "Profile selection stopped: "+profErr.Error(), reason, profErr)
 				return
 			}
@@ -449,15 +446,7 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 		if c.ClickTarget != "" && c.SearchQuery == "" && !c.WantsShowPage {
 			clkReply, clkData, clkAttempted, clkErr := execStep(command{Operation: "click_element", Target: c.ClickTarget}, "deterministic_click", "none")
 			if clkErr != nil {
-				state, reason := "failed", "transport_error"
-				if errors.Is(clkErr, context.Canceled) {
-					state, reason = "cancelled", "cancelled"
-				} else if clkAttempted {
-					reason = "action_outcome_unknown"
-				}
-				if len(cp.CompletedSteps) > 0 && state == "failed" {
-					state = "partially_completed"
-				}
+				state, reason := classifyStepError(ctx, clkErr, clkAttempted, len(cp.CompletedSteps) > 0)
 				failTask(state, "Click stopped: "+clkErr.Error(), reason, clkErr)
 				return
 			}
@@ -481,12 +470,7 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 		if c.SearchQuery != "" {
 			sReply, sData, sAttempted, sErr := execStep(command{Operation: "search", Query: c.SearchQuery}, "deterministic_search", "none")
 			if sErr != nil {
-				state, reason := "failed", "transport_error"
-				if errors.Is(sErr, context.Canceled) {
-					state, reason = "cancelled", "cancelled"
-				} else if sAttempted {
-					reason = "action_outcome_unknown"
-				}
+				state, reason := classifyStepError(ctx, sErr, sAttempted, len(cp.CompletedSteps) > 0)
 				failTask(state, "Search stopped: "+sErr.Error(), reason, sErr)
 				return
 			}
@@ -511,7 +495,12 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 		if c.WantsShowPage || c.WantsPlay {
 			elements := lastData.Elements
 			if len(elements) == 0 {
-				findReply, findData, _, findErr := execStep(command{Operation: "find_elements"}, "deterministic_find_result", "none")
+				findReply, findData, findAttempted, findErr := execStep(command{Operation: "find_elements"}, "deterministic_find_result", "none")
+				if findErr != nil && (errors.Is(findErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)) {
+					state, reason := classifyStepError(ctx, findErr, findAttempted, len(cp.CompletedSteps) > 0)
+					failTask(state, "Element lookup cancelled: "+findErr.Error(), reason, findErr)
+					return
+				}
 				if findErr == nil && findReply.OK {
 					elements = findData.Elements
 					lastData = findData
@@ -571,11 +560,8 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 				}
 				clickReply, clickData, clickAttempted, clickErr := execStep(command{Operation: "click_element", Target: chosen}, "deterministic_open_result", stepProv)
 				if clickErr != nil {
-					reason := "transport_error"
-					if clickAttempted {
-						reason = "action_outcome_unknown"
-					}
-					failTask("partially_completed", "Opening search result stopped: "+clickErr.Error(), reason, clickErr)
+					state, reason := classifyStepError(ctx, clickErr, clickAttempted, len(cp.CompletedSteps) > 0)
+					failTask(state, "Opening search result stopped: "+clickErr.Error(), reason, clickErr)
 					return
 				}
 				if !clickReply.OK {
@@ -595,11 +581,8 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 		if c.WantsPlay {
 			playReply, playData, playAttempted, playErr := execStep(command{Operation: "play_media", Target: "Play"}, "deterministic_play_verify", "none")
 			if playErr != nil {
-				reason := "transport_error"
-				if playAttempted {
-					reason = "action_outcome_unknown"
-				}
-				failTask("partially_completed", "Playback verification stopped: "+playErr.Error(), reason, playErr)
+				state, reason := classifyStepError(ctx, playErr, playAttempted, len(cp.CompletedSteps) > 0)
+				failTask(state, "Playback verification stopped: "+playErr.Error(), reason, playErr)
 				return
 			}
 			if !playReply.OK {
@@ -624,13 +607,14 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 
 		// Step 6: Locate and read glossary section when requested.
 		if c.WantsGlossary {
-			gReply, gData, _, gErr := execStep(command{Operation: "find_section", Target: "glossary"}, "deterministic_find_section", "none")
-			if gErr != nil || !gReply.OK {
-				msg := gReply.Message
-				if gErr != nil {
-					msg = gErr.Error()
-				}
-				failTask("partially_completed", "Could not locate glossary section: "+msg, firstNonEmpty(gReply.ErrorCode, "dom_element_not_found"), errMissingEvidence)
+			gReply, gData, gAttempted, gErr := execStep(command{Operation: "find_section", Target: "glossary"}, "deterministic_find_section", "none")
+			if gErr != nil {
+				state, reason := classifyStepError(ctx, gErr, gAttempted, len(cp.CompletedSteps) > 0)
+				failTask(state, "Could not locate glossary section: "+gErr.Error(), reason, gErr)
+				return
+			}
+			if !gReply.OK {
+				failTask("partially_completed", "Could not locate glossary section: "+gReply.Message, firstNonEmpty(gReply.ErrorCode, "dom_element_not_found"), errMissingEvidence)
 				return
 			}
 			lastData = gData
@@ -694,11 +678,8 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 					}
 					stepReply, stepData, attempted, err := execStep(s.validated, "planned_browser_step", "gemini")
 					if err != nil {
-						reason := "transport_error"
-						if attempted {
-							reason = "action_outcome_unknown"
-						}
-						failTask("partially_completed", "Planned browser step stopped: "+err.Error(), reason, err)
+						state, reason := classifyStepError(ctx, err, attempted, len(cp.CompletedSteps) > 0)
+						failTask(state, "Planned browser step stopped: "+err.Error(), reason, err)
 						return
 					}
 					if !stepReply.OK {

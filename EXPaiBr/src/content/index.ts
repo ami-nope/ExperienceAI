@@ -5,13 +5,15 @@ const privateZone='[hidden],[inert],[aria-hidden=true],textarea,[contenteditable
 const selector='a[href],button,input,select,summary,video,audio,[role=button],[role=tab],[role=link],[role=searchbox],[aria-expanded]'
 const maxRoots=32
 const maxRootDepth=4
+const maxScanNodesPerRoot=2500
 
 function collectRoots(start:Document|ShadowRoot=document,depth=0,out:Array<Document|ShadowRoot>=[]){
  if(out.length>=maxRoots||depth>maxRootDepth||out.includes(start))return out
  out.push(start)
  let elements:NodeListOf<Element>
  try{elements=start.querySelectorAll('*')}catch{return out}
- for(let i=0;i<elements.length&&out.length<maxRoots;i++){
+ const limit=Math.min(elements.length,maxScanNodesPerRoot)
+ for(let i=0;i<limit&&out.length<maxRoots;i++){
   const el=elements[i] as HTMLElement
   if(el.shadowRoot)collectRoots(el.shadowRoot,depth+1,out)
   if(el.tagName==='IFRAME'){
@@ -54,7 +56,13 @@ function candidates(){
  return queryAllDeep<HTMLElement>(selector,500).filter(e=>visible(e)&&!e.matches(':disabled,[aria-disabled=true]')&&name(e))
 }
 function busy(){
- return document.readyState==='loading'||queryAllDeep('[aria-busy=true],[role=progressbar],.loading,[data-loading=true],[class*="spinner"]',100).some(visible)
+ if(document.readyState==='loading')return true
+ const busySel='[aria-busy=true],[role=progressbar],.loading,[data-loading=true],[class*="spinner"]'
+ const light=document.querySelectorAll(busySel)
+ for(let i=0;i<light.length;i++){
+  if(visible(light[i]))return true
+ }
+ return false
 }
 function readFromRoot(root:Document|ShadowRoot,q:string,limit:number){
  const body=root instanceof Document?root.body:root
@@ -236,19 +244,23 @@ async function verifyPlayback(signal:AbortSignal,waitMs=1600):Promise<PlaybackSt
 
 function wait(check:()=>boolean,signal:AbortSignal,timeoutMs=10000){
  return new Promise<void>((resolve,reject)=>{
+  let done=false,scheduled=false
   const finish=(error?:Error)=>{
+   if(done)return
+   done=true
    observer.disconnect();clearTimeout(timer);signal.removeEventListener('abort',cancel)
    for(const t of events)window.removeEventListener(t,tick,true)
    error?reject(error):resolve()
   }
   const cancel=()=>finish(Error('Stopped'))
-  const tick=()=>{if(signal.aborted)cancel();else if(check())finish()}
+  const evaluate=()=>{scheduled=false;if(done)return;if(signal.aborted)cancel();else if(check())finish()}
+  const tick=()=>{if(done||scheduled)return;scheduled=true;queueMicrotask(evaluate)}
   const events=['DOMContentLoaded','load','popstate','hashchange','transitionend','scroll','toggle','playing','pause','timeupdate','exp-route']
   const timer=setTimeout(()=>finish(new BrowserActionError('action_verification_failed','No verified page change. Check the tab or retry.')),timeoutMs)
   const observer=new MutationObserver(tick)
   observer.observe(document.documentElement,{attributes:true,childList:true,characterData:true,subtree:true})
   for(const t of events)window.addEventListener(t,tick,true)
-  signal.addEventListener('abort',cancel);tick()
+  signal.addEventListener('abort',cancel);evaluate()
  })
 }
 

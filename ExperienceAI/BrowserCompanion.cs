@@ -75,10 +75,29 @@ internal static class BrowserCompanion
             SetVpsForward(null);
     }
 
+    private static void CancelProbe()
+    {
+        CancellationTokenSource? cts;
+        lock (HealthSync)
+        {
+            cts = _probeCts;
+            _probeCts = null;
+        }
+        if (cts is null)
+            return;
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
     internal static void SetVpsForward(Func<byte[], Task>? forward)
     {
         _forward = forward;
-        _probeCts?.Cancel();
+        CancelProbe();
         if (forward is null)
         {
             lock (HealthSync)
@@ -111,9 +130,12 @@ internal static class BrowserCompanion
         if (forward is null)
             return;
 
-        _probeCts?.Cancel();
+        CancelProbe();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-        _probeCts = cts;
+        lock (HealthSync)
+        {
+            _probeCts = cts;
+        }
         var probeId = Guid.NewGuid().ToString("D");
         lock (HealthSync)
         {
@@ -166,8 +188,11 @@ internal static class BrowserCompanion
         }
         finally
         {
-            if (ReferenceEquals(_probeCts, cts))
-                _probeCts = null;
+            lock (HealthSync)
+            {
+                if (ReferenceEquals(_probeCts, cts))
+                    _probeCts = null;
+            }
         }
     }
 
@@ -198,7 +223,7 @@ internal static class BrowserCompanion
                         ? ""
                         : "VPS connected, but no AI assistance provider key is configured.";
             }
-            _probeCts?.Cancel();
+            CancelProbe();
             PublishHealth();
             _ = PushBrowserStateToVpsAsync("Ready");
             return;

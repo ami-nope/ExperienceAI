@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func boolPtr(v bool) *bool { return &v }
@@ -319,15 +320,29 @@ func TestBrowserNativeAmbiguousResultUsesLunaDecisions(t *testing.T) {
 }
 
 func TestBrowserNativeCancellationPropagatesNativeActionCancel(t *testing.T) {
-	cancelSent := make(chan struct{}, 1)
+	inFlight := make(chan struct{})
+	cancelSeen := make(chan struct {
+		cmd         command
+		ctxErr      error
+		hasDeadline bool
+	}, 1)
+	var browserCalls atomic.Int32
 	b := newBridge(testToken, testAPIToken, nil)
 	b.visualExecutor = func(ctx context.Context, _ string, cmd command) (commandReply, bool, error) {
 		if cmd.Command == "native_action_cancel" {
+			_, hasDeadline := ctx.Deadline()
 			select {
-			case cancelSent <- struct{}{}:
+			case cancelSeen <- struct {
+				cmd         command
+				ctxErr      error
+				hasDeadline bool
+			}{cmd: cmd, ctxErr: ctx.Err(), hasDeadline: hasDeadline}:
 			default:
 			}
 			return commandReply{OK: true}, true, nil
+		}
+		if browserCalls.Add(1) == 1 {
+			close(inFlight)
 		}
 		<-ctx.Done()
 		return commandReply{}, true, ctx.Err()
@@ -339,7 +354,12 @@ func TestBrowserNativeCancellationPropagatesNativeActionCancel(t *testing.T) {
 		b.runVisualTask(task)
 		close(done)
 	}()
-	time.Sleep(40 * time.Millisecond)
+	// Guarantee the browser action is actually in flight before cancelling.
+	select {
+	case <-inFlight:
+	case <-time.After(2 * time.Second):
+		t.Fatal("browser action did not enter flight")
+	}
 	task.requestCancel(time.Now())
 	select {
 	case <-done:
@@ -347,12 +367,136 @@ func TestBrowserNativeCancellationPropagatesNativeActionCancel(t *testing.T) {
 		t.Fatal("browser task did not exit after cancellation")
 	}
 	select {
-	case <-cancelSent:
+	case got := <-cancelSeen:
+		if got.ctxErr != nil || !got.hasDeadline {
+			t.Fatalf("native_action_cancel must use a non-cancelled bounded cleanup context: err=%v hasDeadline=%t", got.ctxErr, got.hasDeadline)
+		}
+		if got.cmd.TaskID != task.snapshot().TaskID {
+			t.Fatalf("native_action_cancel task_id mismatch: got=%q want=%q", got.cmd.TaskID, task.snapshot().TaskID)
+		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("cancellation did not send native_action_cancel")
 	}
-	if task.snapshot().Status != "cancelled" && !errors.Is(task.ctx.Err(), context.Canceled) {
-		t.Fatalf("expected cancelled state: %+v", task.snapshot())
+	if browserCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 browser action before cancellation, got %d", browserCalls.Load())
+	}
+	st := task.snapshot()
+	if st.Status != "cancelled" || st.TerminationReason != "cancelled" {
+		t.Fatalf("expected cancelled state and reason: %+v", st)
+	}
+}
+
+func TestBrowserNativeCancellationBeforeDispatchSkipsNativeActionCancel(t *testing.T) {
+	var browserCalls, cancelCalls atomic.Int32
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		if cmd.Command == "native_action_cancel" {
+			cancelCalls.Add(1)
+			return commandReply{OK: true}, true, nil
+		}
+		browserCalls.Add(1)
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "nf-cancel-pre", "Open Netflix and select profile AMIYA", time.Now())
+	task.requestCancel(time.Now())
+	b.runVisualTask(task)
+
+	if browserCalls.Load() != 0 || cancelCalls.Load() != 0 {
+		t.Fatalf("pre-dispatch cancel must not dispatch browser or cancel commands: browser=%d cancel=%d", browserCalls.Load(), cancelCalls.Load())
+	}
+	if st := task.snapshot(); st.Status != "cancelled" {
+		t.Fatalf("expected cancelled status, got %+v", st)
+	}
+}
+
+func TestNativeActionCancelInterruptsInFlightBrowserCommandOverWebSocket(t *testing.T) {
+	logger, err := newJSONLineLogger(filepath.Join(t.TempDir(), "ws.jsonl"), 1<<20, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.close()
+	b := newBridge(testToken, testAPIToken, logger)
+	server := httptest.NewServer(b.routes())
+	defer server.Close()
+
+	conn, _, err := websocket.DefaultDialer.Dial(websocketURL(server.URL), http.Header{"Authorization": []string{"Bearer " + testToken}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	if err = conn.WriteJSON(agentRegistration{Type: "register", DeviceID: testDeviceID}); err != nil {
+		t.Fatal(err)
+	}
+	var ping command
+	if err = conn.ReadJSON(&ping); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.WriteJSON(commandReply{ID: ping.ID, OK: true, Message: "pong"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start an in-flight serialized browser_dom_action that holds s.commandMu until cancelled.
+	actionDone := make(chan error, 1)
+	actionCtx, actionCancel := context.WithCancel(context.Background())
+	defer actionCancel()
+	go func() {
+		_, _, execErr := b.execBrowser(actionCtx, testDeviceID, command{
+			Command:   "browser_dom_action",
+			TaskID:    "browser-task-ws-1",
+			Operation: "search",
+			Query:     "Breaking Bad",
+		})
+		actionDone <- execErr
+	}()
+
+	var dispatched command
+	if err = conn.ReadJSON(&dispatched); err != nil {
+		t.Fatalf("expected browser_dom_action on WebSocket: %v", err)
+	}
+	if dispatched.Command != "browser_dom_action" || dispatched.Operation != "search" {
+		t.Fatalf("unexpected first command: %+v", dispatched)
+	}
+
+	// While browser_dom_action is still holding s.commandMu, native_action_cancel must arrive immediately out-of-band!
+	cancelDone := make(chan commandReply, 1)
+	go func() {
+		reply, _, cErr := b.executeNativeCancel(context.Background(), testDeviceID, "browser-task-ws-1")
+		if cErr != nil {
+			t.Errorf("executeNativeCancel failed: %v", cErr)
+			return
+		}
+		cancelDone <- reply
+	}()
+
+	var cancelCmd command
+	if err = conn.ReadJSON(&cancelCmd); err != nil {
+		t.Fatalf("native_action_cancel blocked behind serialized command: %v", err)
+	}
+	if cancelCmd.Command != "native_action_cancel" || cancelCmd.TaskID != "browser-task-ws-1" {
+		t.Fatalf("unexpected cancel command: %+v", cancelCmd)
+	}
+	if err = conn.WriteJSON(commandReply{ID: cancelCmd.ID, OK: true, Message: "cancelled"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rep := <-cancelDone:
+		if !rep.OK {
+			t.Fatalf("expected OK cancel reply: %+v", rep)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("executeNativeCancel did not complete")
+	}
+
+	actionCancel()
+	if err = conn.WriteJSON(commandReply{ID: dispatched.ID, OK: false, ErrorCode: "cancelled", Message: "cancelled"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-actionDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight browser command did not return")
 	}
 }
 

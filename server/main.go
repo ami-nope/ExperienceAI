@@ -26,6 +26,7 @@ import (
 const maxMessageBytes = 1024 * 1024
 const maxAPIRequestBytes = 4 * 1024
 const commandTimeout = 15 * time.Second
+const browserCommandTimeout = 45 * time.Second
 const visualCommandTimeout = 2 * time.Minute
 
 var deviceIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -592,6 +593,14 @@ func (b *bridge) executeVisualCancellation(ctx context.Context, deviceID string,
 		return commandReply{}, false, errors.New("visual cancellation command is not allowlisted")
 	}
 	return b.sendCommandInterrupt(ctx, deviceID, requested, 5*time.Second)
+}
+
+func (b *bridge) executeNativeCancel(ctx context.Context, deviceID, taskID string) (commandReply, bool, error) {
+	cmd := command{Command: "native_action_cancel", TaskID: taskID}
+	if b.visualExecutor != nil {
+		return b.visualExecutor(ctx, deviceID, cmd)
+	}
+	return b.sendCommandInterrupt(ctx, deviceID, cmd, 3*time.Second)
 }
 
 func (b *bridge) sendCommand(ctx context.Context, deviceID string, requested command, timeout time.Duration) (commandReply, bool, error) {
