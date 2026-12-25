@@ -2,6 +2,8 @@
 
 ## Browser efficiency checks on 2026-12-25
 
+The stale-result regression replaces the matching link between search and click, inserting a decoy at the old position. In Chromium the extension obtained a new observation and control ID, delivered one click to the intended link, skipped the decoy and verified advancing 2× playback in 1,529 ms with zero AI requests. The Go tests separately reject a changed destination, a second stale reference and unknown dispatch outcomes. Both parsers tested the spoken suffix “play it into X” as 2×. Six extension unit tests and all six Chromium suites passed after this change.
+
 The exact command `open netflix and select any profile and search for breakin bad and play in 2x` completed in 1,512 ms in one headless Chromium 161.0.8219.4 run with zero AI requests. Playwright intercepted the service origin in an offline disposable profile and served the controlled StreamLab fixture. The test used a silent recorded clip, delayed profile and search rendering, the literal query, a corrected title on the result card, and real media time advancement at 2×. This is a local measurement. Live Netflix latency, account access, DRM behavior, paid model usage and rupee savings remain unmeasured.
 
 The Go executor test exercised seven browser operations with no inference, or six with an active profile. Additional cases cover wrong rates, stalled playback, denied profile access, mismatched queries, stale results and missing titles. A mock Decisions endpoint tests ambiguity separately. Windows dispatch tests cover 2× and reject invalid speeds.

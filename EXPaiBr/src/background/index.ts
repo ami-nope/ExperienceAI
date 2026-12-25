@@ -335,7 +335,23 @@ async function execute(a:Step,signal:AbortSignal){
   const target=matches[0]
   if(!isAutopilot())await waitForUser('Open '+target.name+'?',signal)
   await boundary(signal);phase('Executing')
-  const nav=await dispatchNavigationSafe(p,{op:'click',target:target.name},run,signal,target.id,true,++generation,evidence.observationId)
+  const click=(card:Control,obs?:string)=>dispatchNavigationSafe(p,{op:'click',target:card.name},run,signal,card.id,true,++generation,obs)
+  let nav
+  try{
+   nav=await click(target,evidence.observationId)
+  }catch(error){
+   if(!(error instanceof BrowserActionError)||error.code!=='stale_observation')throw error
+   await boundary(signal);phase('Recovering')
+   const fresh=await observe({op:'wait_condition',condition:'control_appears',target:target.name,timeoutMs:2500},signal)
+   const next=matchingTitles(target.name,fresh.controls)
+   if(p.tab!==tab||fresh.url!==evidence.url||!fresh.observationId||fresh.observationId===evidence.observationId||
+      evidence.documentId&&fresh.documentId!==evidence.documentId||fresh.activeProfile!==evidence.activeProfile||
+      fresh.observedQuery&&fresh.observedQuery.toLowerCase()!==a.target.toLowerCase()||
+      next.length!==1||next[0].name!==target.name||next[0].role!==target.role||next[0].link!==target.link)
+    throw new BrowserActionError('stale_observation','Search result changed. Select the intended title in the tab.')
+   await boundary(signal);phase('Executing')
+   nav=await click(next[0],fresh.observationId)
+  }
   await boundary(signal)
   if(site(nav.evidence.url)!==site(evidence.url)||nav.evidence.url===evidence.url&&!nav.evidence.controls.some(c=>c.kind==='play'))
    throw new BrowserActionError('action_verification_failed','No title page or playback control appeared.')

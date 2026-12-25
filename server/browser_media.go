@@ -68,6 +68,7 @@ type mediaPicker func(string, []browserElementData, bool) (string, *browserEleme
 // A media request has bounded, independently verifiable postconditions. Do not
 // let a missing player, authorization or title trigger open-ended exploration.
 func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoint, exec mediaDispatch, pick mediaPicker) (string, error) {
+	stale := errors.New("The result changed again. Choose the title in the tab.")
 	sameSite := func() bool { return c.TargetSite == "" || originHostMatches(w.URL, c.TargetSite) }
 	if !sameSite() {
 		return "", errors.New("Requested site not verified. Check the authorized tab.")
@@ -78,6 +79,9 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 			return d, err
 		}
 		if !rep.OK {
+			if rep.ErrorCode == "stale_observation" {
+				return d, stale
+			}
 			return d, errors.New(firstNonEmpty(rep.Message, "Browser could not verify "+cmd.Operation))
 		}
 		if !sameSite() {
@@ -163,7 +167,26 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 				}
 				title = target.Name
 				before := w.URL
-				d, err := call(command{Operation: "click_element", Target: title, ElementID: target.AutomationID, ObservationID: w.ObservationID}, provider)
+				tab, doc, obs, profile := w.TabID, w.DocumentID, w.ObservationID, w.ActiveProfile
+				click := func(el browserElementData) (browserReplyData, error) {
+					return call(command{Operation: "click_element", Target: el.Name, ElementID: el.AutomationID, ObservationID: w.ObservationID}, provider)
+				}
+				d, err := click(*target)
+				// Only this pre-dispatch rejection proves no click was delivered.
+				// Rebind once on the same results page, never after an uncertain outcome.
+				if errors.Is(err, stale) {
+					fresh, readErr := call(command{Operation: "wait_for_condition", Condition: "control_appears", Target: title, TimeoutMs: 2500}, "none")
+					if readErr != nil {
+						return "", readErr
+					}
+					next := mediaCandidates(title, w.Controls)
+					if w.URL != before || w.TabID != tab || w.DocumentID != doc || w.ObservationID == "" || w.ObservationID == obs ||
+						w.ActiveProfile != profile || fresh.ObservedQuery != "" && !strings.EqualFold(fresh.ObservedQuery, c.SearchQuery) ||
+						len(next) != 1 || mediaLabel(next[0].Name) != mediaLabel(title) || next[0].Role != target.Role || next[0].Link != target.Link {
+						return "", errors.New("The search result changed. Select the intended title in the tab.")
+					}
+					d, err = click(next[0])
+				}
 				if err != nil {
 					return "", err
 				}

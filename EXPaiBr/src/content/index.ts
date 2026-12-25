@@ -1047,7 +1047,7 @@ async function run(m:any,signal:AbortSignal){
  const valid=()=>{signal.throwIfAborted();if(!m.origin||site(location.href)!==m.origin||window!==top)throw new BrowserActionError('permission_denied','Page authorization changed')}
  valid()
  const mutatingOps=new Set(['click','expand','focus','hover','insert','select','search','press_key','play','pause','scroll'])
- if(m.observationId&&mutatingOps.has(a.op)&&lastObs&&m.observationId!==lastObs.id){
+ if(m.observationId&&mutatingOps.has(a.op)&&m.observationId!==lastObs?.id){
   throw new BrowserActionError('stale_observation','Observation ID is stale; reobserve before acting.')
  }
  const find=(target:string,group?:string)=>{
@@ -1096,12 +1096,15 @@ async function run(m:any,signal:AbortSignal){
  const resolvedId=m.id||('elementId'in a?a.elementId:undefined)
  if(resolvedId){
   const ref=refs.get(resolvedId)
-  if(!ref||!visible(ref.e)||!ref.e.matches(selector)||ref.e.matches(':disabled,[aria-disabled=true]')||ref.name!==name(ref.e)||ref.role!==role(ref.e)||ref.url!==location.href||ref.href!==ref.e.getAttribute('href')){
+  const fresh=()=>ref&&refs.get(resolvedId)===ref&&visible(ref.e)&&ref.e.matches(selector)&&!ref.e.matches(':disabled,[aria-disabled=true]')&&ref.name===name(ref.e)&&ref.role===role(ref.e)&&ref.url===location.href&&ref.href===ref.e.getAttribute('href')
+  if(!ref||!fresh()){
    throw new BrowserActionError('stale_observation','Observed control is stale; reobserve before acting.')
   }
   target=ref.e
   if(mutatingOps.has(a.op)&&isRegionBusy(target)){
    await wait(()=>!isRegionBusy(target!),signal,Math.min(maxWait,2000),'region_loading','Target region is still loading.')
+   valid()
+   if(!fresh())throw new BrowserActionError('stale_observation','Control changed during the readiness wait.')
   }
   if(mutatingOps.has(a.op)&&a.op!=='focus'&&isOccluded(target)){
    const modal=activeModalRoot()

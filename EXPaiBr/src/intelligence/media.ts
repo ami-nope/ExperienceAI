@@ -8,6 +8,8 @@ const services:Record<string,string> = {
 // Parse a whole request only. Preserve spelling in the search box, including
 // informal spellings. Resolve the title against real results afterwards.
 export function mediaPlan(text:string){
+ text=text.trim().replace(/\b(play|watch)\s+(?:it\s+)?into\s+x(?:\s+speed)?[.!?]*$/i,'$1 in 2x')
+ text=text.replace(/^(open\s+[\w ]+?)\s+select the profile ([\w-]+) search for /i,'$1 and select $2 profile and search for ')
  const m=text.trim().match(/^(?:please\s+)?(?:open\s+(netflix|youtube|prime video|hulu|https?:\/\/[^\s,]+)[,\s]+(?:(?:and|then)\s+)?)?(?:(?:select|pick|choose)\s+(?:my\s+)?([\w-]{1,32})\s+profile[,\s]+(?:(?:and|then)\s+)?)?search(?: for)?\s+"?([^",;]{2,80}?)"?[,\s]+(?:(?:and|then)\s+){0,2}(?:play|watch)(?: it)?(?:\s+(?:in|at)\s+(\d+(?:\.\d+)?)\s*x(?: speed)?)?[.!]?$/i)
  if(!m)return null
  const [,service,profile,query,speed]=m

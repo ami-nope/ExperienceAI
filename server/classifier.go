@@ -149,6 +149,9 @@ var (
 )
 
 func extractPlaybackRate(objective string) float64 {
+	if spokenDoubleSpeed.MatchString(objective) {
+		return 2
+	}
 	if m := playbackRateNumRe.FindStringSubmatch(objective); len(m) == 2 {
 		var rate float64
 		if _, err := fmt.Sscanf(m[1], "%f", &rate); err == nil && rate >= 0.25 && rate <= 4.0 {
@@ -167,6 +170,8 @@ func extractPlaybackRate(objective string) float64 {
 	}
 	return 0
 }
+
+var spokenDoubleSpeed = regexp.MustCompile(`(?i)\b(?:play|watch)\s+(?:it\s+)?into\s+x(?:\s+speed)?[.!?]*\s*$`)
 
 func extractSearchQuery(objective string) string {
 	if qm := searchQuotedPattern.FindStringSubmatch(objective); len(qm) == 2 {

@@ -57,3 +57,9 @@ test('media route keeps literal query and uses only current matching cards',()=>
  assert.deepEqual(matchingTitles(steps[2].value,cards),[cards[0]])
  assert.throws(()=>enforce('do not click',steps))
 })
+test('speech transcription keeps profile, title and speed separate',()=>{
+ const steps=parse('Open Netflix select the profile AMIYA search for breaking bad play it into X')
+ assert.equal(steps[1].target,'AMIYA')
+ assert.equal(steps[2].value,'breaking bad')
+ assert.equal(steps[5].rate,2)
+})

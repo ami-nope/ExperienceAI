@@ -213,7 +213,36 @@ try{
  await ctx.route('https://www.netflix.com/**',route=>route.fulfill({contentType:'text/html',body:html}))
  await ctx.addInitScript(data=>{window.testClip=data},clip)
  await ctx.setOffline(true)
+ // Replace the selected link after the search response but before dispatch.
+ // Reuse its old eN for a decoy and require a fresh observation.
+ await worker.evaluate(()=>{
+  const send=chrome.tabs.sendMessage.bind(chrome.tabs)
+  self.clickAttempts=[]
+  chrome.tabs.sendMessage=async(tab,m,...args)=>{
+   if(m.kind==='dom'&&m.action?.op==='click'&&m.action.target==='Breaking Bad'){
+    self.clickAttempts.push([m.id,m.observationId])
+    if(self.clickAttempts.length===1)await chrome.scripting.executeScript({
+     target:{tabId:tab},world:'MAIN',func:()=>{
+      const old=document.querySelector('#show-link'),card=old.cloneNode(true)
+      card.onclick=ev=>{window.actualClicks=(window.actualClicks||0)+1;old.onclick(ev)}
+      old.replaceWith(card)
+      const decoy=document.createElement('button')
+      decoy.textContent='Unrelated title'
+      decoy.onclick=()=>{window.wrongClick=true}
+      card.before(decoy)
+     }
+    })
+   }
+   return send(tab,m,...args)
+  }
+ })
  const media=await run('open netflix and select any profile and search for breakin bad and play in 2x')
+ assert.ok(media.events.includes('Recovering'))
+ const clicks=await worker.evaluate(()=>self.clickAttempts)
+ assert.equal(clicks.length,2)
+ assert.notEqual(clicks[0][1],clicks[1][1])
+ assert.notEqual(clicks[0][0],clicks[1][0])
+ assert.deepEqual(await page.evaluate(()=>[window.actualClicks,!!window.wrongClick]),[1,false])
  assert.equal(media.usage.length,0)
  assert.equal(media.observed.playback.playbackRate,2)
  assert.equal(media.observed.playback.advancing,true)

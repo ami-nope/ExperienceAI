@@ -9,7 +9,7 @@ import (
 
 func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 	const objective = "open netflix and select any profile and search for breakin bad and play in 2x"
-	for _, scenario := range []string{"success", "wrong rate", "no result", "paused", "wrong query", "already active", "stale", "denied"} {
+	for _, scenario := range []string{"success", "wrong rate", "no result", "paused", "wrong query", "already active", "stale", "denied", "replaced", "changed link", "stale twice", "unknown"} {
 		t.Run(scenario, func(t *testing.T) {
 			b := newBridge(testToken, testAPIToken, nil)
 			c := classifyTask(objective, b.visualAICfg)
@@ -17,6 +17,7 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 				t.Fatalf("%+v", c)
 			}
 			var calls []string
+			clicks := 0
 			b.visualExecutor = func(ctx context.Context, deviceID string, cmd command) (commandReply, bool, error) {
 				calls = append(calls, cmd.Operation)
 				d := browserReplyData{PageURL: "https://www.netflix.com/browse", PageTitle: "Browse", ObservationID: "choose", DocumentID: "doc"}
@@ -26,6 +27,15 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 				case "observe", "wait_for_condition":
 					if len(calls) > 2 {
 						d.PageURL = "https://www.netflix.com/search"
+						if clicks > 0 {
+							d.ObservationID = "refreshed"
+							d.ObservedQuery = "breakin bad"
+							card := browserElementData{Name: "Breaking Bad", Role: "link", AutomationID: "e7", Enabled: true}
+							if scenario == "changed link" {
+								card.Link = "https://www.netflix.com/title/other"
+							}
+							d.Elements = []browserElementData{{Name: "Decoy", Role: "link", AutomationID: "e3", Enabled: true}, card}
+						}
 						break
 					}
 					d.Elements = []browserElementData{{Name: "Manage Profiles", Enabled: true, Kind: "profile"}, {Name: "Ada", Enabled: true, Kind: "profile", AutomationID: "e1"}}
@@ -55,11 +65,27 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 						d.Elements = append(d.Elements, browserElementData{Name: "Breaking Bad", Enabled: true, AutomationID: "e3", Role: "link"})
 					}
 				case "click_element":
-					if cmd.ElementID != "e3" || cmd.ObservationID != "results" || cmd.Target != "Breaking Bad" {
-						t.Fatal(cmd)
-					}
-					if scenario == "stale" {
-						return commandReply{Message: "stale"}, true, nil
+					clicks++
+					if clicks == 2 {
+						if cmd.ElementID != "e7" || cmd.ObservationID != "refreshed" || cmd.Target != "Breaking Bad" || scenario != "replaced" && scenario != "stale twice" {
+							t.Fatal(cmd)
+						}
+						if scenario == "stale twice" {
+							return commandReply{ErrorCode: "stale_observation"}, true, nil
+						}
+					} else {
+						if cmd.ElementID != "e3" || cmd.ObservationID != "results" || cmd.Target != "Breaking Bad" {
+							t.Fatal(cmd)
+						}
+						if scenario == "unknown" {
+							return commandReply{ErrorCode: "action_outcome_unknown"}, true, nil
+						}
+						if scenario == "replaced" || scenario == "changed link" || scenario == "stale twice" {
+							return commandReply{ErrorCode: "stale_observation"}, true, nil
+						}
+						if scenario == "stale" {
+							return commandReply{Message: "stale"}, true, nil
+						}
 					}
 					d.PageURL = "https://www.netflix.com/title/1"
 					d.PageTitle = "Breaking Bad"
@@ -87,8 +113,12 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 			task, _, _ := b.visualTasks.create("owner", testDeviceID, "media", objective, time.Now())
 			b.runVisualTask(task)
 			st := task.snapshot()
-			success := scenario == "success" || scenario == "already active"
-			if (st.Status == "completed") != success || st.TokenUsage.TotalTokens != 0 || len(calls) > 7 || success && !strings.Contains(st.Reply, "2x") {
+			success := scenario == "success" || scenario == "already active" || scenario == "replaced"
+			maxCalls := 7
+			if scenario == "replaced" {
+				maxCalls = 9
+			}
+			if (st.Status == "completed") != success || st.TokenUsage.TotalTokens != 0 || len(calls) > maxCalls || success && !strings.Contains(st.Reply, "2x") {
 				t.Fatalf("status=%s error=%s calls=%v reply=%s", st.Status, st.Error, calls, st.Reply)
 			}
 			t.Log(calls)
@@ -96,6 +126,10 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 	}
 }
 func TestBrowserBudgetAndFollowUp(t *testing.T) {
+	spoken := classifyTask("Open Netflix select the profile AMIYA search for breaking bad play it into X", defaultVisualAIConfig())
+	if spoken.ProfileName != "AMIYA" || spoken.SearchQuery != "breaking bad" || !spoken.WantsPlay || spoken.PlaybackRate != 2 || extractPlaybackRate("look into X") != 0 {
+		t.Fatalf("speech parsing: %+v", spoken)
+	}
 	cfg := defaultAIConfig()
 	cfg.maxVisualTotalTokens = 85000
 	cfg.maxVisualInputTokens = 80000
