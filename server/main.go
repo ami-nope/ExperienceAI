@@ -271,6 +271,8 @@ type bridge struct {
 	upgrader         websocket.Upgrader
 	sessions         map[string]*deviceSession
 	sessionsM        sync.RWMutex
+	browserCtxMu     sync.RWMutex
+	browserCtx       map[string]browserServiceContext
 	ai               *geminiClient
 	aiConfig         aiConfig
 	visualAICfg      visualAIConfig
@@ -340,6 +342,7 @@ func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg a
 		apiToken:        apiToken,
 		logger:          logger,
 		sessions:        make(map[string]*deviceSession),
+		browserCtx:      make(map[string]browserServiceContext),
 		ai:              newGeminiClient(aiCfg),
 		aiConfig:        aiCfg,
 		visualAICfg:     defaultVisualAIConfig(),
@@ -972,7 +975,7 @@ func validCommand(requested command) bool {
 			"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text",
 			"read_article", "read_title", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab",
 			"scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links",
-			"check_playback", "play_media") {
+			"check_playback", "play_media", "capture_tab") {
 			return false
 		}
 		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox") {

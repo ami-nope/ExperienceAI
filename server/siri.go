@@ -234,7 +234,7 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 	var lat latencyBreakdown
 
 	intentStarted := time.Now()
-	classified := classifyTask(message, b.visualAICfg)
+	classified := classifyTaskWithContext(message, b.visualAICfg, b.getBrowserServiceContext(b.siriDeviceID))
 	lat.IntentParseMS = time.Since(intentStarted).Milliseconds()
 
 	if classified.HasNativeCall {
@@ -297,6 +297,16 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 			}
 			if fr, ok := outcome.result["fallback_reason"].(string); ok {
 				bData.FallbackReason = fr
+			}
+			if (outcome.action.OK != nil && *outcome.action.OK) && (op == "navigate" || op == "switch_tab") {
+				if pageURL, ok := outcome.result["page_url"].(string); ok && pageURL != "" {
+					b.setBrowserServiceContext(b.siriDeviceID, pageURL, "")
+				} else if rawURL, exists := call.Args["url"]; exists {
+					var targetURL string
+					if json.Unmarshal(rawURL, &targetURL) == nil && targetURL != "" {
+						b.setBrowserServiceContext(b.siriDeviceID, targetURL, "")
+					}
+				}
 			}
 			msg = replyObj.ErrorCode
 			b.logBrowserOperation("", "", b.siriDeviceID, "deterministic_browser_read", op, replyObj, bData, 0, "none", 0, msg, nil)

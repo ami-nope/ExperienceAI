@@ -31,7 +31,7 @@ export class BrowserActionError extends Error{
 }
 
 export const step=z.union([
- z.strictObject({op:z.enum(['read','article','title','check_playback','paragraphs','tables','links','controls','status','tabs','reload','back','forward','close','snapshot'])}),
+ z.strictObject({op:z.enum(['read','article','title','check_playback','paragraphs','tables','links','controls','status','tabs','reload','back','forward','close','snapshot','capture_tab'])}),
  z.strictObject({op:z.literal('headings'),limit:z.number().int().min(1).max(50).optional()}),
  z.strictObject({op:z.enum(['navigate','open']),url}),
  z.strictObject({op:z.literal('switch'),tab:z.number().int().positive()}),
@@ -44,9 +44,11 @@ export const step=z.union([
 ])
 export const plan=z.array(step).min(1).max(8)
 export type Step=z.infer<typeof step>
-export type Control={id:string,name:string,role:string,link?:string}
+export type ControlKind='search_input'|'search_trigger'|'profile'|'play'
+export type Control={id:string,name:string,role:string,link?:string,kind?:ControlKind}
 export type Heading={level:number,text:string}
 export type TabSummary={id:number,title:string,origin:string,active:boolean}
+export type FrameSnapshot={captureID:string,width:number,height:number,hash:string,image:string}
 export type PlaybackState={
  playing:boolean,
  paused:boolean,
@@ -65,6 +67,8 @@ export type Evidence={
  sectionText?:string,
  tabs?:TabSummary[],
  playback?:PlaybackState,
+ activeProfile?:string,
+ frame?:FrameSnapshot,
  alreadyCompleted?:boolean,
  tabId?:number,
  readyMs:number,

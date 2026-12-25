@@ -46,8 +46,12 @@ var (
 	browserListTabs       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:list|show)\s+(?:my\s+|all\s+)?(?:open\s+|authorized\s+)?(?:browser\s+)?tabs\s*[.!?]*\s*$`)
 	browserSwitchTabName  = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:switch|go|change)\s+to\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 ._-]{1,64})\s+tab\s*[.!?]*\s*$`)
 	browserPlayPattern    = regexp.MustCompile(`(?i)\b(?:and\s+)?(?:play|watch)\s+(?:the\s+(?:requested\s+)?(?:show|movie|video|episode)|it|this)\b|\b(?:and\s+)?(?:play|watch)\s+[A-Za-z0-9]`)
-	browserShowPattern    = regexp.MustCompile(`(?i)\b(?:show(?:'s)?\s+page|open\s+the\s+show|open\s+(?:the|that|this)\s+(?:matching\s+)?article|open\s+(?:the\s+)?first\s+result|title\s+page|details\s+page)\b`)
-	browserClickPattern   = regexp.MustCompile(`(?i)\bclick\s+(?:the\s+)?["']?([A-Za-z0-9][A-Za-z0-9 _-]{0,60})["']?(?:\s+(?:button|link|and|then)\b|[,.!?]|$)`)
+	browserShowPattern          = regexp.MustCompile(`(?i)\b(?:show(?:'s)?\s+page|open\s+the\s+show|open\s+(?:the|that|this)\s+(?:matching\s+)?article|open\s+(?:the\s+)?first\s+result|title\s+page|details\s+page)\b`)
+	explicitBrowserMediaPattern = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:play|watch|search(?:\s+for)?|find|open|continue)\s+(.+?)\s+(?:on|in)\s+(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|wikipedia)\s*[.!?]*\s*$`)
+	contextPlayPattern          = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:play|watch)\s+(?:the\s+)?(.+?)\s*[.!?]*\s*$`)
+	contextSearchPattern        = regexp.MustCompile(`(?i)^\s*(?:please\s+)?search(?:\s+for)?\s+(.+?)\s*[.!?]*\s*$`)
+	contextProfilePattern       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:select|pick|choose|switch\s+to)\s+(?:my\s+|the\s+)?(?:profile\s+)?["']?([A-Za-z0-9_-]{2,24})["']?(?:\s+profile)?\s*[.!?]*\s*$`)
+	browserClickPattern         = regexp.MustCompile(`(?i)\bclick\s+(?:the\s+)?["']?([A-Za-z0-9][A-Za-z0-9 _-]{0,60})["']?(?:\s+(?:button|link|and|then)\b|[,.!?]|$)`)
 	browserSectionPattern = regexp.MustCompile(`(?i)\b(?:find|locate|go\s+to|jump\s+to|read|open)\s+(?:the\s+)?([A-Za-z0-9](?:[A-Za-z0-9_-]|\s+(?:the\s+)?){0,32}?)\s+section\b`)
 	multiStepGuiPattern   = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?[a-z0-9 _.-]+\s+and\s+(?:click|press|select|choose|fill|navigate|find|read|check|verify|enter|submit|type)\b`)
 	extendedTaskPattern   = regexp.MustCompile(`(?i)\b(extended|thorough|long[- ]running|keep trying|complete workflow|multi[- ]step)\b`)
@@ -58,7 +62,9 @@ var (
 	knownSiteURLs         = map[string]string{
 		"netflix":     "https://www.netflix.com/",
 		"prime video": "https://www.primevideo.com/",
+		"disney+":     "https://www.disneyplus.com/",
 		"hotstar":     "https://www.hotstar.com/",
+		"hulu":        "https://www.hulu.com/",
 		"youtube":     "https://www.youtube.com/",
 		"twitch":      "https://www.twitch.tv/",
 		"chatgpt":     "https://chatgpt.com/",
@@ -66,6 +72,19 @@ var (
 		"wikipedia":   "https://en.wikipedia.org/",
 	}
 )
+
+func serviceNameForURL(rawURL string) string {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	if lower == "" {
+		return ""
+	}
+	for name, siteURL := range knownSiteURLs {
+		if originHostMatches(lower, siteURL) {
+			return name
+		}
+	}
+	return ""
+}
 
 type taskClassification struct {
 	Kind               taskKind
@@ -215,6 +234,10 @@ func inferVisualTargetApp(objective string) (app string, windowTitle string) {
 }
 
 func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
+	return classifyTaskWithContext(message, visualCfg, browserServiceContext{})
+}
+
+func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCtx browserServiceContext) taskClassification {
 	trimmed := strings.TrimSpace(message)
 	if trimmed == "" {
 		return taskClassification{Kind: taskKindGeminiReasoning, Deadline: geminiTaskDeadline}
@@ -344,6 +367,72 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 				Expression:         expr,
 				TargetApp:          "calculator",
 				CompletionCriteria: "Calculator displays the verified result for " + expr,
+			}
+		}
+	}
+
+	// 2c. Explicit service-qualified browser media commands override generic media routing (e.g. "Play Breaking Bad on Netflix").
+	if em := explicitBrowserMediaPattern.FindStringSubmatch(trimmed); len(em) == 3 {
+		query := strings.TrimSpace(em[1])
+		service := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(em[2]))), " ")
+		if siteURL := knownSiteURLs[service]; siteURL != "" && query != "" && !containsCredentialKeyword(query) {
+			lowerVerb := strings.ToLower(trimmed)
+			wantsPlay := strings.HasPrefix(lowerVerb, "play ") || strings.HasPrefix(lowerVerb, "watch ") || strings.HasPrefix(lowerVerb, "continue ") || strings.Contains(lowerVerb, "please play ") || strings.Contains(lowerVerb, "please watch ")
+			return taskClassification{
+				Kind:               taskKindComplexBrowser,
+				Deadline:           visualDeadline,
+				TargetSite:         siteURL,
+				SearchQuery:        query,
+				WantsPlay:          wantsPlay,
+				WantsShowPage:      wantsPlay,
+				CompletionCriteria: "Verify the requested browser media workflow completed.",
+			}
+		}
+	}
+
+	// 2d. Active browser service context overrides generic media/search/profile routing (unless Spotify or another app is explicitly named).
+	lowerTrimmed := strings.ToLower(trimmed)
+	if browserCtx.SiteURL != "" && !strings.Contains(lowerTrimmed, "spotify") && !complexBrowserPattern.MatchString(trimmed) {
+		if pm := contextPlayPattern.FindStringSubmatch(trimmed); len(pm) == 2 {
+			mediaTitle := strings.TrimSpace(pm[1])
+			lowerTitle := strings.ToLower(mediaTitle)
+			isBareTransport := lowerTitle == "" || lowerTitle == "it" || lowerTitle == "this" || lowerTitle == "music" ||
+				lowerTitle == "song" || lowerTitle == "track" || lowerTitle == "resume" || lowerTitle == "pause" ||
+				lowerTitle == "next" || lowerTitle == "previous" || lowerTitle == "my music" || lowerTitle == "some music"
+			if !isBareTransport && !containsCredentialKeyword(mediaTitle) && !strings.Contains(lowerTitle, " on ") && !strings.Contains(lowerTitle, " in ") {
+				return taskClassification{
+					Kind:               taskKindComplexBrowser,
+					Deadline:           visualDeadline,
+					TargetSite:         browserCtx.SiteURL,
+					SearchQuery:        mediaTitle,
+					WantsPlay:          true,
+					WantsShowPage:      true,
+					CompletionCriteria: "Search, open, and verify playback for " + mediaTitle + ".",
+				}
+			}
+		}
+		if sm := contextSearchPattern.FindStringSubmatch(trimmed); len(sm) == 2 {
+			q := extractSearchQuery(trimmed)
+			if q != "" && !strings.HasPrefix(strings.ToLower(q), "google ") && !strings.HasPrefix(strings.ToLower(q), "youtube ") && !strings.HasPrefix(strings.ToLower(q), "spotify ") {
+				return taskClassification{
+					Kind:               taskKindComplexBrowser,
+					Deadline:           visualDeadline,
+					TargetSite:         browserCtx.SiteURL,
+					SearchQuery:        q,
+					CompletionCriteria: "Search for " + q + " in the active browser service.",
+				}
+			}
+		}
+		if prm := contextProfilePattern.FindStringSubmatch(trimmed); len(prm) == 2 && strings.Contains(lowerTrimmed, "profile") {
+			prof := strings.TrimSpace(prm[1])
+			if prof != "" && !containsCredentialKeyword(prof) {
+				return taskClassification{
+					Kind:               taskKindComplexBrowser,
+					Deadline:           visualDeadline,
+					TargetSite:         browserCtx.SiteURL,
+					ProfileName:        prof,
+					CompletionCriteria: "Select and verify active profile " + prof + ".",
+				}
 			}
 		}
 	}

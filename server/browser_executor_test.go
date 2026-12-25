@@ -714,3 +714,364 @@ func TestWikipediaMultiStepArticleAndHistorySectionWorkflow(t *testing.T) {
 		}
 	})
 }
+
+func testValidJPEGData() (string, int, int) {
+	// Valid 1x1 JPEG encoded in base64 (matches jpeg.DecodeConfig).
+	return "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==", 1, 1
+}
+
+func TestBrowserRecoveryLadderStagesAAndBSemanticTriggerZeroAI(t *testing.T) {
+	var searchCalls atomic.Int32
+	var triggerClicked atomic.Bool
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"execution_backend": "expaibr_dom",
+				"tabs":              []map[string]any{{"id": 9, "title": "Netflix", "origin": "https://www.netflix.com", "active": true}},
+			})}, true, nil
+		case "search":
+			if searchCalls.Add(1) == 1 {
+				return commandReply{OK: false, ErrorCode: "dom_element_not_found", Message: "No visible search input or expandable search button found."}, true, nil
+			}
+			if !triggerClicked.Load() {
+				t.Fatalf("expected search trigger to be clicked before retry search")
+			}
+			return commandReply{OK: true, Message: "Verified search", Data: mustMarshal(map[string]any{
+				"execution_backend": "expaibr_dom",
+				"page_title":        "Breaking Bad - Search",
+				"page_url":          "https://www.netflix.com/search?q=Breaking+Bad",
+				"elements":          []map[string]any{{"name": "Breaking Bad", "role": "link", "enabled": true}},
+			})}, true, nil
+		case "find_elements":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"execution_backend": "expaibr_dom",
+				"page_url":          "https://www.netflix.com/browse",
+				"elements":          []map[string]any{{"name": "Search", "role": "button", "kind": "search_trigger", "enabled": true}},
+			})}, true, nil
+		case "click_element":
+			if cmd.Target == "Search" {
+				triggerClicked.Store(true)
+			}
+			return commandReply{OK: true, Message: "Clicked " + cmd.Target, Data: mustMarshal(map[string]any{
+				"execution_backend": "expaibr_dom",
+				"page_url":          "https://www.netflix.com/title/70143836",
+			})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "rec-ab-1", "Open Netflix, search for Breaking Bad and open the show's page.", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status != "completed" || st.TokenUsage.TotalTokens != 0 || !triggerClicked.Load() || searchCalls.Load() != 2 {
+		t.Fatalf("expected Stage A+B recovery with 0 AI tokens: status=%q tokens=%d trigger=%t searchCalls=%d err=%q",
+			st.Status, st.TokenUsage.TotalTokens, triggerClicked.Load(), searchCalls.Load(), st.Error)
+	}
+}
+
+func TestBrowserRecoveryLadderStageCLunaDecisions(t *testing.T) {
+	var decCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/decisions" {
+			http.NotFound(w, r)
+			return
+		}
+		decCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"control":{"type":"choice","choice":"c1","probabilities":{"stop":0.02,"c0":0.08,"c1":0.90},"confidence":0.90}},"usage":{"input_tokens":50,"output_tokens":10,"cost":0.0001}}`))
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.decisionsEnabled = true
+	b.visualAICfg.lunaEnabled = false
+	b.visualAICfg.decisionThreshold = 0.7
+
+	var clicked string
+	var searchCount atomic.Int32
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"tabs": []map[string]any{{"id": 1, "title": "App", "origin": "https://www.netflix.com", "active": true}},
+			})}, true, nil
+		case "search":
+			if searchCount.Add(1) == 1 {
+				return commandReply{OK: false, ErrorCode: "dom_element_not_found", Message: "missing search"}, true, nil
+			}
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"page_url": "https://www.netflix.com/search?q=Dark"})}, true, nil
+		case "find_elements":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"elements": []map[string]any{
+					{"name": "Find Help", "role": "link", "enabled": true},
+					{"name": "Search Catalog", "role": "button", "enabled": true},
+				},
+			})}, true, nil
+		case "click_element":
+			clicked = cmd.Target
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"page_url": "https://www.netflix.com/browse"})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "rec-c-1", "Open Netflix and search for Dark", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status != "completed" || decCalls.Load() != 1 || clicked != "Search Catalog" {
+		t.Fatalf("expected Stage C Luna Decisions recovery: status=%q decCalls=%d clicked=%q err=%q",
+			st.Status, decCalls.Load(), clicked, st.Error)
+	}
+}
+
+func TestBrowserRecoveryLadderStageDLunaResponsesValidatedAgainstDOM(t *testing.T) {
+	var respCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/responses") {
+			http.NotFound(w, r)
+			return
+		}
+		respCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_luna_dom","output":[{"type":"message","content":[{"type":"output_text","text":"{\"target\":\"Catalog Magnifier\"}"}]}],"usage":{"input_tokens":80,"output_tokens":12,"total_tokens":92}}`))
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.decisionsEnabled = false
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.useComputerTool = false
+
+	var clicked string
+	var searchCount atomic.Int32
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"tabs": []map[string]any{{"id": 1, "title": "App", "origin": "https://www.netflix.com", "active": true}},
+			})}, true, nil
+		case "search":
+			if searchCount.Add(1) == 1 {
+				return commandReply{OK: false, ErrorCode: "dom_element_not_found", Message: "missing search"}, true, nil
+			}
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"page_url": "https://www.netflix.com/search?q=Dark"})}, true, nil
+		case "find_elements":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"page_title": "Home",
+				"page_url":   "https://www.netflix.com/browse",
+				"elements": []map[string]any{
+					{"name": "Catalog Magnifier", "role": "button", "enabled": true},
+					{"name": "My List", "role": "link", "enabled": true},
+				},
+			})}, true, nil
+		case "click_element":
+			clicked = cmd.Target
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"page_url": "https://www.netflix.com/browse"})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "rec-d-1", "Open Netflix and search for Dark", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status != "completed" || respCalls.Load() != 1 || clicked != "Catalog Magnifier" {
+		t.Fatalf("expected Stage D Luna Responses recovery: status=%q respCalls=%d clicked=%q err=%q",
+			st.Status, respCalls.Load(), clicked, st.Error)
+	}
+}
+
+func TestBrowserRecoveryLadderStageEScopedTabCaptureNeverUsesDesktopScreenshot(t *testing.T) {
+	var sawDesktopCapture, sawTabCapture atomic.Bool
+	var respCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/responses") {
+			http.NotFound(w, r)
+			return
+		}
+		n := respCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			// Stage D returns empty target so Stage E (scoped capture_tab) must run.
+			_, _ = w.Write([]byte(`{"id":"resp_d","output":[{"type":"message","content":[{"type":"output_text","text":"{\"target\":\"\"}"}]}],"usage":{"input_tokens":60,"output_tokens":8,"total_tokens":68}}`))
+			return
+		}
+		// Stage E reads the scoped screenshot and identifies the button label.
+		_, _ = w.Write([]byte(`{"id":"resp_e","output":[{"type":"message","content":[{"type":"output_text","text":"The top bar contains the Lens Icon button."}]}],"usage":{"input_tokens":120,"output_tokens":12,"total_tokens":132}}`))
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.decisionsEnabled = false
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.escalationEnabled = false
+	b.visualAICfg.useComputerTool = false
+
+	imgB64, w, h := testValidJPEGData()
+	var clicked string
+	var searchCount atomic.Int32
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		if cmd.Command == "capture_screen" {
+			sawDesktopCapture.Store(true)
+			return commandReply{OK: false, Message: "must never call desktop capture_screen"}, true, nil
+		}
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"tabs": []map[string]any{{"id": 1, "title": "App", "origin": "https://www.netflix.com", "active": true}},
+			})}, true, nil
+		case "search":
+			if searchCount.Add(1) == 1 {
+				return commandReply{OK: false, ErrorCode: "dom_element_not_found", Message: "missing search"}, true, nil
+			}
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"page_url": "https://www.netflix.com/search?q=Dark"})}, true, nil
+		case "find_elements":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"elements": []map[string]any{{"name": "Lens Icon", "role": "button", "enabled": true}},
+			})}, true, nil
+		case "capture_tab":
+			sawTabCapture.Store(true)
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"frame": map[string]any{"captureID": "11111111-1111-1111-1111-111111111111", "width": w, "height": h, "hash": "abc", "image": imgB64},
+			})}, true, nil
+		case "click_element":
+			clicked = cmd.Target
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"page_url": "https://www.netflix.com/browse"})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "rec-e-1", "Open Netflix and search for Dark", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if sawDesktopCapture.Load() || !sawTabCapture.Load() || st.Status != "completed" || clicked != "Lens Icon" {
+		t.Fatalf("expected Stage E scoped capture_tab recovery: desktop=%t tab=%t status=%q clicked=%q err=%q",
+			sawDesktopCapture.Load(), sawTabCapture.Load(), st.Status, clicked, st.Error)
+	}
+}
+
+func TestBrowserRecoveryNeverRunsOnUnknownOutcome(t *testing.T) {
+	var findCalls atomic.Int32
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"tabs": []map[string]any{{"id": 1, "title": "App", "origin": "https://www.netflix.com", "active": true}},
+			})}, true, nil
+		case "search":
+			return commandReply{OK: false, ErrorCode: "action_outcome_unknown", Message: "channel closed ambiguously"}, true, nil
+		case "find_elements":
+			findCalls.Add(1)
+		}
+		return commandReply{OK: true}, true, nil
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "rec-unk-1", "Open Netflix and search for Dark", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status == "completed" || findCalls.Load() != 0 || st.TerminationReason != "action_outcome_unknown" {
+		t.Fatalf("must never invoke recovery on action_outcome_unknown: findCalls=%d status=%+v", findCalls.Load(), st)
+	}
+}
+
+func TestBrowserActiveProfileMismatchFailsVerification(t *testing.T) {
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"tabs": []map[string]any{{"id": 1, "title": "Netflix", "origin": "https://www.netflix.com", "active": true}},
+			})}, true, nil
+		case "select_profile":
+			return commandReply{OK: true, Message: "On browse page", Data: mustMarshal(map[string]any{
+				"page_url":       "https://www.netflix.com/browse",
+				"active_profile": "Guest",
+			})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "prof-mismatch-1", "Open Netflix and select my AMIYA profile", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status == "completed" || st.TerminationReason != "action_verification_failed" || !strings.Contains(st.Error, "Guest") {
+		t.Fatalf("expected active profile mismatch failure: %+v", st)
+	}
+}
+
+func TestServiceAwareMediaRouting(t *testing.T) {
+	// 1. "Open Netflix" prefers browser navigate (not launch_application).
+	cOpen := classifyTask("Open Netflix", defaultVisualAIConfig())
+	if !cOpen.HasNativeCall || cOpen.NativeCall.Name != "browser_dom_action" {
+		t.Fatalf("expected Open Netflix to route to browser_dom_action navigate, got %+v", cOpen)
+	}
+
+	// 2. "Play Breaking Bad on Netflix" routes to Netflix browser workflow, never Spotify.
+	cExplicit := classifyTask("Play Breaking Bad on Netflix", defaultVisualAIConfig())
+	if cExplicit.Kind != taskKindComplexBrowser || cExplicit.TargetSite != "https://www.netflix.com/" || cExplicit.SearchQuery != "Breaking Bad" || !cExplicit.WantsPlay {
+		t.Fatalf("expected explicit Netflix media route, got %+v", cExplicit)
+	}
+
+	// 3. "Play Breaking Bad" with active Netflix browser context routes to Netflix, NOT Spotify.
+	nfCtx := browserServiceContext{SiteURL: "https://www.netflix.com/", Service: "netflix", Profile: "AMIYA", UpdatedAt: time.Now()}
+	cCtxPlay := classifyTaskWithContext("Play Breaking Bad", defaultVisualAIConfig(), nfCtx)
+	if cCtxPlay.Kind != taskKindComplexBrowser || cCtxPlay.TargetSite != "https://www.netflix.com/" || cCtxPlay.SearchQuery != "Breaking Bad" || !cCtxPlay.WantsPlay {
+		t.Fatalf("expected context-aware Netflix play route, got %+v", cCtxPlay)
+	}
+
+	// 4. Explicit Spotify ALWAYS overrides Netflix browser context.
+	cSpotify := classifyTaskWithContext("Play Starboy on Spotify", defaultVisualAIConfig(), nfCtx)
+	if !cSpotify.HasNativeCall || cSpotify.NativeCall.Name != "spotify_play" {
+		t.Fatalf("expected explicit Spotify override, got %+v", cSpotify)
+	}
+}
+
+func TestGoalBasedMilestonesVerifiedOnFullNetflixFlow(t *testing.T) {
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"tabs": []map[string]any{{"id": 7, "title": "Netflix", "origin": "https://www.netflix.com", "active": true}},
+			})}, true, nil
+		case "select_profile":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"active_profile": "AMIYA"})}, true, nil
+		case "search":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"page_url": "https://www.netflix.com/search?q=Breaking+Bad",
+				"elements": []map[string]any{{"name": "Breaking Bad", "role": "link", "enabled": true}},
+			})}, true, nil
+		case "click_element":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"page_url": "https://www.netflix.com/title/70143836"})}, true, nil
+		case "play_media":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"playback": map[string]any{"playing": true, "paused": false, "readyState": 4, "currentTime": 1.5, "duration": 2800, "advancing": true, "srcPresent": true},
+			})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+	obj := "Open Netflix, select my AMIYA profile, search for Breaking Bad, and play the requested show."
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "milestones-1", obj, time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status != "completed" || st.Checkpoint == nil {
+		t.Fatalf("expected completed task with checkpoint milestones: %+v", st)
+	}
+	want := []string{"site_opened", "profile_active", "search_ready", "search_submitted", "match_identified", "destination_opened", "playback_started"}
+	got := map[string]string{}
+	for _, m := range st.Checkpoint.Milestones {
+		got[m.Name] = m.Status
+	}
+	for _, name := range want {
+		if got[name] != "verified" {
+			t.Fatalf("milestone %q not verified: %+v", name, st.Checkpoint.Milestones)
+		}
+	}
+}

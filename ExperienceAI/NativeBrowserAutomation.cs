@@ -20,6 +20,13 @@ internal sealed record BrowserPlaybackInfo(
     bool Advancing,
     bool SrcPresent);
 
+internal sealed record BrowserFrameInfo(
+    string CaptureID,
+    int Width,
+    int Height,
+    string Hash,
+    string Image);
+
 internal sealed record BrowserDomResult(
     bool Success,
     string Message,
@@ -44,6 +51,8 @@ internal sealed record BrowserDomResult(
     long? VerificationMs = null,
     string? FallbackReason = null,
     BrowserPlaybackInfo? Playback = null,
+    string? ActiveProfile = null,
+    BrowserFrameInfo? Frame = null,
     bool AlreadyCompleted = false);
 
 internal interface IBrowserAutomationBackend
@@ -441,7 +450,7 @@ internal sealed class NativeBrowserAutomationCapability(
             "navigate" or "find_elements" or "click_element" or "select_profile" or "search" or "wait_transition" or "read_visible_text" or
             "read_article" or "read_title" or "read_headings" or "find_section" or "list_tabs" or "switch_tab" or "open_tab" or
             "scroll" or "select_option" or "insert_text" or "go_back" or "go_forward" or "read_tables" or "read_links" or
-            "check_playback" or "play_media"))
+            "check_playback" or "play_media" or "capture_tab"))
         {
             return Failure(command,
                 "operation is not on the browser_dom_action allowlist.",
@@ -509,6 +518,8 @@ internal sealed class NativeBrowserAutomationCapability(
             headings = res.Headings,
             tabs = res.Tabs,
             playback = res.Playback,
+            active_profile = res.ActiveProfile,
+            frame = res.Frame,
             already_completed = res.AlreadyCompleted,
             timings = res.Timings,
             loading = res.Loading,

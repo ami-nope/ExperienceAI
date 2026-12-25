@@ -96,7 +96,7 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 	}
 
 	intentStarted := time.Now()
-	classified := classifyTask(body.Message, b.visualAICfg)
+	classified := classifyTaskWithContext(body.Message, b.visualAICfg, b.getBrowserServiceContext(body.DeviceID))
 	if classified.Kind == taskKindVisualAutopilot || classified.Kind == taskKindComplexBrowser {
 		if len(body.Message) > maxVisualObjectiveBytes {
 			writeAPIError(response, http.StatusBadRequest, "visual objective exceeds 4096 bytes")
@@ -143,6 +143,22 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 			return reply, attempted, err
 		}
 		outcome := executeFunctionCall(request.Context(), body.DeviceID, call, measuredExecute)
+		if call.Name == "browser_dom_action" && outcome.action.OK != nil && *outcome.action.OK {
+			var op string
+			if rawOp, exists := call.Args["operation"]; exists {
+				_ = json.Unmarshal(rawOp, &op)
+			}
+			if op == "navigate" || op == "switch_tab" {
+				if pageURL, ok := outcome.result["page_url"].(string); ok && pageURL != "" {
+					b.setBrowserServiceContext(body.DeviceID, pageURL, "")
+				} else if rawURL, exists := call.Args["url"]; exists {
+					var targetURL string
+					if json.Unmarshal(rawURL, &targetURL) == nil && targetURL != "" {
+						b.setBrowserServiceContext(body.DeviceID, targetURL, "")
+					}
+				}
+			}
+		}
 		replyText := summarizeActions([]chatAction{outcome.action})
 		if replyText == "" {
 			replyText = "The native action returned no confirmed result."

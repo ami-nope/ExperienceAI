@@ -436,6 +436,8 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 		switch target {
 		case "google", "youtube", "twitch", "chatgpt":
 			return nativeCall("open_website", map[string]any{"target": target, "browser": "default"}), true
+		case "netflix", "wikipedia", "prime video", "disney+", "hotstar", "hulu":
+			return nativeCall("browser_dom_action", map[string]any{"operation": "navigate", "url": knownSiteURLs[target]}), true
 		}
 		if !nonAppTargets[target] && !strings.Contains(target, " and ") &&
 			len(strings.Fields(rawTarget)) <= 3 && safeLaunchAppName(rawTarget) {

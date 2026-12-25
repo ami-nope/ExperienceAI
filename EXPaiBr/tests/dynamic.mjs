@@ -1,0 +1,195 @@
+import {chromium} from 'playwright'
+import assert from 'node:assert/strict'
+import {resolve} from 'node:path'
+import {createServer} from 'node:http'
+import {writeFile,cp,mkdir,readFile} from 'node:fs/promises'
+import {setTimeout as delay} from 'node:timers/promises'
+
+// Real Chromium fixture simulating Netflix-style dynamic rendering:
+// - Icon-only SVG search button with <svg><title>Search</title></svg> (no visible text)
+// - Expandable search input with placeholder "Titles, people, genres" (no "search" keyword)
+// - Delayed control rendering after profile change (MutationObserver wait)
+// - Active profile verification (AMIYA vs Guest mismatch on /browse)
+// - Verified advancing <video> playback vs paused <video> rejection
+// - Scoped capture_tab allowed on safe page and blocked on password form
+const html=`<!doctype html><meta charset="utf-8"><title>StreamLab</title>
+<style>
+  body { font-family: sans-serif; background: #141414; color: #fff; margin: 0; padding: 16px; }
+  header { display: flex; align-items: center; gap: 16px; }
+  .icon-btn { background: transparent; border: 1px solid #444; color: #fff; width: 32px; height: 32px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .search-wrap input { width: 220px; padding: 4px 8px; }
+</style>
+<header id="hdr"></header>
+<main id="app">
+  <section id="gate">
+    <h1>Who's watching?</h1>
+    <button data-uia="profile-link-amiya" onclick="chooseProfile('AMIYA')">AMIYA</button>
+    <button data-uia="profile-link-guest" onclick="chooseProfile('Guest')">Guest</button>
+  </section>
+</main>
+<script>
+window.__activeProfile = null;
+function renderBrowse(profile){
+  window.__activeProfile = profile;
+  history.pushState({}, '', '/browse');
+  document.body.setAttribute('aria-busy', 'true');
+  document.getElementById('app').innerHTML = '<h1>Loading browse...</h1>';
+  // Async header + delayed icon-only search trigger hydration (simulates React SPA)
+  setTimeout(()=>{
+    document.body.removeAttribute('aria-busy');
+    document.getElementById('hdr').innerHTML =
+      '<div class="account-menu-item" data-uia="account-menu" aria-label="'+profile+' - Account &amp; Settings"><img alt="'+profile+'" width="24" height="24" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></div>' +
+      '<div id="search-slot"></div>';
+    document.getElementById('app').innerHTML = '<h1>Home</h1><div id="catalog"></div><div id="player"></div>';
+    // Delay the icon-only SVG search button even after /browse settles!
+    setTimeout(()=>{
+      const slot = document.getElementById('search-slot');
+      slot.innerHTML = '<button class="icon-btn" data-uia="search-box-launcher" onclick="openSearch()"><svg width="18" height="18" viewBox="0 0 24 24"><title>Search</title><circle cx="11" cy="11" r="7" stroke="#fff" fill="none"/></svg></button>';
+    }, 260);
+  }, 220);
+}
+function chooseProfile(profile){ renderBrowse(profile); }
+function openSearch(){
+  const slot = document.getElementById('search-slot');
+  // Delayed input with placeholder "Titles, people, genres" (no "search" in label/type=text!)
+  setTimeout(()=>{
+    slot.innerHTML = '<div class="search-wrap" data-uia="search-box"><input type="text" placeholder="Titles, people, genres" data-uia="search-box-input"></div>';
+    const inp = slot.querySelector('input');
+    inp.focus();
+    inp.addEventListener('keydown', (e)=>{
+      if(e.key !== 'Enter') return;
+      e.preventDefault();
+      const q = inp.value.trim();
+      history.pushState({}, '', '/search?q=' + encodeURIComponent(q));
+      document.getElementById('catalog').innerHTML =
+        '<div role="grid"><a href="/title/70143836" id="show-link"></a></div>';
+      const a = document.getElementById('show-link');
+      a.textContent = q;
+      a.onclick = (ev) => openShow(ev, q);
+    });
+  }, 180);
+}
+function openShow(ev, title){
+  ev.preventDefault();
+  history.pushState({}, '', '/title/70143836');
+  document.getElementById('app').innerHTML =
+    '<h1>'+title+'</h1>' +
+    '<button data-uia="play-button" onclick="startVideo(true)">Play</button>' +
+    '<button id="paused-play" onclick="startVideo(false)">Play Paused</button>' +
+    '<div id="player"></div>';
+}
+function startVideo(shouldPlay){
+  const p = document.getElementById('player');
+  p.innerHTML = '';
+  const v = document.createElement('video');
+  v.muted = true; v.width = 160; v.height = 90; v.style.display = 'block';
+  const c = document.createElement('canvas'); c.width = 64; c.height = 36;
+  const ctx = c.getContext('2d'); let f = 0;
+  setInterval(()=>{ ctx.fillStyle = f++%2?'#226':'#262'; ctx.fillRect(0,0,64,36); }, 50);
+  if(c.captureStream) v.srcObject = c.captureStream(10);
+  p.appendChild(v);
+  if(shouldPlay) v.play().catch(()=>{});
+}
+</script>`
+
+const pwHtml=`<!doctype html><meta charset="utf-8"><title>Login</title><form><input type="password" aria-label="Password"></form>`
+const safeHtml=`<!doctype html><meta charset="utf-8"><title>Safe Page</title><main><h1>Safe Browse View</h1><p>No sensitive inputs.</p></main>`
+
+const server=createServer((req,res)=>{
+ const u=new URL(req.url||'/','http://127.0.0.1')
+ res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'})
+ if(u.pathname==='/login'){res.end(pwHtml);return}
+ if(u.pathname==='/safe'){res.end(safeHtml);return}
+ res.end(html)
+})
+await new Promise(r=>server.listen(0,'127.0.0.1',r))
+const baseUrl='http://127.0.0.1:'+server.address().port
+const ext=resolve('artifacts/dynamic-lab')
+await mkdir('artifacts',{recursive:true})
+await cp('dist',ext,{recursive:true})
+const manifest=JSON.parse(await readFile('dist/manifest.json','utf8'))
+manifest.host_permissions=['<all_urls>']
+await writeFile(ext+'/manifest.json',JSON.stringify(manifest))
+
+const ctx=await chromium.launchPersistentContext('',{headless:true,channel:'chromium',args:['--disable-extensions-except='+ext,'--load-extension='+ext]})
+try{
+ const worker=ctx.serviceWorkers()[0]??await ctx.waitForEvent('serviceworker',{timeout:6000})
+ const extBase='chrome-extension://nkjnkkpibenkbdadagcoakomaklaebei/'
+ assert.equal(worker.url(),extBase+'worker.js')
+ const page=ctx.pages()[0],ui=await ctx.newPage()
+ ui.on('pageerror',e=>console.error('UI ERROR:',e))
+ page.on('pageerror',e=>console.error('PAGE ERROR:',e))
+ await ui.goto(extBase+'panel.html')
+ await page.goto(baseUrl+'/')
+ await page.bringToFront()
+ const send=(kind,fields={})=>ui.evaluate(m=>chrome.runtime.sendMessage(m),{kind,...fields})
+ async function until(condition,time=12000){
+  let state
+  for(const end=Date.now()+time;Date.now()<end;){
+   state=await send('get');if(condition(state))return state;await delay(40)
+  }
+  throw Error(JSON.stringify(state).slice(0,900))
+ }
+ const run=async(text,expected='Completed')=>{
+  const before=(await send('get')).started
+  await send('run',{text})
+  const s=await until(s=>s.started!==before&&!s.running,15000)
+  console.log('[dynamic]',text,'->',s.phase,s.elapsed+'ms',s.error||'',s.lastErrorCode||'')
+  assert.equal(s.phase,expected,s.error)
+  return s
+ }
+ const armed=await send('arm',{mode:'Browser Autopilot'})
+ assert.ok(armed.p?.armed)
+ await ui.bringToFront()
+
+ // 1. Profile selection verifies active profile + waits for delayed browse hydration + discovers icon-only SVG search button.
+ const prof=await run('select profile AMIYA')
+ assert.equal(prof.observed?.activeProfile,'AMIYA','activeProfile must be verified as AMIYA')
+ const searchCtrl=prof.observed?.controls?.find(c=>c.kind==='search_trigger'||/^search$/i.test(c.name))
+ assert.ok(searchCtrl,'Icon-only SVG search button must be discovered after async hydration: '+JSON.stringify(prof.observed?.controls))
+
+ // 2. Requesting Guest while AMIYA is active on /browse MUST NOT falsely succeed!
+ const mismatch=await run('select profile Guest','Failed')
+ assert.match(mismatch.error,/AMIYA|not "Guest"/i)
+
+ // 3. Expandable icon-only search trigger -> delayed input ("Titles, people, genres") -> SPA results.
+ const sr=await run('search for Breaking Bad')
+ assert.match(page.url(),/\/search\?q=Breaking/)
+ assert.match(sr.observed?.controls?.map(c=>c.name).join('|')||'',/Breaking Bad/)
+
+ // 4. Open show details page and verify active advancing <video> playback.
+ await run('click Breaking Bad')
+ assert.match(page.url(),/\/title\/70143836$/)
+ // Confirm paused playback fails verification.
+ await page.click('#paused-play')
+ const paused=await run('check playback')
+ assert.equal(paused.observed?.playback?.playing,false,'Paused video must report playing=false')
+ // Activate real advancing playback via Play button.
+ await run('click Play')
+ await delay(250)
+ const playing=await run('check playback')
+ assert.equal(playing.observed?.playback?.playing,true,'Advancing video must report playing=true')
+ assert.equal(playing.observed?.playback?.advancing,true)
+
+ // 5. Scoped capture_tab works on safe authorized active tab and blocks filled inputs + password forms.
+ await page.bringToFront()
+ const capFilledBlocked=await run('capture_tab','Failed')
+ assert.match(capFilledBlocked.error,/private|blocked/i)
+
+ await page.goto(baseUrl+'/safe')
+ await page.bringToFront()
+ const capOK=await run('capture_tab')
+ assert.ok(capOK.observed?.frame?.image?.length>100,'capture_tab must return JPEG base64 on safe tab')
+ assert.equal(capOK.observed?.frame?.width>0,true,'capture_tab must return frame dimensions')
+
+ await page.goto(baseUrl+'/login')
+ await page.bringToFront()
+ await delay(700)
+ const capBlocked=await run('capture_tab','Failed')
+ assert.match(capBlocked.error,/private|blocked/i)
+
+ console.log('DYNAMIC PASS',ctx.browser()?.version())
+}finally{
+ await ctx.close()
+ server.close()
+}

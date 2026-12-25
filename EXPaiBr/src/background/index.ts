@@ -56,7 +56,7 @@ function phase(value:Phase){
  s.phase=value
  if(s.events.at(-1)!==value)s.events.push(value)
  s.elapsed=Date.now()-s.started
- send('state',{phase:value,mode:p.mode,connected:true,armed:p.armed,autopilot:p.armed&&p.mode==='Browser Autopilot'&&p.autopilotGranted,running:s.running,run})
+ send('state',{phase:value,mode:p.mode,connected:true,armed:p.armed,autopilot:p.armed&&p.mode==='Browser Autopilot'&&p.autopilotGranted,running:s.running,run,url:p.origin||undefined})
  update()
 }
 
@@ -130,8 +130,8 @@ async function capture(signal:AbortSignal,vision=false){
  }
 }
 
-async function observe(a:Step,signal:AbortSignal,id?:string,approved=false){
- const evidence=await dom(p,a,run,signal,id,approved)
+async function observe(a:Step,signal:AbortSignal,id?:string,approved=false,waitMs?:number){
+ const evidence=await dom(p,a,run,signal,id,approved,waitMs)
  await boundary(signal)
  s.observed=evidence;s.title=evidence.title
  if(evidence.text)s.result=evidence.text
@@ -244,25 +244,95 @@ async function execute(a:Step,signal:AbortSignal){
  }else if(a.op==='snapshot'){
   await waitForUser('Capture the visible tab locally?',signal)
   await capture(signal);return
+ }else if(a.op==='capture_tab'){
+  const f=await frame(p,signal,isAutopilot())
+  await boundary(signal)
+  s.frames++
+  s.observed={controls:[],text:'Captured scoped browser tab frame.',url:p.origin,title:s.title,tabId:tab,frame:f,readyMs:0,queryMs:0,actionMs:0,verifyMs:0,loading:false,dialogs:0}
+  s.result='Captured '+f.width+' × '+f.height+' · '+f.captureID
+  return
  }
  phase('Observing')
  if(a.op==='wait')phase('Waiting for page')
  if(a.op==='select_profile'){
-  const pre=await observe({op:'controls'},signal)
   const needle=a.target.toLowerCase()
-  const candidates=pre.controls
-  let options=candidates.filter(c=>c.name.toLowerCase()===needle)
-  if(!options.length)options=candidates.filter(c=>c.name.toLowerCase().includes(needle))
+  const matchProfile=(controls:Control[])=>{
+   const exact=controls.filter(c=>c.name.toLowerCase()===needle)
+   return exact.length?exact:controls.filter(c=>c.name.toLowerCase().includes(needle))
+  }
+  const waitBrowseReady=async():Promise<Evidence>=>{
+   const deadline=Date.now()+4500
+   let latest=await observe({op:'status'},signal,undefined,false,2500)
+   while(Date.now()<deadline){
+    signal.throwIfAborted()
+    const hasSearch=latest.controls.some(c=>c.kind==='search_input'||c.kind==='search_trigger')
+    const ready=!latest.loading&&latest.dialogs===0&&hasSearch
+    if(ready&&(latest.activeProfile||!isProfileChooserActiveFromEv(latest)))break
+    await new Promise(r=>setTimeout(r,150))
+    latest=await observe({op:'status'},signal,undefined,false,1500)
+   }
+   return latest
+  }
+  const isProfileChooserActiveFromEv=(ev:Evidence)=>{
+   const lowerText=(ev.text||'').toLowerCase()
+   const lowerTitle=(ev.title||'').toLowerCase()
+   return lowerText.includes("who's watching")||lowerText.includes('manage profiles')||lowerTitle.includes("who's watching")
+  }
+  let pre=await observe({op:'controls'},signal)
+  let options=matchProfile(pre.controls)
   if(!options.length){
-   const status=await observe({op:'read'},signal)
-   if(isPastProfileChooser(status)){
+   // Bounded wait in case the profile gate is still hydrating asynchronously.
+   try{
+    pre=await observe({op:'wait',target:a.target},signal,undefined,false,2500)
+    options=matchProfile(pre.controls)
+   }catch(waitErr){
+    signal.throwIfAborted()
+    if(!(waitErr instanceof BrowserActionError)||waitErr.code!=='action_verification_failed')throw waitErr
+   }
+  }
+  if(!options.length){
+   const status=await observe({op:'status'},signal)
+   const activeName=(status.activeProfile||'').trim()
+   if(activeName&&activeName.toLowerCase()===needle){
     status.alreadyCompleted=true
     status.tabId=tab
     s.observed=status
-    s.result='Profile already selected; browse interface is ready.'
+    s.result='Profile '+activeName+' is already active.'
     return
    }
-   throw new BrowserActionError('dom_element_not_found','Profile "'+a.target+'" was not found on the current page.')
+   // If we are on a browse page without seeing the requested profile, try opening a visible account/profile switcher.
+   const switcher=status.controls.find(c=>/(account|profile|switch)/i.test(c.name)&&!/(sign out|log out|help|manage profiles)/i.test(c.name))
+   if(switcher){
+    await boundary(signal);phase('Executing')
+    let swRes:{evidence:Evidence}|undefined
+    try{
+     swRes=await dispatchNavigationSafe(p,{op:'click',target:switcher.name},run,signal,switcher.id,isAutopilot(),++generation)
+    }catch(swErr){
+     signal.throwIfAborted()
+     if(swErr instanceof BrowserActionError&&swErr.code==='action_outcome_unknown')throw swErr
+     if(activeName){
+      throw new BrowserActionError('action_verification_failed','Active profile is "'+activeName+'", not "'+a.target+'".')
+     }
+     throw swErr
+    }
+    await boundary(signal)
+    pre=swRes.evidence
+    options=matchProfile(pre.controls)
+    if(!options.length){
+     if(activeName){
+      throw new BrowserActionError('action_verification_failed','Active profile is "'+activeName+'", not "'+a.target+'".')
+     }
+     throw new BrowserActionError('dom_element_not_found','Profile "'+a.target+'" was not found after opening the profile menu.')
+    }
+   }else{
+    if(activeName){
+     throw new BrowserActionError('action_verification_failed','Active profile is "'+activeName+'", not "'+a.target+'".')
+    }
+    if(isPastProfileChooser(status)){
+     throw new BrowserActionError('action_verification_failed','On browse page, but could not verify active profile "'+a.target+'".')
+    }
+    throw new BrowserActionError('dom_element_not_found','Profile "'+a.target+'" was not found on the current page.')
+   }
   }
   let target=options[0]
   if(options.length>1){
@@ -275,21 +345,46 @@ async function execute(a:Step,signal:AbortSignal){
   const clickStep:Step={op:'click',target:a.target}
   const navRes=await dispatchNavigationSafe(p,clickStep,run,signal,target.id,isAutopilot(),++generation)
   await boundary(signal)
-  const after=navRes.evidence
+  let after=navRes.evidence
+  if(after.loading||after.dialogs>0||!after.controls.some(c=>c.kind==='search_input'||c.kind==='search_trigger')){
+   after=await waitBrowseReady()
+  }
+  if(after.activeProfile&&after.activeProfile.toLowerCase()!==needle&&!after.activeProfile.toLowerCase().includes(needle)){
+   throw new BrowserActionError('action_verification_failed','Active profile after selection is "'+after.activeProfile+'", not "'+a.target+'".')
+  }
   if(after.url&&site(after.url)&&site(after.url)!==p.origin){p.origin=site(after.url);save()}
   s.observed=after;s.title=after.title;after.tabId=tab;after.transitionMs=navRes.transitionMs
-  s.result='Selected profile '+target.name+(after.title?' ('+after.title+')':'')
+  s.result='Selected profile '+(after.activeProfile||target.name)+(after.title?' ('+after.title+')':'')
+  return
+ }
+ if(a.op==='search'&&isAutopilot()){
+  // In Autopilot mode, let content.ts run MutationObserver-driven search discovery
+  // (waiting for hydration and activating icon-only expandable search triggers) in one safe step.
+  await boundary(signal);phase('Executing')
+  const navRes=await dispatchNavigationSafe(p,a,run,signal,undefined,true,++generation)
+  await boundary(signal)
+  const after=navRes.evidence
+  const destOrigin=site(after.url)
+  if(destOrigin&&destOrigin!==p.origin){p.origin=destOrigin;save()}
+  s.observed=after;s.title=after.title
+  after.tabId=tab
+  after.transitionMs=navRes.transitionMs
+  s.result='Verified search · '+a.value+(after.title?' ('+after.title+')':'')
+  if(p.capture==='Change-gated'){
+   const next=await digest(after.url+after.controls.map(c=>c.name).join('|'))
+   if(next!==lastSignature){lastSignature=next;try{await capture(signal)}catch(e){s.events.push(String(e))}}
+  }
   return
  }
  if(a.op==='search'||('target'in a&&a.target&&a.op!=='wait'&&a.op!=='section'&&a.op!=='play_media')){
   let pre=await observe({op:'controls'},signal)
   let candidates=pre.controls
   let options=a.op==='search'
-   ?candidates.filter(c=>/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
+   ?candidates.filter(c=>c.kind==='search_input'||/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
    :candidates.filter(c=>c.name.toLowerCase()===a.target!.toLowerCase())
   if(a.op==='search'&&!options.length){
    // SPA pattern (e.g. Netflix): click Search toggle button to reveal the search input first.
-   const toggle=candidates.find(c=>/^(button|link)$/.test(c.role)&&/\bsearch\b/i.test(c.name))
+   const toggle=candidates.find(c=>c.kind==='search_trigger'||(/^(button|link)$/.test(c.role)&&/\bsearch\b/i.test(c.name)))
    if(toggle){
     await boundary(signal);phase('Executing')
     const toggleRes=await dispatchNavigationSafe(p,{op:'click',target:toggle.name},run,signal,toggle.id,isAutopilot(),++generation)
@@ -297,10 +392,22 @@ async function execute(a:Step,signal:AbortSignal){
     pre=toggleRes.evidence
     s.observed=pre;s.title=pre.title
     candidates=pre.controls
-    options=candidates.filter(c=>/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
+    options=candidates.filter(c=>c.kind==='search_input'||/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
    }
   }
   if(!options.length&&'target'in a&&a.target)options=candidates.filter(c=>c.name.toLowerCase().includes(a.target!.toLowerCase()))
+  if(!options.length&&a.op==='click'&&'target'in a&&a.target){
+   // One bounded MutationObserver wait for dynamically rendered controls before reporting dom_element_not_found.
+   try{
+    pre=await observe({op:'wait',target:a.target},signal,undefined,false,2500)
+    candidates=pre.controls
+    options=candidates.filter(c=>c.name.toLowerCase()===a.target!.toLowerCase())
+    if(!options.length)options=candidates.filter(c=>c.name.toLowerCase().includes(a.target!.toLowerCase()))
+   }catch(waitErr){
+    signal.throwIfAborted()
+    if(!(waitErr instanceof BrowserActionError)||waitErr.code!=='action_verification_failed')throw waitErr
+   }
+  }
   const hint=await workflow.choose(pre.url,candidates,options,a.op)
   let target=hint?.target||options[0]
   if(options.length>1&&!hint?.target){
@@ -361,6 +468,7 @@ function remotePlan(m:Request):Step[]{
   case 'select_profile':return [{op:'select_profile',target:m.target||''}]
   case 'check_playback':return [{op:'check_playback'}]
   case 'play_media':return [{op:'play_media',...(m.target?{target:m.target}:{})}]
+  case 'capture_tab':return [{op:'capture_tab'}]
   case 'search':return [{op:'search',value:m.query||''}]
   case 'navigate':return [{op:'navigate',url:m.url||''}]
   default:return [{op:'click',target:m.target||''}]
@@ -457,6 +565,8 @@ async function start(text:string,m?:Request,remaining?:Step[]){
   sectionText:ev?.sectionText,
   tabs:ev?.tabs,
   playback:ev?.playback,
+  activeProfile:ev?.activeProfile,
+  frame:ev?.frame,
   alreadyCompleted:ev?.alreadyCompleted,
   timings,
   loading:ev?.loading??false,

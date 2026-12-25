@@ -50,6 +50,56 @@ type browserSessionStatus struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+type browserServiceContext struct {
+	SiteURL   string
+	Service   string
+	Profile   string
+	UpdatedAt time.Time
+}
+
+const browserServiceContextTTL = 15 * time.Minute
+
+func (b *bridge) setBrowserServiceContext(deviceID, siteURL, profile string) {
+	if deviceID == "" {
+		return
+	}
+	service := serviceNameForURL(siteURL)
+	if service == "" && profile == "" {
+		return
+	}
+	b.browserCtxMu.Lock()
+	defer b.browserCtxMu.Unlock()
+	if b.browserCtx == nil {
+		b.browserCtx = make(map[string]browserServiceContext)
+	}
+	cur := b.browserCtx[deviceID]
+	if siteURL != "" && service != "" {
+		cur.SiteURL = knownSiteURLs[service]
+		if cur.SiteURL == "" {
+			cur.SiteURL = siteURL
+		}
+		cur.Service = service
+	}
+	if profile != "" {
+		cur.Profile = profile
+	}
+	cur.UpdatedAt = time.Now().UTC()
+	b.browserCtx[deviceID] = cur
+}
+
+func (b *bridge) getBrowserServiceContext(deviceID string) browserServiceContext {
+	if deviceID == "" {
+		return browserServiceContext{}
+	}
+	b.browserCtxMu.RLock()
+	cur, ok := b.browserCtx[deviceID]
+	b.browserCtxMu.RUnlock()
+	if !ok || cur.UpdatedAt.IsZero() || time.Since(cur.UpdatedAt) > browserServiceContextTTL {
+		return browserServiceContext{}
+	}
+	return cur
+}
+
 func (b *bridge) deviceBrowserStatus(deviceID string) (connected, authorized bool, mode string) {
 	b.sessionsM.RLock()
 	session := b.sessions[deviceID]
@@ -124,7 +174,11 @@ func (b *bridge) handleBrowser(s *deviceSession, e browserEvent) {
 			s.browserAutopilot = e.Autopilot
 			s.browserUpdatedAt = time.Now().UTC()
 		}
+		stateURL := e.URL
 		s.browserMu.Unlock()
+		if stateURL != "" {
+			b.setBrowserServiceContext(s.deviceID, stateURL, "")
+		}
 		return
 	case "cancelAI":
 		if s.browserID == e.ID && s.cancelBrowser != nil {

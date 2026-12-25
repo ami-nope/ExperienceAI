@@ -95,3 +95,55 @@ Real HTTP multi-document server with `Cache-Control: public, max-age=60` (BFCach
 
 - **Verified locally**: Real multi-document HTTP fixture with BFCache-eligible caching headers, full-page form submissions, HTTP 302 redirects, `back`/`forward`, slow-navigation cancellation, Go server unit/race tests under VPS constraints, and `.NET` tests.
 - **Not yet verified in live production**: Live Wikipedia in your signed-in Chrome profile, the deployed Ubuntu 24.04 VPS binary, and an end-to-end iPhone Siri request (`"Open Wikipedia, search for artificial intelligence, open the article and find the history section."`) have not been run against this commit. Deploy `server/` to the VPS, restart `experienceai-bridge`, and reload `EXPaiBr/dist` in Chrome before running the live Siri test.
+
+## Dynamic Control Discovery, Recovery Ladder, Profile Verification & Service-Aware Routing (After `00637c5`)
+
+### Changes Implemented
+
+1. **Robust DOM control discovery & expandable search** (`EXPaiBr/src/browser/schema.ts`, `EXPaiBr/src/content/index.ts`, `EXPaiBr/src/background/index.ts`, `EXPaiBr/src/intelligence/plan.ts`):
+   - Expanded discovery selector to cover icon-only buttons, SVG-parent controls, custom React controls, comboboxes/textboxes/menu items, `[aria-haspopup]`, `[tabindex="0"]`, and `[data-uia]`.
+   - Required non-zero bounding rects and added ordered accessible-name resolution (`aria-labelledby`, `aria-label`, `<label>`, `placeholder`, `innerText`, `title`, `svg title`, child `aria-label`/`img[alt]`, `.sr-only`, humanized `data-uia`/`data-testid`/`name`/`id` skipping sensitive/opaque tokens).
+   - Filtered duplicate outer wrappers and prioritized `search_input`, `search_trigger`, `play`, `profile`, and non-link controls within a 64-control inventory cap so grids of title cards cannot crowd out search/play controls.
+   - Added MutationObserver-driven `a.op === 'search'` handling in `EXPaiBr/src/content/index.ts`: waits for hydration (4.5s bound), clicks icon-only expandable search triggers, waits for dynamic inputs (even placeholders like `"Titles, people, genres"` without `"search"` keywords), dispatches `InputEvent` + `change`, preserves BFCache form submissions, and handles SPA live results.
+   - Added media playback transition detection to generic `click` post-verification (detects newly playing `<video>`/`<audio>` elements).
+2. **5-stage recovery ladder for confirmed pre-dispatch `dom_element_not_found`** (`server/browser_executor.go`):
+   - **A.** Refresh DOM inventory (`find_elements`).
+   - **B.** Semantic control matching (search inputs/triggers or target labels; zero AI calls).
+   - **C.** Luna Decisions (`b.decide(...)`) for ambiguous candidate controls (2–12).
+   - **D.** Luna Responses (`reasonControlWithLuna`, tool-free, `store=false`, target validated verbatim against DOM inventory).
+   - **E.** Scoped browser tab screenshot (`capture_tab`) + `frameRead` (Luna → optional Terra escalation within budget) only when DOM evidence is insufficient; never calls desktop `capture_screen`.
+   - Strictly skipped on `action_outcome_unknown`, `transport_timeout`, `permission_denied`, `extension_disconnected`, and `browser_authorization_missing`.
+   - **Chrome permission boundary note**: `chrome.tabs.captureVisibleTab` requires either an `activeTab` click grant or `<all_urls>`. Production `manifest.json` keeps `optional_host_permissions: ["https://*/*","http://*/*"]` (least privilege), and `EXPaiBr/src/browser/observe.ts` maps Chrome's permission error cleanly to `BrowserActionError('permission_denied', ...)`.
+3. **Active profile verification & browse hydration wait** (`EXPaiBr/src/content/index.ts`, `EXPaiBr/src/background/index.ts`, `server/browser_executor.go`):
+   - Added `detectActiveProfile()` (status badges and account/profile header controls) and `waitBrowseReady()` (waits bounded up to 4.5s for search trigger/input hydration after profile selection instead of stopping on the first header button).
+   - Stopped treating `/browse` alone as proof that the requested profile is active; verifies `activeProfile` on both sides and reports `"Active profile is \"X\", not \"Y\"."` on mismatch (wrapping optional account-menu switcher clicks cleanly).
+4. **Service-aware routing & goal-based completion milestones** (`server/native_intents.go`, `server/classifier.go`, `server/expaibr.go`, `server/siri.go`, `server/chat.go`, `server/ai.go`, `server/orchestrator.go`, `server/browser_executor.go`, `ExperienceAI/NativeBrowserAutomation.cs`):
+   - Added `browserServiceContext` (15-minute TTL per device, updated from `expaibr` `state` URLs and verified `browser_dom_action` navigation/tab switches).
+   - `"Open Netflix"` / `"Open Wikipedia"` / `"Open Prime Video"` / `"Open Disney+"` / `"Open Hotstar"` / `"Open Hulu"` route to browser `navigate` instead of `launch_application`; explicit `"Play <title> on Netflix"` and active-context `"Play <title>"` route to the browser service workflow instead of Spotify, while explicit `"Play <song> on Spotify"` still overrides to `spotify_play`.
+   - Added `Milestones` (`site_opened`, `profile_active`, `search_ready`, `search_submitted`, `match_identified`, `destination_opened`, `playback_started`, `section_found`) to `taskCheckpoint` and gated `completeTask(...)` (and updated `replayBrowserWorkflow` to mark replayed milestones verified).
+   - Forwarded `active_profile`, `frame`, and `capture_tab` through `EXPaiBr/src/bridge/native.ts`, `ExperienceAI/NativeBrowserAutomation.cs`, `server/main.go`, and `server/ai.go`.
+
+### Measured Local Results (Simulated Fixtures & Automated Tests)
+
+- **EXPaiBr production build & unit tests**: `npm run build` (`0` errors; `dist/worker.js` `38.94 kB`, `dist/content.js` `109.95 kB`), `npm test` (`4 pass, 0 fail`).
+- **EXPaiBr SPA Chromium regression** (`node tests/chromium.mjs`): `PASS 161.0.8219.4` (`rAF Hz 60.0`).
+- **EXPaiBr multi-document BFCache regression** (`node tests/multidoc.mjs`): `MULTIDOC PASS 161.0.8219.4` (form search `79 ms`, article click `49 ms`, history section `7 ms`, `back` `24 ms`, `forward` `18 ms`, 302 redirect `27 ms`, direct search 302 `58 ms`, cancel slow nav + recovery `6 ms`).
+- **EXPaiBr dynamic Netflix-style Chromium fixture** (`node tests/dynamic.mjs`, `<all_urls>` in test copy only): `DYNAMIC PASS 161.0.8219.4`:
+  - `select profile AMIYA` (delayed browse + delayed icon-only SVG search button + verified `activeProfile`): `690 ms`
+  - `select profile Guest` while `AMIYA` active: `Failed` (`Active profile is "AMIYA", not "Guest".`, `action_verification_failed`)
+  - `search for Breaking Bad` (expandable icon-only trigger → delayed `"Titles, people, genres"` input → SPA results): `262 ms`
+  - `click Breaking Bad`: `81 ms`
+  - `check playback` (paused): `621 ms` (`playing=false`)
+  - `click Play`: `86 ms`
+  - `check playback` (advancing): `231 ms` (`playing=true, advancing=true`)
+  - `capture_tab` (filled search input): `Failed` (`Capture blocked on private or changed page`)
+  - `capture_tab` (`/safe`, no inputs): `Completed` (`28 ms`, real JPEG frame returned)
+  - `capture_tab` (`/login`, password input): `Failed` (`Capture blocked on private or changed page`)
+- **Go VPS constraints**: `GOMAXPROCS=1 CGO_ENABLED=0 go test -C server -p 1 -count=1 ./...` — `PASS` (`1.560s`); `go vet -C server -p 1 ./...` — `0` issues; `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -C server` — `PASS`.
+- **Go race detector**: `CGO_ENABLED=1 go test -C server -race -count=1 ./...` — `PASS` (`4.294s`), including all 8 new tests (`StageA+B`, `StageC Luna Decisions`, `StageD Luna Responses`, `StageE scoped capture_tab`, `unknown outcome no recovery`, `active profile mismatch`, `service-aware routing`, `goal-based milestones`) and existing workflow-memory replay.
+- **.NET tests & Release build**: `dotnet test ExperienceAI.Tests\ExperienceAI.Tests.csproj -c Debug --nologo` — `115 passed, 0 failed`; `dotnet build ExperienceAI\ExperienceAI.csproj -c Release --nologo` — `0 Warning(s), 0 Error(s)`.
+
+### Simulated Verification vs Live Production Verification
+
+- **Verified locally (simulated/fixture)**: All EXPaiBr Chromium fixtures (`chromium.mjs`, `multidoc.mjs`, `dynamic.mjs`), Go mock/provider tests under VPS constraints and `-race`, and `.NET` unit tests + Release build.
+- **Not yet verified in live production**: Signed-in live Netflix (real DOM, real icon-only search expansion, real profile menu, real DRM playback), live VPS deployment of this commit, and live iPhone Siri requests (`"Open Netflix, select my AMIYA profile, search for Breaking Bad, and play the requested show."`) were not run from this workspace. Deploy `server/`, restart `experienceai-bridge`, reload `EXPaiBr/dist` in Chrome, and restart `ExperienceAI.exe` before testing live.

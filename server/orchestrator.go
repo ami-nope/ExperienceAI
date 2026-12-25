@@ -25,24 +25,32 @@ func needsVisualOrchestration(message string) bool {
 	return kind == taskKindVisualAutopilot || kind == taskKindComplexBrowser
 }
 
+type taskMilestone struct {
+	Name       string    `json:"name"`
+	Status     string    `json:"status"` // pending, verified, skipped, failed
+	Detail     string    `json:"detail,omitempty"`
+	VerifiedAt time.Time `json:"verified_at,omitempty"`
+}
+
 type taskCheckpoint struct {
-	Uncertain             bool      `json:"uncertain,omitempty"`
-	OriginalObjective     string    `json:"original_objective,omitempty"`
-	TaskKind              string    `json:"task_kind,omitempty"`
-	CompletedSteps        []string  `json:"completed_steps,omitempty"`
-	RemainingSteps        []string  `json:"remaining_steps,omitempty"`
-	CurrentWindow         string    `json:"current_window,omitempty"`
-	LastVerifiedState     string    `json:"last_verified_state,omitempty"`
-	FailedActions         []string  `json:"failed_actions,omitempty"`
-	RecoveryAttempts      int       `json:"recovery_attempts,omitempty"`
-	CompletionCriteria    string    `json:"completion_criteria,omitempty"`
-	ActiveProvider        string    `json:"active_provider,omitempty"`
-	NextGoal              string    `json:"next_goal,omitempty"`
-	ExpectedPostcondition string    `json:"expected_postcondition,omitempty"`
-	ExecutionMode         string    `json:"execution_mode,omitempty"`
-	TargetApp             string    `json:"target_app,omitempty"`
-	TargetWindow          string    `json:"target_window,omitempty"`
-	UpdatedAt             time.Time `json:"updated_at"`
+	Uncertain             bool            `json:"uncertain,omitempty"`
+	OriginalObjective     string          `json:"original_objective,omitempty"`
+	TaskKind              string          `json:"task_kind,omitempty"`
+	CompletedSteps        []string        `json:"completed_steps,omitempty"`
+	RemainingSteps        []string        `json:"remaining_steps,omitempty"`
+	Milestones            []taskMilestone `json:"milestones,omitempty"`
+	CurrentWindow         string          `json:"current_window,omitempty"`
+	LastVerifiedState     string          `json:"last_verified_state,omitempty"`
+	FailedActions         []string        `json:"failed_actions,omitempty"`
+	RecoveryAttempts      int             `json:"recovery_attempts,omitempty"`
+	CompletionCriteria    string          `json:"completion_criteria,omitempty"`
+	ActiveProvider        string          `json:"active_provider,omitempty"`
+	NextGoal              string          `json:"next_goal,omitempty"`
+	ExpectedPostcondition string          `json:"expected_postcondition,omitempty"`
+	ExecutionMode         string          `json:"execution_mode,omitempty"`
+	TargetApp             string          `json:"target_app,omitempty"`
+	TargetWindow          string          `json:"target_window,omitempty"`
+	UpdatedAt             time.Time       `json:"updated_at"`
 }
 
 // executionPlan is a compact, provider-neutral description of the work a visual

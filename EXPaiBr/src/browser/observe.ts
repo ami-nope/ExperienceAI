@@ -33,7 +33,7 @@ export function isNavChannelClosure(err:unknown):boolean{
  return /back\/forward cache|message channel closed|message port closed|port closed|receiving end does not exist|frame .* was removed/i.test(msg)
 }
 
-export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false):Promise<Evidence>{
+export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false,waitMs?:number):Promise<Evidence>{
  const tab=p.tab,t=await check(p,tab)
  signal.throwIfAborted()
  if(!id)await chrome.scripting.executeScript({target:{tabId:tab},files:['content.js']})
@@ -41,7 +41,7 @@ export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,i
  const stop=()=>void chrome.tabs.sendMessage(tab,{kind:'stop',run}).catch(()=>{})
  signal.addEventListener('abort',stop)
  try{
-  const res=await chrome.tabs.sendMessage(tab,{kind:'dom',origin:site(t.url),run,id,action,approved,overlay:p.overlay},{frameId:0})
+  const res=await chrome.tabs.sendMessage(tab,{kind:'dom',origin:site(t.url),run,id,action,approved,overlay:p.overlay,waitMs},{frameId:0})
   signal.throwIfAborted()
   if(!res?.data){
    if(res?.errorCode)throw new BrowserActionError(res.errorCode as BrowserErrorCode,res?.error||'No page evidence')
@@ -347,17 +347,26 @@ export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unk
 }
 
 let at=0
-export async function frame(p:Settings,signal:AbortSignal){
+export async function frame(p:Settings,signal:AbortSignal,allowAutopilot=false){
  const tab=p.tab,t=await check(p,tab)
- if(!t.active||p.capture==='Off'||Date.now()-at<650)throw Error('Select the authorized tab, enable capture and retry.')
+ if(!t.active||(!allowAutopilot&&p.capture==='Off')||Date.now()-at<650)throw Error('Select the authorized tab, enable capture and retry.')
  const safe=async()=>{
-  const [res]=await chrome.scripting.executeScript({target:{tabId:tab},func:()=>!document.querySelector('iframe, input[type=password],input[autocomplete^=cc-],textarea,[contenteditable]')&&!Array.from(document.querySelectorAll('input')).some(e=>e.type!=='hidden'&&e.value.length>0)})
+  const [res]=await chrome.scripting.executeScript({target:{tabId:tab},func:()=>!document.querySelector('input[type=password],input[autocomplete^=cc-],textarea,[contenteditable]')&&!Array.from(document.querySelectorAll('input')).some(e=>e.type!=='hidden'&&e.value.length>0)})
   const current=await chrome.tabs.get(tab)
   signal.throwIfAborted()
   if(!res.result||!current.active||current.url!==t.url||!allowed(p,tab,current.url||''))throw Error('Capture blocked on private or changed page')
  }
  await safe();at=Date.now()
- const url=await chrome.tabs.captureVisibleTab(t.windowId,{format:'jpeg',quality:60})
+ let url:string
+ try{
+  url=await chrome.tabs.captureVisibleTab(t.windowId,{format:'jpeg',quality:60})
+ }catch(capErr){
+  const msg=String((capErr as Error)?.message??capErr)
+  if(/activeTab|<all_urls>|permission/i.test(msg)){
+   throw new BrowserActionError('permission_denied','Browser tab capture requires clicking the EXPaiBr icon on this tab (activeTab permission).')
+  }
+  throw capErr
+ }
  await safe()
  const blob=await (await fetch(url)).blob(),bitmap=await createImageBitmap(blob)
  const width=bitmap.width,height=bitmap.height;bitmap.close()

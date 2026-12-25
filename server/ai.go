@@ -951,7 +951,7 @@ func nativeGeminiTools() []geminiToolSet {
 			Parameters: objectSchema(map[string]any{
 				"query": stringSchema("Search phrase, up to 512 characters."),
 			}, "query")},
-		{Name: "spotify_play", Description: "Open Spotify and play a requested song, artist, or playlist (or resume playback if query is omitted).",
+		{Name: "spotify_play", Description: "Open Spotify (music only; NEVER use for video streaming services like Netflix, Prime Video, Disney+, Hotstar, Hulu, or YouTube) and play a requested song, artist, or playlist (or resume playback if query is omitted).",
 			Parameters: objectSchema(map[string]any{
 				"query": stringSchema("Optional song, artist, or playlist to play, up to 512 characters."),
 			})},
@@ -1036,7 +1036,7 @@ func nativeGeminiTools() []geminiToolSet {
 			}, "expression")},
 		{Name: "browser_dom_action", Description: "Perform scoped semantic browser automation via EXPaiBr (navigate, tabs, find/click elements, select profile, search, insert text, select option, scroll, history, wait for transition, playback verification, read visible text/title/article/headings/section/tables/links) without accessing cookies or passwords.",
 			Parameters: objectSchema(map[string]any{
-				"operation":    stringSchema("Browser automation operation.", "navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text", "read_article", "read_title", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab", "scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links", "check_playback", "play_media"),
+				"operation":    stringSchema("Browser automation operation.", "navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text", "read_article", "read_title", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab", "scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links", "check_playback", "play_media", "capture_tab"),
 				"browser":      stringSchema("Optional browser.", browsers...),
 				"url":          stringSchema("HTTP/HTTPS URL for navigate or open_tab."),
 				"target":       stringSchema("Profile, section, tab name, or control label."),
@@ -1900,7 +1900,7 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 			"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text",
 			"read_article", "read_title", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab",
 			"scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links",
-			"check_playback", "play_media")
+			"check_playback", "play_media", "capture_tab")
 		if err != nil {
 			return command{}, args, errors.New("browser_dom_action operation is not allowlisted")
 		}
