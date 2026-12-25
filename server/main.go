@@ -991,7 +991,8 @@ func validCommand(requested command) bool {
 			"scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links",
 			"check_playback", "play_media", "capture_tab",
 			"observe", "find_controls", "inspect_element", "read_content", "read_section",
-			"hover_element", "expand_element", "focus_element", "press_allowed_key", "wait_for_condition") {
+			"hover_element", "expand_element", "focus_element", "press_allowed_key", "wait_for_condition",
+			"extract_structured", "scroll_to", "read_tab", "close_tab") {
 			return false
 		}
 		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox") {

@@ -78,7 +78,10 @@ internal sealed record BrowserDomResult(
     string? ReadinessState = null,
     string? ReadinessBlocker = null,
     IReadOnlyList<string>? LoadingIndicators = null,
-    bool? ObservationComplete = null);
+    bool? ObservationComplete = null,
+    string? ObservedQuery = null,
+    JsonElement? ScrollInfo = null,
+    JsonElement? StructuredData = null);
 
 internal interface IBrowserAutomationBackend
 {
@@ -477,7 +480,8 @@ internal sealed class NativeBrowserAutomationCapability(
             "scroll" or "select_option" or "insert_text" or "go_back" or "go_forward" or "read_tables" or "read_links" or
             "check_playback" or "play_media" or "capture_tab" or
             "observe" or "find_controls" or "inspect_element" or "read_content" or "read_section" or
-            "hover_element" or "expand_element" or "focus_element" or "press_allowed_key" or "wait_for_condition"))
+            "hover_element" or "expand_element" or "focus_element" or "press_allowed_key" or "wait_for_condition" or
+            "extract_structured" or "scroll_to" or "read_tab" or "close_tab"))
         {
             return Failure(command,
                 "operation is not on the browser_dom_action allowlist.",
@@ -564,6 +568,9 @@ internal sealed class NativeBrowserAutomationCapability(
             readiness_blocker = res.ReadinessBlocker,
             loading_indicators = res.LoadingIndicators,
             observation_complete = res.ObservationComplete,
+            observed_query = res.ObservedQuery,
+            scroll_info = res.ScrollInfo,
+            structured_data = res.StructuredData,
             elements = res.Elements
         }, WebJson);
 

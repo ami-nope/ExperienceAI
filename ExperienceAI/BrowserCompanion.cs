@@ -486,7 +486,8 @@ internal static class BrowserCompanion
             "click_element" or "select_profile" or "search" or "insert_text" or
             "select_option" or "play_media" or "navigate" or "open_tab" or
             "go_back" or "go_forward" or "scroll" or "switch_tab" or
-            "hover_element" or "expand_element" or "focus_element" or "press_allowed_key";
+            "hover_element" or "expand_element" or "focus_element" or "press_allowed_key" or
+            "scroll_to" or "close_tab";
 
     internal static async Task<BrowserDomResult> ExecuteAsync(RemoteCommand command, CancellationToken token)
     {

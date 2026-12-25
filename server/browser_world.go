@@ -59,15 +59,29 @@ type browserApproachRecord struct {
 }
 
 type browserTaskMemory struct {
-	Objective        string                  `json:"objective"`
-	VerifiedFacts    []string                `json:"verified_facts,omitempty"`
-	CompletedGoals   []string                `json:"completed_goals,omitempty"`
-	PendingGoals     []string                `json:"pending_goals,omitempty"`
-	FailedApproaches []browserApproachRecord `json:"failed_approaches,omitempty"`
-	CurrentApproach  int                     `json:"current_approach"`
-	MaxApproaches    int                     `json:"max_approaches"`
-	RecentActions    []browserActionRecord   `json:"recent_actions,omitempty"`
-	LastResults      []string                `json:"last_results,omitempty"`
+	Objective                      string                    `json:"objective"`
+	ImmutableEntities              []string                  `json:"immutable_entities,omitempty"`
+	RequiredDeliverables           []string                  `json:"required_deliverables,omitempty"`
+	VerifiedFacts                  []string                  `json:"verified_facts,omitempty"`
+	SourceURLs                     []string                  `json:"source_urls,omitempty"`
+	CompletedGoals                 []string                  `json:"completed_goals,omitempty"`
+	PendingGoals                   []string                  `json:"pending_goals,omitempty"`
+	FailedApproaches               []browserApproachRecord   `json:"failed_approaches,omitempty"`
+	CurrentApproach                int                       `json:"current_approach"`
+	MaxApproaches                  int                       `json:"max_approaches"`
+	RecentActions                  []browserActionRecord     `json:"recent_actions,omitempty"`
+	LastResults                    []string                  `json:"last_results,omitempty"`
+	VisitedURLs                    map[string]bool           `json:"-"`
+	ExploredControls               map[string]int            `json:"-"`
+	ExploredScrollBottom           map[string]bool           `json:"-"`
+	Tabs                           map[int]*tabResearchState `json:"-"`
+	PrimaryTabID                   int                       `json:"-"`
+	DuplicateObservationsPrevented int                       `json:"duplicate_observations_prevented,omitempty"`
+	ConsecutiveNoProgress          int                       `json:"consecutive_no_progress,omitempty"`
+	ConsecutiveDuplicateObserves   int                       `json:"consecutive_duplicate_observes,omitempty"`
+	ReasoningEffort                string                    `json:"reasoning_effort,omitempty"`
+	EscalatedToTerra               bool                      `json:"escalated_to_terra,omitempty"`
+	EscalationReason               string                    `json:"escalation_reason,omitempty"`
 }
 
 func (m *browserTaskMemory) addFact(fact string) {
@@ -85,6 +99,21 @@ func (m *browserTaskMemory) addFact(fact string) {
 		return
 	}
 	m.VerifiedFacts = append(m.VerifiedFacts, clean)
+}
+
+func (m *browserTaskMemory) addSourceURL(rawURL string) {
+	u := strings.TrimSpace(rawURL)
+	if u == "" || !safeHTTPURL(u) {
+		return
+	}
+	for _, existing := range m.SourceURLs {
+		if existing == u {
+			return
+		}
+	}
+	if len(m.SourceURLs) < 16 {
+		m.SourceURLs = append(m.SourceURLs, u)
+	}
 }
 
 func (m *browserTaskMemory) recordAction(rec browserActionRecord) {
@@ -141,10 +170,16 @@ type browserWorldState struct {
 	Headings         []string              `json:"headings,omitempty"`
 	VisibleText      string                `json:"visible_text,omitempty"`
 	Controls         []browserElementData  `json:"controls,omitempty"`
-	LastFrameHash    string                `json:"last_frame_hash,omitempty"`
-	StateHash        string                `json:"state_hash,omitempty"`
-	PreviousHash     string                `json:"previous_hash,omitempty"`
-	DeltaCount       int                   `json:"delta_count"`
+	LastFrameHash        string                  `json:"last_frame_hash,omitempty"`
+	StateHash            string                  `json:"state_hash,omitempty"`
+	PreviousHash         string                  `json:"previous_hash,omitempty"`
+	ScrollInfo           *browserScrollInfo      `json:"scroll_info,omitempty"`
+	ObservedQuery        string                  `json:"observed_query,omitempty"`
+	ProfileMetrics       map[string]string       `json:"profile_metrics,omitempty"`
+	StructuredItems      []browserStructuredItem `json:"structured_items,omitempty"`
+	Pagination           []string                `json:"pagination,omitempty"`
+	LastCapturedHash     string                  `json:"-"`
+	DeltaCount           int                     `json:"delta_count"`
 	UpdatedAt        time.Time             `json:"updated_at"`
 	Memory           browserTaskMemory     `json:"memory"`
 	RepeatedActions  map[string]int        `json:"-"`
@@ -165,10 +200,18 @@ func newBrowserWorldState(deviceID, taskID, objective string) *browserWorldState
 		DeviceID:        deviceID,
 		TaskID:          taskID,
 		RepeatedActions: make(map[string]int),
+		ProfileMetrics:  make(map[string]string),
 		Memory: browserTaskMemory{
-			Objective:       objective,
-			CurrentApproach: 1,
-			MaxApproaches:   maxWorldApproaches,
+			Objective:            objective,
+			ImmutableEntities:    extractImmutableEntities(objective),
+			RequiredDeliverables: extractDeliverables(objective),
+			CurrentApproach:      1,
+			MaxApproaches:        maxWorldApproaches,
+			VisitedURLs:          make(map[string]bool),
+			ExploredControls:     make(map[string]int),
+			ExploredScrollBottom: make(map[string]bool),
+			Tabs:                 make(map[int]*tabResearchState),
+			ReasoningEffort:      "low",
 		},
 	}
 }
@@ -320,6 +363,98 @@ func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, no
 	if data.Frame != nil && data.Frame.Hash != "" {
 		w.LastFrameHash = data.Frame.Hash
 	}
+	if data.ObservedQuery != "" {
+		w.ObservedQuery = sanitizeUntrustedBrowserText(data.ObservedQuery, 120)
+	}
+	if data.ScrollInfo != nil {
+		w.ScrollInfo = data.ScrollInfo
+		if data.ScrollInfo.AtBottom && w.URL != "" {
+			if w.Memory.ExploredScrollBottom == nil {
+				w.Memory.ExploredScrollBottom = make(map[string]bool)
+			}
+			w.Memory.ExploredScrollBottom[w.URL] = true
+		}
+	}
+	if w.URL != "" {
+		if w.Memory.VisitedURLs == nil {
+			w.Memory.VisitedURLs = make(map[string]bool)
+		}
+		w.Memory.VisitedURLs[w.URL] = true
+		w.Memory.addSourceURL(w.URL)
+	}
+	if w.TabID > 0 {
+		if w.Memory.Tabs == nil {
+			w.Memory.Tabs = make(map[int]*tabResearchState)
+		}
+		if w.Memory.PrimaryTabID == 0 && op != "open_tab" {
+			w.Memory.PrimaryTabID = w.TabID
+		}
+		ts := w.Memory.Tabs[w.TabID]
+		if ts == nil {
+			ts = &tabResearchState{TabID: w.TabID, AgentCreated: op == "open_tab"}
+			w.Memory.Tabs[w.TabID] = ts
+		}
+		if w.URL != "" {
+			ts.URL = w.URL
+		}
+		if w.Title != "" {
+			ts.Title = w.Title
+		}
+		if w.StateHash != "" {
+			ts.LastHash = w.StateHash
+		}
+	}
+	if data.StructuredData != nil {
+		if w.ProfileMetrics == nil {
+			w.ProfileMetrics = make(map[string]string)
+		}
+		for k, v := range data.StructuredData.ProfileMetrics {
+			cleanK := strings.ToLower(strings.TrimSpace(k))
+			cleanV := sanitizeUntrustedBrowserText(v, 24)
+			if cleanK != "" && cleanV != "" {
+				w.ProfileMetrics[cleanK] = cleanV
+				w.Memory.addFact(fmt.Sprintf("%s: %s", cleanK, cleanV))
+			}
+		}
+		if len(data.StructuredData.Items) > 0 {
+			limit := min(len(data.StructuredData.Items), 12)
+			w.StructuredItems = make([]browserStructuredItem, 0, limit)
+			for i := 0; i < limit; i++ {
+				it := data.StructuredData.Items[i]
+				it.Title = sanitizeUntrustedBrowserText(it.Title, 100)
+				it.Value = sanitizeUntrustedBrowserText(it.Value, 32)
+				it.Meta = sanitizeUntrustedBrowserText(it.Meta, 120)
+				if it.Title == "" {
+					continue
+				}
+				w.StructuredItems = append(w.StructuredItems, it)
+				if it.Kind == "repo" || it.Kind == "product" {
+					fact := it.Title
+					if it.Value != "" {
+						fact += " (" + it.Value + ")"
+					}
+					w.Memory.addFact(fact)
+				}
+				if it.URL != "" {
+					w.Memory.addSourceURL(it.URL)
+				}
+			}
+		}
+		if len(data.StructuredData.Pagination) > 0 {
+			w.Pagination = append([]string(nil), data.StructuredData.Pagination...)
+		}
+	}
+	if w.VisibleText != "" {
+		if w.ProfileMetrics == nil {
+			w.ProfileMetrics = make(map[string]string)
+		}
+		for k, v := range extractProfileCountsFromText(w.VisibleText) {
+			if w.ProfileMetrics[k] == "" {
+				w.ProfileMetrics[k] = v
+				w.Memory.addFact(fmt.Sprintf("%s: %s", k, v))
+			}
+		}
+	}
 	if w.StateHash == "" {
 		sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%s|%d", w.URL, w.Title, w.Dialogs, w.ActiveProfile, len(w.Controls))))
 		w.StateHash = hex.EncodeToString(sum[:4])
@@ -401,6 +536,22 @@ func (w *browserWorldState) CompactPromptSummary(prevSentHash string) string {
 		fmt.Fprintf(&b, "Viewport: %dx%d scroll=(%d,%d)/%dx%d\n",
 			w.Viewport.Width, w.Viewport.Height, w.Viewport.ScrollX, w.Viewport.ScrollY, w.Viewport.PageWidth, w.Viewport.PageHeight)
 	}
+	if w.ScrollInfo != nil {
+		fmt.Fprintf(&b, "Scroll: atTop=%t atBottom=%t nestedContainers=%d\n",
+			w.ScrollInfo.AtTop, w.ScrollInfo.AtBottom, w.ScrollInfo.ScrollableContainers)
+	}
+	if w.ObservedQuery != "" {
+		fmt.Fprintf(&b, "Observed query: %q\n", w.ObservedQuery)
+	}
+	if len(w.Memory.ImmutableEntities) > 0 {
+		fmt.Fprintf(&b, "Exact entities (preserve verbatim): %s\n", strings.Join(w.Memory.ImmutableEntities, ", "))
+	}
+	if len(w.Memory.RequiredDeliverables) > 0 {
+		fmt.Fprintf(&b, "Deliverables: %s\n", strings.Join(w.Memory.RequiredDeliverables, ", "))
+	}
+	if len(w.Pagination) > 0 {
+		fmt.Fprintf(&b, "Pagination controls: %s\n", strings.Join(w.Pagination, ", "))
+	}
 	if len(w.LastTabs) > 1 {
 		b.WriteString("Tabs: ")
 		for i, tb := range w.LastTabs {
@@ -459,6 +610,9 @@ func (w *browserWorldState) CompactPromptSummary(prevSentHash string) string {
 				}
 				if c.Kind != "" {
 					tags = append(tags, "kind="+c.Kind)
+				}
+				if c.SearchScope != "" {
+					tags = append(tags, "scope="+c.SearchScope)
 				}
 				if c.State != nil {
 					if c.State.Expanded != nil {

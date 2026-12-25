@@ -81,6 +81,8 @@ type visualTaskStatus struct {
 	WorkflowID        string                       `json:"workflow_id,omitempty"`
 	Plan              *executionPlan               `json:"plan,omitempty"`
 	Checkpoint        *taskCheckpoint              `json:"checkpoint,omitempty"`
+	Summary           *browserTaskSummary          `json:"summary,omitempty"`
+	Telemetry         *browserTaskTelemetry        `json:"telemetry,omitempty"`
 	Actions           []visualTaskAction           `json:"actions"`
 	CreatedAt         time.Time                    `json:"created_at"`
 	UpdatedAt         time.Time                    `json:"updated_at"`
@@ -225,6 +227,16 @@ func newVisualTaskManager(maxQueued, maxStored int, ttl, taskTimeout time.Durati
 		ttl:         ttl,
 		taskTimeout: taskTimeout,
 	}
+}
+
+func (t *visualTask) setSummaryAndTelemetry(summary browserTaskSummary, telemetry browserTaskTelemetry, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sCopy := summary
+	telCopy := telemetry
+	t.status.Summary = &sCopy
+	t.status.Telemetry = &telCopy
+	t.status.UpdatedAt = now.UTC()
 }
 
 func (m *visualTaskManager) create(caller, deviceID, requestID, objective string, now time.Time) (*visualTask, bool, error) {

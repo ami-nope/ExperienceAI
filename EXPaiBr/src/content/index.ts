@@ -1,4 +1,4 @@
-import {clean,danger,sensitive,site,step,BrowserActionError,type Evidence,type Control,type ControlKind,type ControlLayer,type ControlState,type Heading,type LandmarkSummary,type ViewportInfo,type WorldStateSummary,type PlaybackState,type ReadinessState} from '../browser/schema.ts'
+import {clean,danger,sensitive,site,step,BrowserActionError,type Evidence,type Control,type ControlKind,type ControlLayer,type ControlState,type Heading,type LandmarkSummary,type ViewportInfo,type WorldStateSummary,type PlaybackState,type ReadinessState,type ScrollInfo,type StructuredData,type StructuredItem} from '../browser/schema.ts'
 import {glow} from '../animations/overlay'
 const world=globalThis as typeof globalThis & {expInstalled?:boolean}
 const privateZone='[hidden],[inert],[aria-hidden=true],textarea,[contenteditable],input:not([type=search]):not([type=text]):not([type=button]):not([type=submit]),[autocomplete^=cc-],[autocomplete*=password],form:has(input[type=password],input[autocomplete^=cc-])'
@@ -139,18 +139,44 @@ function controlKind(e:HTMLElement):ControlKind|undefined{
  if(/^(play|resume|watch|watch now)$/.test(n)||/\bplay[-_ ]?(?:button|btn)\b/.test(uia))return 'play'
  return undefined
 }
+const localFilterRe=/\b(filter|find\s+a\s+repositor|find\s+in|your\s+repositor|filter\s+by|narrow|quick\s+filter)\b/i
+function classifySearchScope(e:HTMLElement):'global'|'local_filter'|undefined{
+ const k=isEditableSearchInput(e)?'search_input':isSearchTrigger(e)?'search_trigger':undefined
+ if(!k)return undefined
+ const hints=[
+  name(e),
+  e.getAttribute('placeholder'),
+  e.getAttribute('aria-label'),
+  e.getAttribute('data-testid'),
+  e.getAttribute('name'),
+  e.id
+ ].join(' ')
+ if(localFilterRe.test(hints))return 'local_filter'
+ const inGlobalLandmark=!!e.closest('header,nav,[role=search],[role=banner]')
+ const inAside=!!e.closest('aside,[role=complementary]')
+ if(inAside&&!inGlobalLandmark)return 'local_filter'
+ const nearHeading=e.closest('section,div,form')?.querySelector('h1,h2,h3,h4,[role=heading]')
+ if(!inGlobalLandmark&&nearHeading&&/\b(top\s+repositories|your\s+repositories|recent|filter)\b/i.test(nearHeading.textContent||''))return 'local_filter'
+ return inGlobalLandmark||e.getAttribute('role')==='searchbox'||(e instanceof HTMLInputElement&&e.type==='search')?'global':'local_filter'
+}
 function findSearchInput():HTMLInputElement|undefined{
  const all=queryAllDeep<HTMLElement>(selector,600)
+ let localFallback:HTMLInputElement|undefined
  for(const e of all){
-  if(e instanceof HTMLInputElement&&isEditableSearchInput(e))return e
+  if(!(e instanceof HTMLInputElement)||!isEditableSearchInput(e))continue
+  if(classifySearchScope(e)==='global')return e
+  if(!localFallback)localFallback=e
  }
- return undefined
+ // Prefer a global header search trigger over a local sidebar/dashboard filter input.
+ if(localFallback&&findSearchTrigger('global'))return undefined
+ return localFallback
 }
-function findSearchTrigger():HTMLElement|undefined{
+function findSearchTrigger(requiredScope?:'global'):HTMLElement|undefined{
  const all=queryAllDeep<HTMLElement>(selector,600)
  let fallback:HTMLElement|undefined
  for(const e of all){
   if(!isSearchTrigger(e))continue
+  if(requiredScope&&classifySearchScope(e)!==requiredScope)continue
   if(e.tagName==='BUTTON'||e.getAttribute('role')==='button'||e.getAttribute('role')==='tab')return e
   if(!fallback)fallback=e
  }
@@ -273,6 +299,117 @@ function readViewport():ViewportInfo{
   pageHeight:Math.round(document.documentElement.scrollHeight)
  }
 }
+function findScrollableContainers():HTMLElement[]{
+ const out:HTMLElement[]=[]
+ for(const el of queryAllDeep<HTMLElement>('main,section,article,div,[role=main],[role=region],[role=list],[role=feed]',300)){
+  if(!visible(el))continue
+  if(el.scrollHeight<=el.clientHeight+24)continue
+  try{
+   const ov=getComputedStyle(el).overflowY
+   if(ov==='auto'||ov==='scroll'||ov==='overlay')out.push(el)
+  }catch{}
+  if(out.length>=12)break
+ }
+ return out.sort((a,b)=>(b.clientWidth*b.clientHeight)-(a.clientWidth*a.clientHeight))
+}
+function readScrollInfo():ScrollInfo{
+ const maxScrollY=Math.max(0,Math.round(document.documentElement.scrollHeight-innerHeight))
+ const curY=Math.round(scrollY)
+ const containers=findScrollableContainers()
+ return {
+  atTop:curY<=4,
+  atBottom:maxScrollY<=4||curY>=maxScrollY-8,
+  scrollY:curY,
+  maxScrollY,
+  scrollableContainers:containers.length
+ }
+}
+function extractObservedQuery(fallback?:string):string|undefined{
+ try{
+  const u=new URL(location.href)
+  for(const key of ['q','k','query','search','search_query','term','phrase','keywords']){
+   const val=u.searchParams.get(key)
+   if(val&&val.trim())return clean(val.trim(),120)
+  }
+ }catch{}
+ const input=findSearchInput()
+ if(input?.value?.trim())return clean(input.value.trim(),120)
+ return fallback?clean(fallback,120):undefined
+}
+function extractProfileMetrics():Record<string,string>{
+ const metrics:Record<string,string>={}
+ const re=/\b(\d[\d.,]*\s*[KMBkmb]?)\s+(followers?|following|posts?|subscribers?|stars?|forks?|watching|repositories|repos|likes?)\b/gi
+ const sample=read('header,main,body',3200)
+ let m:RegExpExecArray|null
+ while((m=re.exec(sample))&&Object.keys(metrics).length<10){
+  const rawKey=m[2].toLowerCase()
+  const key=rawKey==='repos'?'repositories':rawKey.endsWith('s')||rawKey==='following'?rawKey:rawKey+'s'
+  if(!metrics[key])metrics[key]=clean(m[1].trim(),24)
+ }
+ // Also handle label-first format e.g. "Followers: 132" or "Stars 71k"
+ const rev=/\b(followers?|following|posts?|subscribers?|stars?|forks?|repositories)\s*[:\-–]?\s*(\d[\d.,]*\s*[KMBkmb]?)\b/gi
+ while((m=rev.exec(sample))&&Object.keys(metrics).length<12){
+  const rawKey=m[1].toLowerCase()
+  const key=rawKey.endsWith('s')||rawKey==='following'?rawKey:rawKey+'s'
+  if(!metrics[key])metrics[key]=clean(m[2].trim(),24)
+ }
+ return metrics
+}
+function extractStructuredData(target?:string):StructuredData{
+ const items:StructuredItem[]=[]
+ const rootSel=target?'section,article,main,div[role=region]':'article,[role=article],[role=listitem],li,[data-result],[data-testid*="result" i],.card,.product'
+ const priceRe=/(?:₹|Rs\.?|\$|€|£)\s?\d[\d,]*(?:\.\d{1,2})?/i
+ const starRe=/\b(\d[\d.,]*\s*[kKmM]?)\s*(?:stars?|★)/i
+ const needle=(target||'').toLowerCase().trim()
+ const nodes=queryAllDeep<HTMLElement>(rootSel,220).filter(visible)
+ const seen=new Set<string>()
+ for(const el of nodes){
+  if(items.length>=18)break
+  if(needle&&!(el.innerText||'').toLowerCase().includes(needle))continue
+  const text=clean((el.innerText||el.textContent||'').slice(0,300),220)
+  if(!text||text.length<4||sensitive.test(text))continue
+  const link=el.querySelector<HTMLAnchorElement>('a[href]')
+  const titleEl=el.querySelector<HTMLElement>('h1,h2,h3,h4,[role=heading],a[href]')
+  const title=clean((titleEl?.innerText||text.split(/[\n·|]/)[0]||'').slice(0,120),120)
+  if(!title||seen.has(title.toLowerCase()))continue
+  const priceMatch=text.match(priceRe)
+  const starMatch=text.match(starRe)
+  const safeHref=link&&site(link.href)?link.href:undefined
+  let kind:StructuredItem['kind']='card'
+  if(priceMatch)kind='product'
+  else if(starMatch)kind='repo'
+  else if(safeHref&&!priceMatch&&!starMatch&&text.length<100)kind='link'
+  seen.add(title.toLowerCase())
+  items.push({
+   kind,
+   title,
+   ...(priceMatch?{value:clean(priceMatch[0],32)}:starMatch?{value:clean(starMatch[1],24)+' stars'}:{}),
+   ...(text!==title?{meta:clean(text,140)}:{}),
+   ...(safeHref?{url:safeHref.slice(0,300)}:{})
+  })
+ }
+ const profileMetrics=extractProfileMetrics()
+ const pagination:string[]=[]
+ for(const p of queryAllDeep<HTMLElement>('nav[aria-label*="pag" i] a,nav[aria-label*="pag" i] button,a[rel="next"],a[rel="prev"],button,a',180)){
+  if(pagination.length>=6||!visible(p))continue
+  const lbl=clean(name(p),40)
+  if(/^(next|previous|prev|load more|show more|more results)$/i.test(lbl)||p.getAttribute('rel')==='next'){
+   if(lbl&&!pagination.includes(lbl))pagination.push(lbl)
+  }
+ }
+ const metadata:Record<string,string>={}
+ for(const meta of document.querySelectorAll('meta[name="description"],meta[property="og:title"],meta[property="og:description"]')){
+  const k=meta.getAttribute('name')||meta.getAttribute('property')||''
+  const v=clean(meta.getAttribute('content')||'',160)
+  if(k&&v)metadata[k]=v
+ }
+ return {
+  items,
+  ...(Object.keys(profileMetrics).length?{profileMetrics}:{}),
+  ...(pagination.length?{pagination}:{}),
+  ...(Object.keys(metadata).length?{metadata}:{})
+ }
+}
 function hashSummary(s:string):string{
  let h=2166136261
  for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}
@@ -314,6 +451,7 @@ function buildControls():{controls:Control[],deltaCount:number}{
  let deltaCount=0
  for(const e of sorted){
   const id=crypto.randomUUID(),n=name(e),r=role(e),k=controlKind(e)
+  const searchScope=k?classifySearchScope(e):undefined
   const layer=detectLayer(e),landmark=detectLandmark(e),group=detectGroup(e)
   const desc=readDescription(e),st=readControlState(e)
   const key=[r,n.toLowerCase(),group||'',layer||''].join('|')
@@ -324,6 +462,7 @@ function buildControls():{controls:Control[],deltaCount:number}{
   controls.push({
    id,name:n,role:r,
    ...(k?{kind:k}:{}),
+   ...(searchScope?{searchScope}:{}),
    ...(desc?{description:desc}:{}),
    ...(group?{group}:{}),
    ...(landmark?{landmark}:{}),
@@ -379,7 +518,7 @@ function isProfileChooserActive():boolean{
  }
  return false
 }
-const readOnlyOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback'])
+const readOnlyOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback','extract_structured'])
 const regionContainerSel='dialog,[role=dialog],form,section,article,main,[role=region],[role=list],[role=grid]'
 function indicatorLabel(el:Element):string{
  const roleAttr=el.getAttribute('role')
@@ -823,9 +962,15 @@ async function run(m:any,signal:AbortSignal){
      const results='[role=list], [role=grid], [role=listbox], [role=status], [data-results], [data-uia*="search" i], .results, article, main',before=read(results)
      const beforeHref=location.href
      if(el.value&&el.value!==a.value&&!m.approved)throw new BrowserActionError('permission_denied','Local confirmation required')
-     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(el,a.value)
+     const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!
+     setter.call(el,a.value)
      try{el.dispatchEvent(new InputEvent('input',{bubbles:true,data:a.value,inputType:'insertText'}))}catch{el.dispatchEvent(new Event('input',{bubbles:true}))}
      el.dispatchEvent(new Event('change',{bubbles:true}))
+     if(a.op==='search'&&el.value!==a.value){
+      setter.call(el,a.value)
+      el.dispatchEvent(new Event('input',{bubbles:true}))
+      el.dispatchEvent(new Event('change',{bubbles:true}))
+     }
      if(a.op==='search'){
       valid()
       if(el.form){
@@ -878,8 +1023,31 @@ async function run(m:any,signal:AbortSignal){
    outcomeSummary='Pressed '+a.key
   }else if(a.op==='scroll'){
    const y=scrollY
-   window.scrollTo({top:a.value==='top'?0:a.value==='bottom'?document.documentElement.scrollHeight:y+(a.value==='up'?-1:1)*innerHeight*.8,behavior:'instant'})
-   post=()=>scrollY!==y
+   const maxWinY=Math.max(0,document.documentElement.scrollHeight-innerHeight)
+   const canWinScroll=a.value==='top'?y>2:a.value==='bottom'?y<maxWinY-2:a.value==='up'?y>2:y<maxWinY-2
+   if(canWinScroll){
+    window.scrollTo({top:a.value==='top'?0:a.value==='bottom'?document.documentElement.scrollHeight:y+(a.value==='up'?-1:1)*innerHeight*.8,behavior:'instant'})
+    post=()=>scrollY!==y
+   }else{
+    const nested=findScrollableContainers()[0]
+    if(nested){
+     const ny=nested.scrollTop
+     nested.scrollTo({top:a.value==='top'?0:a.value==='bottom'?nested.scrollHeight:ny+(a.value==='up'?-1:1)*nested.clientHeight*.8,behavior:'instant'})
+     post=()=>nested.scrollTop!==ny
+     outcomeSummary='Scrolled nested container '+a.value
+    }else{
+     outcomeSummary=a.value==='down'||a.value==='bottom'?'Already at bottom of page':'Already at top of page'
+    }
+   }
+  }else if(a.op==='scroll_to'){
+   let scrollTarget:Element|undefined=el
+   if(!scrollTarget&&'target'in a&&a.target){
+    const needle=a.target.toLowerCase()
+    scrollTarget=queryAllDeep<HTMLElement>('h1,h2,h3,h4,section,article,a,button,[role=button]',200).find(n=>visible(n)&&(n.innerText||n.textContent||'').toLowerCase().includes(needle))
+   }
+   if(!scrollTarget)throw new BrowserActionError('dom_element_not_found','Scroll target not found.')
+   scrollTarget.scrollIntoView({behavior:'instant',block:'center'})
+   outcomeSummary='Scrolled target into view'
   }else if(a.op==='check_playback'){
    playback=await verifyPlayback(signal,600)
   }else if(a.op==='play_media'){
@@ -927,11 +1095,38 @@ async function run(m:any,signal:AbortSignal){
   const activeLayer=modalRoot instanceof Element?'dialog':(controls.find(c=>c.layer)?.layer)
   let headings:Heading[]|undefined
   let sectionText:string|undefined
+  let structuredData:StructuredData|undefined
   let text=''
   const pageTitle=clean(document.title)
+  const scrollInfo=readScrollInfo()
+  const observedQuery=extractObservedQuery(a.op==='search'&&'value'in a?a.value:undefined)
   if(a.op==='status'||a.op==='observe'){
    headings=extractHeadings(12)
+   const extracted=extractStructuredData()
+   if((extracted.profileMetrics&&Object.keys(extracted.profileMetrics).length>0)||extracted.items.length>0||(extracted.pagination&&extracted.pagination.length>0)){
+    structuredData={
+     items:extracted.items.slice(0,8),
+     ...(extracted.profileMetrics?{profileMetrics:extracted.profileMetrics}:{}),
+     ...(extracted.pagination?{pagination:extracted.pagination}:{}),
+     ...(extracted.metadata?{metadata:extracted.metadata}:{})
+    }
+   }
    text=a.op==='observe'?read(modalRoot instanceof Element?'dialog,[role=dialog],main,body':'main,body',1800):pageTitle
+  }else if(a.op==='extract_structured'){
+   structuredData=extractStructuredData('target'in a?a.target:undefined)
+   headings=extractHeadings(10)
+   const lines:string[]=[]
+   if(structuredData.profileMetrics){
+    lines.push('Metrics: '+Object.entries(structuredData.profileMetrics).map(([k,v])=>k+'='+v).join(', '))
+   }
+   for(const it of structuredData.items.slice(0,12)){
+    lines.push(`[${it.kind}] ${it.title}${it.value?' ('+it.value+')':''}${it.url?' '+it.url:''}`)
+   }
+   if(structuredData.pagination?.length)lines.push('Pagination: '+structuredData.pagination.join(', '))
+   text=lines.join('\n')||pageTitle
+  }else if(a.op==='scroll_to'||a.op==='scroll'){
+   headings=extractHeadings(8)
+   text=outcomeSummary||(`Scroll ${scrollInfo.scrollY}/${scrollInfo.maxScrollY}${scrollInfo.atBottom?' (at bottom)':''}`)
   }else if(a.op==='inspect'){
    text=JSON.stringify(inspected||{})
   }else if(a.op==='title'){
@@ -1002,6 +1197,9 @@ async function run(m:any,signal:AbortSignal){
    inspected,
    outcomeSummary,
    alreadyCompleted:alreadyCompleted||undefined,
+   observedQuery,
+   scrollInfo,
+   structuredData,
    loading:loadInfo.docLoading,
    loadingIndicators:loadInfo.indicators.length?loadInfo.indicators:undefined,
    readinessState:loadInfo.readinessState,

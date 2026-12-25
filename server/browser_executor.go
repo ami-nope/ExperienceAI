@@ -83,6 +83,7 @@ type browserElementData struct {
 	Role         string               `json:"role"`
 	AutomationID string               `json:"automationId,omitempty"`
 	Kind         string               `json:"kind,omitempty"`
+	SearchScope  string               `json:"searchScope,omitempty"`
 	Group        string               `json:"group,omitempty"`
 	Landmark     string               `json:"landmark,omitempty"`
 	Layer        string               `json:"layer,omitempty"`
@@ -114,9 +115,12 @@ type browserReplyData struct {
 	Viewport           *browserViewport      `json:"viewport"`
 	DialogText         string                `json:"dialog_text"`
 	Inspected          json.RawMessage       `json:"inspected"`
-	Changed            *bool                 `json:"changed"`
-	OutcomeSummary     string                `json:"outcome_summary"`
-	PageTitle          string                `json:"page_title"`
+	Changed             *bool                 `json:"changed"`
+	OutcomeSummary      string                `json:"outcome_summary"`
+	ObservedQuery       string                `json:"observed_query"`
+	ScrollInfo          *browserScrollInfo    `json:"scroll_info"`
+	StructuredData      *browserStructuredData `json:"structured_data"`
+	PageTitle           string                `json:"page_title"`
 	PageURL            string                `json:"page_url"`
 	NavigationStatus   string                `json:"navigation_status"`
 	VisibleText         string                `json:"visible_text"`

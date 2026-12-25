@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -117,4 +118,87 @@ func TestLiveBrowserPlannerContract(t *testing.T) {
 		}
 		t.Logf("PASS Gemini model=%s op=%s element_id=%s tokens=%d latency=%s", aiCfg.model, cmd.Operation, cmd.ElementID, usage.TotalTokens, elapsed)
 	})
+}
+
+// TestLiveBrowserMultiStepEval is an opt-in multi-step planner evaluation using actual
+// production provider clients (profile -> search -> extract -> finalize).
+//
+// Run on the VPS:
+//
+//	EXPERIENCE_LIVE_EVAL=1 go test -v -run '^TestLiveBrowserMultiStepEval$' .
+func TestLiveBrowserMultiStepEval(t *testing.T) {
+	if os.Getenv("EXPERIENCE_LIVE_EVAL") != "1" {
+		t.Skip("set EXPERIENCE_LIVE_EVAL=1 with live provider credentials to run multi-step planner evaluation")
+	}
+	vCfg, err := loadVisualAIConfig(defaultAIConfig().visualTaskTimeout)
+	if err != nil {
+		t.Fatalf("loadVisualAIConfig: %v", err)
+	}
+	aiCfg, _ := loadAIConfig()
+	if (!vCfg.lunaEnabled || !vCfg.terraEnabled()) && strings.TrimSpace(aiCfg.apiKey) == "" {
+		t.Skip("no live planner provider configured")
+	}
+	b := newBridgeWithConfig("ws", "api", nil, aiCfg)
+	b.visualAICfg = vCfg
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	var step atomic.Int32
+	b.visualExecutor = func(ctx context.Context, deviceID string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"tabs": []map[string]any{{"id": 1, "title": "Shop", "origin": "https://www.amazon.in", "active": true}},
+			})}, true, nil
+		case "observe":
+			if step.Load() == 0 {
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"observation_id": "eval-1",
+					"tab_id":         1,
+					"page_url":       "https://www.amazon.in/",
+					"page_title":     "Amazon India",
+					"elements":       []map[string]any{{"name": "Search Amazon.in", "role": "searchbox", "kind": "search_input", "searchScope": "global", "automationId": "el_search", "enabled": true}},
+				})}, true, nil
+			}
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "eval-2",
+				"tab_id":         1,
+				"page_url":       "https://www.amazon.in/s?k=RTX+4060",
+				"page_title":     "Amazon.in : RTX 4060",
+				"observed_query": "RTX 4060",
+				"structured_data": map[string]any{
+					"items": []map[string]any{
+						{"kind": "product", "title": "MSI RTX 4060 Ventus", "value": "₹28,999"},
+						{"kind": "product", "title": "Gigabyte RTX 4060 Eagle", "value": "₹29,499"},
+					},
+				},
+			})}, true, nil
+		case "search":
+			step.Add(1)
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "eval-2",
+				"tab_id":         1,
+				"page_url":       "https://www.amazon.in/s?k=" + cmd.Query,
+				"observed_query": cmd.Query,
+				"structured_data": map[string]any{
+					"items": []map[string]any{
+						{"kind": "product", "title": "MSI RTX 4060 Ventus", "value": "₹28,999"},
+						{"kind": "product", "title": "Gigabyte RTX 4060 Eagle", "value": "₹29,499"},
+					},
+				},
+			})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, err := b.visualTasks.create("owner", "eval-dev", "eval-multi", "Search Amazon India for RTX 4060 prices", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := classifyTask("Search Amazon India for RTX 4060 prices", b.visualAICfg)
+	b.runUnifiedBrowserAgent(context.Background(), task, c)
+	snap := task.snapshot()
+	if snap.Status != "completed" {
+		t.Fatalf("live multi-step eval failed: %s (%s) reply=%q", snap.Status, snap.TerminationReason, snap.Reply)
+	}
+	t.Logf("PASS live eval reply=%q telemetry=%+v", snap.Reply, snap.Telemetry)
 }

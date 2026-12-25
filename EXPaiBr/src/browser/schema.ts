@@ -40,10 +40,14 @@ export const waitCondition=z.enum(['settled','url_changed','text_appears','contr
 export const step=z.union([
  z.strictObject({op:z.enum(['read','article','title','check_playback','paragraphs','tables','links','controls','status','observe','tabs','reload','back','forward','close','snapshot','capture_tab'])}),
  z.strictObject({op:z.literal('headings'),limit:z.number().int().min(1).max(50).optional()}),
+ z.strictObject({op:z.literal('extract_structured'),target:name.optional()}),
  z.strictObject({op:z.enum(['navigate','open']),url}),
  z.strictObject({op:z.literal('switch'),tab:z.number().int().positive()}),
  z.strictObject({op:z.literal('switch'),target:name}),
+ z.strictObject({op:z.literal('read_tab'),tab:z.number().int().positive(),mode:z.enum(['observe','extract','text']).optional()}),
+ z.strictObject({op:z.literal('close_tab'),tab:z.number().int().positive()}),
  z.strictObject({op:z.literal('scroll'),value:z.enum(['up','down','top','bottom'])}),
+ z.strictObject({op:z.literal('scroll_to'),target:name.optional(),elementId:name.optional()}).refine(v=>!!(v.target||v.elementId),{message:'target or elementId required'}),
  z.strictObject({op:z.enum(['click','expand','focus','hover','inspect']),target:name.optional(),elementId:name.optional(),group:name.optional()}).refine(v=>!!(v.target||v.elementId),{message:'target or elementId required'}),
  z.strictObject({op:z.enum(['play','pause','wait','section','select_profile']),target:name}),
  z.strictObject({op:z.literal('play_media'),target:name.optional()}),
@@ -70,12 +74,33 @@ export type Control={
  role:string
  link?:string
  kind?:ControlKind
+ searchScope?:'global'|'local_filter'
  description?:string
  group?:string
  landmark?:string
  layer?:ControlLayer
  state?:ControlState
  isNew?:boolean
+}
+export type ScrollInfo={
+ atTop:boolean
+ atBottom:boolean
+ scrollY:number
+ maxScrollY:number
+ scrollableContainers:number
+}
+export type StructuredItem={
+ kind:'card'|'product'|'repo'|'profile'|'link'|'pagination'|'meta'
+ title:string
+ value?:string
+ meta?:string
+ url?:string
+}
+export type StructuredData={
+ items:StructuredItem[]
+ profileMetrics?:Record<string,string>
+ pagination?:string[]
+ metadata?:Record<string,string>
 }
 export type LandmarkSummary={role:string,label:string,count:number}
 export type ViewportInfo={width:number,height:number,scrollX:number,scrollY:number,pageWidth:number,pageHeight:number}
@@ -138,6 +163,9 @@ export type Evidence={
  changed?:boolean,
  outcomeSummary?:string,
  alreadyCompleted?:boolean,
+ observedQuery?:string,
+ scrollInfo?:ScrollInfo,
+ structuredData?:StructuredData,
  tabId?:number,
  readyMs:number,
  queryMs:number,

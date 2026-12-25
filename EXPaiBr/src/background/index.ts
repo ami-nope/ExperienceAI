@@ -51,6 +51,7 @@ function save(){
 }
 
 let task:AbortController|undefined,run='',remote='',generation=0,confirmAction:(()=>void)|undefined,resume:(()=>void)|undefined
+const agentCreatedTabs=new Set<number>()
 
 function phase(value:Phase){
  s.phase=value
@@ -178,6 +179,26 @@ async function execute(a:Step,signal:AbortSignal){
   s.result=s.observed.text||'No authorized tabs open.'
   return
  }
+ if(a.op==='read_tab'){
+  const targetTab=await check(p,a.tab);signal.throwIfAborted()
+  const subOp=a.mode==='extract'?'extract_structured':a.mode==='text'?'read':'observe'
+  const tempSettings={...p,tab:a.tab,origin:site(targetTab.url)}
+  const ev=await dom(tempSettings,{op:subOp},run,signal)
+  await boundary(signal)
+  await attachDocumentIdentity(ev,a.tab,generation)
+  s.observed=ev
+  s.result=ev.text||ev.title||('Read tab '+a.tab)
+  return
+ }
+ if(a.op==='close_tab'){
+  if(!agentCreatedTabs.has(a.tab))throw new BrowserActionError('permission_denied','Refused to close a tab not created by the agent.')
+  await chrome.tabs.remove(a.tab)
+  agentCreatedTabs.delete(a.tab)
+  if((await chrome.tabs.query({})).some(x=>x.id===a.tab))throw new BrowserActionError('action_verification_failed','Temporary tab still open')
+  s.observed={controls:[],text:'Closed temporary tab '+a.tab,url:p.origin,title:s.title,tabId:p.tab||undefined,readyMs:0,queryMs:0,actionMs:0,verifyMs:0,loading:false,dialogs:0}
+  s.result='Closed temporary tab '+a.tab
+  return
+ }
  if(a.op==='switch'){
   let destId=0
   if('tab' in a){
@@ -234,6 +255,7 @@ async function execute(a:Step,signal:AbortSignal){
    if(p.mode==='Restricted')throw new BrowserActionError('permission_denied','Opening another tab needs Trusted sites or Browser Autopilot access')
    const created=await chrome.tabs.create({active:false,url:'about:blank'})
    navigating=created.id!
+   agentCreatedTabs.add(navigating)
   }
   phase('Waiting for page')
   let transitionMs=0
@@ -270,14 +292,18 @@ async function execute(a:Step,signal:AbortSignal){
   const dest=await check(p,navigating)
   if(['back','forward'].includes(a.op)&&t.url===dest.url)throw new BrowserActionError('action_verification_failed','History navigation did not change the URL')
   signal.throwIfAborted()
-  p.tab=navigating;p.origin=site(dest.url);save()
-  const ev=await observe({op:'status'},signal)
+  // Keep original primary tab intact when opening background research tabs.
+  const ev=a.op==='open'
+   ?await dom({...p,tab:navigating,origin:site(dest.url)},{op:'observe'},run,signal)
+   :await (async()=>{p.tab=navigating;p.origin=site(dest.url);save();return observe({op:'status'},signal)})()
   ev.transitionMs=transitionMs
   await attachDocumentIdentity(ev,navigating,generation)
   if(navBlocker&&dest.status==='loading'){
    ev.readinessBlocker=navBlocker
    if(ev.world)ev.world.readinessBlocker=navBlocker
   }
+  s.observed=ev
+  if(a.op!=='open')s.title=ev.title
   s.result=ev.title+' · '+ev.url
   return
  }else if(a.op==='snapshot'){
@@ -503,6 +529,10 @@ async function execute(a:Step,signal:AbortSignal){
 function remotePlan(m:Request):Step[]{
  switch(m.operation){
   case 'observe':return [{op:'observe'}]
+  case 'extract_structured':return [{op:'extract_structured',...(m.target?{target:m.target}:{})}]
+  case 'read_tab':return [{op:'read_tab',tab:Number(m.value),...(m.target==='extract'||m.target==='text'||m.target==='observe'?{mode:m.target}:{})}]
+  case 'close_tab':return [{op:'close_tab',tab:Number(m.value)}]
+  case 'scroll_to':return [{op:'scroll_to',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{})}]
   case 'find_controls':
   case 'find_elements':return [{op:'controls'}]
   case 'inspect_element':return [{op:'inspect',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{}),...(m.group?{group:m.group}:{})}]
@@ -643,6 +673,9 @@ async function start(text:string,m?:Request,remaining?:Step[]){
   changed:ev?.changed,
   outcomeSummary:ev?.outcomeSummary,
   alreadyCompleted:ev?.alreadyCompleted,
+  observedQuery:ev?.observedQuery,
+  scrollInfo:ev?.scrollInfo,
+  structuredData:ev?.structuredData,
   timings,
   loading:ev?.loading??false,
   loadingIndicators:ev?.loadingIndicators,
@@ -694,6 +727,7 @@ const reconnect=connect(
 ready.then(()=>ping(true))
 chrome.commands.onCommand.addListener(c=>{if(c==='stop')stop(true)})
 chrome.tabs.onRemoved.addListener(id=>{
+ agentCreatedTabs.delete(id)
  if(p.tab===id){
   p.tab=0;p.origin=''
   if(!isAutopilot()&&s.steps[s.index]?.op!=='close')stop(true)

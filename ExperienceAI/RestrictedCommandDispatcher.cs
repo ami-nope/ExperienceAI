@@ -267,6 +267,7 @@ public sealed class RestrictedCommandDispatcher
             "document_action" => op == "list",
             "open_folder" => op == "list",
             "bluetooth_action" => op is "status" or "list" or "device_status" or null or "",
+            "browser_dom_action" => op is "read_tab" or "extract_structured",
             "calculator_read_display" => true,
             _ => false
         };

@@ -35,7 +35,7 @@ export function isNavChannelClosure(err:unknown):boolean{
  return /back\/forward cache|message channel closed|message port closed|port closed|receiving end does not exist|frame .* was removed/i.test(msg)
 }
 
-const readOnlyDomOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback'])
+const readOnlyDomOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback','extract_structured'])
 
 export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false,waitMs?:number,observationId?:string):Promise<Evidence>{
  const tab=p.tab,t=await check(p,tab)
