@@ -1,9 +1,28 @@
 using System.IO;
 using System.Net.WebSockets;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Channels;
 
 namespace ExperienceAI;
+
+public sealed record AppTaskUpdate(
+    [property: JsonPropertyName("task_id")] string TaskId,
+    [property: JsonPropertyName("phase")] string Phase,
+    [property: JsonPropertyName("objective")] string? Objective = null,
+    [property: JsonPropertyName("progress")] string? Progress = null,
+    [property: JsonPropertyName("result")] string? Result = null,
+    [property: JsonPropertyName("backend")] string? Backend = null);
+
+public sealed record AppTaskReply(
+    [property: JsonPropertyName("request_id")] string RequestId,
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("queued")] bool Queued = false,
+    [property: JsonPropertyName("task_id")] string? TaskId = null,
+    [property: JsonPropertyName("backend")] string? Backend = null,
+    [property: JsonPropertyName("reply")] string? Reply = null,
+    [property: JsonPropertyName("error")] string? Error = null,
+    [property: JsonPropertyName("elapsed_ms")] long ElapsedMs = 0);
 
 public sealed class WebSocketConnection
 {
@@ -13,6 +32,34 @@ public sealed class WebSocketConnection
     private readonly RestrictedCommandDispatcher _dispatcher;
     private readonly Action<string> _log;
     private readonly Action<RemoteCommand, CommandReply>? _onCommandCompleted;
+    private Func<byte[], CancellationToken, Task<bool>>? _sendRaw;
+
+    public event Action<AppTaskUpdate>? AppTaskUpdated;
+    public event Action<AppTaskReply>? AppTaskReplied;
+
+    public bool IsConnected => Volatile.Read(ref _sendRaw) is not null;
+
+    public async Task<bool> SendAppTaskAsync(
+        string requestId,
+        string action,
+        string? message = null,
+        string? taskId = null,
+        CancellationToken cancellationToken = default)
+    {
+        var sender = Volatile.Read(ref _sendRaw);
+        if (sender is null) return false;
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            app_task = new
+            {
+                request_id = requestId,
+                action,
+                message,
+                task_id = taskId
+            }
+        }, JsonOptions);
+        return await sender(payload, cancellationToken).ConfigureAwait(false);
+    }
 
     public WebSocketConnection(
         RestrictedCommandDispatcher dispatcher,
@@ -88,6 +135,28 @@ public sealed class WebSocketConnection
             finally { sendLock.Release(); }
         };
         BrowserCompanion.SetVpsForward(forwardBrowser);
+        Func<byte[], CancellationToken, Task<bool>> sendRaw = async (data, ct) =>
+        {
+            if (socket.State != WebSocketState.Open || dispatchCancellation.IsCancellationRequested)
+                return false;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, dispatchCancellation.Token);
+            await sendLock.WaitAsync(linked.Token).ConfigureAwait(false);
+            try
+            {
+                if (socket.State != WebSocketState.Open) return false;
+                await socket.SendAsync(data, WebSocketMessageType.Text, true, linked.Token).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException)
+            {
+                return false;
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+        };
+        Volatile.Write(ref _sendRaw, sendRaw);
         try
         {
             while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
@@ -105,6 +174,18 @@ public sealed class WebSocketConnection
                     if (envelope.RootElement.TryGetProperty("expaibr", out var answer))
                     {
                         await BrowserCompanion.ReceiveFromVpsAsync(answer.Clone());
+                        continue;
+                    }
+                    if (envelope.RootElement.TryGetProperty("app_task_update", out var updateEl))
+                    {
+                        var update = JsonSerializer.Deserialize<AppTaskUpdate>(updateEl.GetRawText(), JsonOptions);
+                        if (update is not null) AppTaskUpdated?.Invoke(update);
+                        continue;
+                    }
+                    if (envelope.RootElement.TryGetProperty("app_task_reply", out var replyEl))
+                    {
+                        var appReply = JsonSerializer.Deserialize<AppTaskReply>(replyEl.GetRawText(), JsonOptions);
+                        if (appReply is not null) AppTaskReplied?.Invoke(appReply);
                         continue;
                     }
                 }
@@ -134,6 +215,7 @@ public sealed class WebSocketConnection
         }
         finally
         {
+            Interlocked.CompareExchange(ref _sendRaw, null, sendRaw);
             BrowserCompanion.ClearVpsForward(forwardBrowser);
             dispatchCancellation.Cancel();
             dispatchQueue.Writer.TryComplete();

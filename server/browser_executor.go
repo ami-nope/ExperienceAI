@@ -786,6 +786,7 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 		cp.UpdatedAt = time.Now().UTC()
 		task.setCheckpoint(cp, time.Now())
 		task.finish(state, truncateUTF8(msg, 512), "", truncateUTF8(msg, 512), reason, provider, totalUsage, b.visualTasks.ttl, time.Now())
+		b.notifyBrowserTask(task.deviceID, taskID, state, objective, truncateUTF8(msg, 240), msg)
 		b.logVisualTask(task)
 	}
 
@@ -795,6 +796,7 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 			return
 		}
 		task.finish("completed", "Task completed.", reply, "", "completed", usedModel, totalUsage, b.visualTasks.ttl, time.Now())
+		b.notifyBrowserTask(task.deviceID, taskID, "completed", objective, "Task completed.", reply)
 		b.logVisualTask(task)
 	}
 

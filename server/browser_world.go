@@ -130,6 +130,7 @@ type browserWorldState struct {
 	DialogText       string                `json:"dialog_text,omitempty"`
 	ActiveLayer      string                `json:"active_layer,omitempty"`
 	ActiveProfile    string                `json:"active_profile,omitempty"`
+	SiteContext      string                `json:"site_context,omitempty"`
 	Viewport         *browserViewport      `json:"viewport,omitempty"`
 	Landmarks        []browserLandmark     `json:"landmarks,omitempty"`
 	Headings         []string              `json:"headings,omitempty"`
@@ -348,6 +349,9 @@ func (w *browserWorldState) CompactPromptSummary(prevSentHash string) string {
 		w.URL, w.Title, w.TabID, truncateUTF8(w.ObservationID, 12), firstNonEmpty(w.ReadyState, "unknown"), w.Loading)
 	if w.ActiveProfile != "" {
 		fmt.Fprintf(&b, "Active profile: %s\n", w.ActiveProfile)
+	}
+	if w.SiteContext != "" {
+		fmt.Fprintf(&b, "Site context: %s\n", w.SiteContext)
 	}
 	if w.Dialogs > 0 || w.DialogText != "" {
 		fmt.Fprintf(&b, "OPEN MODAL (%d): %s\n", w.Dialogs, w.DialogText)

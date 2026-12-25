@@ -292,7 +292,17 @@ func (b *bridge) validateAndBuildBrowserCommand(action browserAgentAction, world
 		if world.AuthorizedOrigin != "" && destOrigin != world.AuthorizedOrigin {
 			lowerObj := strings.ToLower(objective)
 			destHost := strings.TrimPrefix(strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(destOrigin, "https://"), "http://")), "www.")
-			if !strings.Contains(lowerObj, destHost) && !strings.Contains(lowerObj, strings.Split(destHost, ".")[0]) {
+			allowedCross := strings.Contains(lowerObj, destHost) || strings.Contains(lowerObj, strings.Split(destHost, ".")[0])
+			if !allowedCross {
+				if destSite, ok := lookupSiteByURL(cmd.URL); ok {
+					if objSite, ok2 := matchSiteInText(objective); ok2 && objSite.ID == destSite.ID {
+						allowedCross = true
+					} else if strings.Contains(lowerObj, strings.ToLower(destSite.Name)) {
+						allowedCross = true
+					}
+				}
+			}
+			if !allowedCross {
 				return command{}, "", errors.New("blocked unexpected cross-origin navigation to " + destOrigin)
 			}
 		}
@@ -336,6 +346,13 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	if c.TargetSite != "" {
 		world.AuthorizedOrigin = originOfURL(c.TargetSite)
 	}
+	if c.SiteHints != "" {
+		world.SiteContext = c.SiteHints
+	} else if c.TargetSite != "" {
+		if site, ok := lookupSiteByURL(c.TargetSite); ok {
+			world.SiteContext = formatSiteContextHint(site)
+		}
+	}
 	if c.ProfileName != "" {
 		world.ActiveProfile = c.ProfileName
 	}
@@ -343,6 +360,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	task.setTaskKind(string(taskKindComplexBrowser), time.Now())
 	task.setBackend("expaibr_dom", "unified_browser_agent", time.Now())
 	task.setProvider("expaibr_dom", time.Now())
+	b.notifyBrowserTask(task.deviceID, taskID, "running", objective, "Starting browser agent…", "")
 
 	plan := compileExecutionPlan(objective, c, "unified_browser_agent")
 	plan.RequiredPermissions = []string{"browser_autopilot"}
@@ -395,6 +413,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			stepCmd.Browser = "default"
 		}
 		task.setStatus("running", "Browser: "+stepCmd.Operation, time.Now())
+		b.notifyBrowserTask(task.deviceID, taskID, "running", objective, "Browser: "+stepCmd.Operation, "")
 		stepCtx, cancelStep := context.WithTimeout(agentCtx, browserCommandTimeout)
 		reply, attempted, err := b.execBrowser(stepCtx, task.deviceID, stepCmd)
 		cancelStep()
@@ -465,6 +484,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			m.Step = "completed"
 		})
 		task.finish("completed", "Task completed.", truncateUTF8(reply, 1200), "", "completed", usedModel, totalUsage, b.visualTasks.ttl, time.Now())
+		b.notifyBrowserTask(task.deviceID, taskID, "completed", objective, "Task completed.", reply)
 		b.logVisualTask(task)
 	}
 
@@ -479,6 +499,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		cp.UpdatedAt = time.Now().UTC()
 		task.setCheckpoint(cp, time.Now())
 		task.finish(state, truncateUTF8(fullMsg, 512), "", truncateUTF8(fullMsg, 512), reason, providerUsed, totalUsage, b.visualTasks.ttl, time.Now())
+		b.notifyBrowserTask(task.deviceID, taskID, state, objective, truncateUTF8(fullMsg, 240), fullMsg)
 		b.logVisualTask(task)
 	}
 

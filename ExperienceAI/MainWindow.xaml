@@ -227,6 +227,9 @@
                                                    MaxHeight="34" TextTrimming="CharacterEllipsis"/>
                                         <Button x:Name="ResumeTaskButton" Content="Resume task" Click="ResumeTask_Click"
                                                 HorizontalAlignment="Left" Margin="0,8,0,0" Visibility="Collapsed"/>
+                                        <Button x:Name="CancelInAppTaskButton" Content="Cancel browser task" Click="CancelInAppTask_Click"
+                                                HorizontalAlignment="Left" Margin="0,8,0,0" MinHeight="28" FontSize="12" Padding="10,3"
+                                                Background="#342631" Foreground="#FFC4C7" BorderBrush="#684651" Visibility="Collapsed"/>
                                     </StackPanel>
                                 </Border>
                                 <Border x:Name="SensitiveApprovalPanel" Background="#3A2D1F" BorderBrush="#C28C48" BorderThickness="1"
@@ -250,12 +253,25 @@
 
                 <Border Grid.Row="3" Style="{StaticResource Card}" MinHeight="140">
                     <Grid>
-                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
                         <DockPanel Margin="0,0,0,9">
                             <TextBlock DockPanel.Dock="Right" Text="Click an entry for details · Local time" Style="{StaticResource Note}" VerticalAlignment="Center"/>
                             <TextBlock Text="Recent activity" Style="{StaticResource Heading}"/>
                         </DockPanel>
-                        <ListBox x:Name="ActivityList" Grid.Row="1" Background="Transparent" BorderThickness="0" MaxHeight="300"
+                        <Grid Grid.Row="1" Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                            <Grid>
+                                <TextBox x:Name="InAppTaskInput" Template="{StaticResource Input}" MinHeight="34"
+                                         Foreground="#F1EFFF" CaretBrush="#BAABFF" FontSize="13" VerticalContentAlignment="Center"
+                                         IsEnabled="False" KeyDown="InAppTaskInput_KeyDown" TextChanged="InAppTaskInput_TextChanged"
+                                         AutomationProperties.Name="Run command or complex task"/>
+                                <TextBlock x:Name="InAppTaskPlaceholder" Text="Run command or complex task (e.g. Open Amazon India orders, or complex browser workflow)…"
+                                           IsHitTestVisible="False" Foreground="#7A94AA" FontSize="12.5" VerticalAlignment="Center" Margin="13,0"/>
+                            </Grid>
+                            <Button x:Name="RunInAppTaskButton" Grid.Column="2" Content="Run" MinHeight="34" Padding="18,4"
+                                    IsEnabled="False" Click="RunInAppTask_Click"/>
+                        </Grid>
+                        <ListBox x:Name="ActivityList" Grid.Row="2" Background="Transparent" BorderThickness="0" MaxHeight="300"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch"
                                  AutomationProperties.Name="Recent activity">
                             <ListBox.ItemContainerStyle>

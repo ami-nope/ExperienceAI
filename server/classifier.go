@@ -47,7 +47,8 @@ var (
 	browserSwitchTabName  = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:switch|go|change)\s+to\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 ._-]{1,64})\s+tab\s*[.!?]*\s*$`)
 	browserPlayPattern    = regexp.MustCompile(`(?i)\b(?:and\s+)?(?:play|watch)\s+(?:the\s+(?:requested\s+)?(?:show|movie|video|episode)|it|this)\b|\b(?:and\s+)?(?:play|watch)\s+[A-Za-z0-9]`)
 	browserShowPattern          = regexp.MustCompile(`(?i)\b(?:show(?:'s)?\s+page|open\s+the\s+show|open\s+(?:the|that|this)\s+(?:matching\s+)?article|open\s+(?:the\s+)?first\s+result|title\s+page|details\s+page)\b`)
-	explicitBrowserMediaPattern = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:play|watch|search(?:\s+for)?|find|open|continue)\s+(.+?)\s+(?:on|in)\s+(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|wikipedia)\s*[.!?]*\s*$`)
+	explicitBrowserMediaPattern = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:play|watch|search(?:\s+for)?|find|open|continue)\s+(.+?)\s+(?:on|in)\s+([A-Za-z0-9.+() ]{2,40}?)\s*[.!?]*\s*$`)
+	complexSiteVerbPattern      = regexp.MustCompile(`(?i)\b(?:and|then|click|select|pick|choose|profile|play|watch|search|find|read|check|compare|order|add\s+to\s+cart|book|track|message|dm|dms|send|reply|post|submit|filter|sort|scroll|summarize|list|status|price|prices|score|scores|match|matches|live|deploy|deployment|logs|section|glossary|article|repo|repos|repositories|issue|issues|pull\s+request|pull\s+requests|pr|prs|latest|top|best|cheapest|unread|today|tonight|upcoming|leaderboard|stats)\b`)
 	contextPlayPattern          = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:play|watch)\s+(?:the\s+)?(.+?)\s*[.!?]*\s*$`)
 	contextSearchPattern        = regexp.MustCompile(`(?i)^\s*(?:please\s+)?search(?:\s+for)?\s+(.+?)\s*[.!?]*\s*$`)
 	contextProfilePattern       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:select|pick|choose|switch\s+to)\s+(?:my\s+|the\s+)?(?:profile\s+)?["']?([A-Za-z0-9_-]{2,24})["']?(?:\s+profile)?\s*[.!?]*\s*$`)
@@ -81,12 +82,39 @@ func serviceNameForURL(rawURL string) string {
 	if lower == "" {
 		return ""
 	}
+	if site, ok := lookupSiteByURL(rawURL); ok {
+		return strings.ToLower(site.Name)
+	}
 	for name, siteURL := range knownSiteURLs {
 		if originHostMatches(lower, siteURL) {
 			return name
 		}
 	}
 	return ""
+}
+
+func isComplexSiteObjective(text string, site siteEntry) bool {
+	if !complexSiteVerbPattern.MatchString(text) {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if strings.HasPrefix(lower, "open "+strings.ToLower(site.Name)) && len(strings.Fields(lower)) <= len(strings.Fields(site.Name))+1 {
+		return false
+	}
+	// Bare "open/launch/start/check <app>" without multi-step action words should stay simple.
+	if strings.HasPrefix(lower, "ping ") || strings.HasPrefix(lower, "type ") {
+		return false
+	}
+	return true
+}
+
+func applySiteMetadata(tc *taskClassification, site siteEntry) {
+	if tc.TargetSite == "" {
+		tc.TargetSite = site.URL
+	}
+	tc.SiteName = site.Name
+	tc.SiteCategory = site.Category
+	tc.SiteHints = formatSiteContextHint(site)
 }
 
 type taskClassification struct {
@@ -98,6 +126,9 @@ type taskClassification struct {
 	Expression         string
 	TargetApp          string
 	TargetSite         string
+	SiteName           string
+	SiteCategory       string
+	SiteHints          string
 	ProfileName        string
 	SearchQuery        string
 	ClickTarget        string
@@ -374,22 +405,24 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 		}
 	}
 
-	// 2c. Explicit service-qualified browser media commands override generic media routing (e.g. "Play Breaking Bad on Netflix").
+	// 2c. Explicit service-qualified browser media commands override generic media routing (e.g. "Play Breaking Bad on Netflix", "Play live cricket on JioHotstar").
 	if em := explicitBrowserMediaPattern.FindStringSubmatch(trimmed); len(em) == 3 {
 		query := strings.TrimSpace(em[1])
 		service := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(em[2]))), " ")
-		if siteURL := knownSiteURLs[service]; siteURL != "" && query != "" && !containsCredentialKeyword(query) {
+		if site, ok := lookupSite(service); ok && (site.MediaStreaming || site.ID == "wikipedia") && query != "" && !containsCredentialKeyword(query) {
 			lowerVerb := strings.ToLower(trimmed)
 			wantsPlay := strings.HasPrefix(lowerVerb, "play ") || strings.HasPrefix(lowerVerb, "watch ") || strings.HasPrefix(lowerVerb, "continue ") || strings.Contains(lowerVerb, "please play ") || strings.Contains(lowerVerb, "please watch ")
-			return taskClassification{
+			tc := taskClassification{
 				Kind:               taskKindComplexBrowser,
 				Deadline:           visualDeadline,
-				TargetSite:         siteURL,
+				TargetSite:         site.URL,
 				SearchQuery:        query,
 				WantsPlay:          wantsPlay,
 				WantsShowPage:      wantsPlay,
 				CompletionCriteria: "Verify the requested browser media workflow completed.",
 			}
+			applySiteMetadata(&tc, site)
+			return tc
 		}
 	}
 
@@ -477,14 +510,26 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 	}
 
 	// 4. Complex browser / web-app workflow (dedicated EXPaiBr browser-native executor).
-	if complexBrowserPattern.MatchString(trimmed) {
+	matchedSite, hasMatchedSite := matchSiteInText(trimmed)
+	if complexBrowserPattern.MatchString(trimmed) || (hasMatchedSite && isComplexSiteObjective(trimmed, matchedSite)) {
 		lower := strings.ToLower(trimmed)
 		site := ""
+		var resolvedSite siteEntry
+		hasResolvedSite := false
 		for name, url := range knownSiteURLs {
 			if strings.Contains(lower, name) {
 				site = url
+				if s, ok := lookupSiteByURL(url); ok {
+					resolvedSite = s
+					hasResolvedSite = true
+				}
 				break
 			}
+		}
+		if site == "" && hasMatchedSite {
+			site = matchedSite.URL
+			resolvedSite = matchedSite
+			hasResolvedSite = true
 		}
 		profile := ""
 		if pm := profileSelectPattern.FindStringSubmatch(trimmed); len(pm) == 2 {
@@ -506,7 +551,7 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 				clickTarget = cand
 			}
 		}
-		return taskClassification{
+		tc := taskClassification{
 			Kind:               taskKindComplexBrowser,
 			Deadline:           visualDeadline,
 			TargetSite:         site,
@@ -519,6 +564,10 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 			TargetSection:      targetSection,
 			CompletionCriteria: "Verify the requested browser page transition or target action completed.",
 		}
+		if hasResolvedSite {
+			applySiteMetadata(&tc, resolvedSite)
+		}
+		return tc
 	}
 
 	// 5. Unfamiliar website or conversational browser follow-up (unified browser agent, no hardcoded site list needed).

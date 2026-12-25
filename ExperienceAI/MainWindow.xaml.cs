@@ -29,6 +29,7 @@ public partial class MainWindow : Window
     private readonly VisualDesktopController _desktop;
     private ForegroundDiagnostics? _diagnostics;
     private string? _activeTask;
+    private string? _activeBrowserTaskId;
     private CancellationTokenSource? _session;
     private TaskCompletionSource<bool>? _pendingApproval;
     private bool _allowClose;
@@ -113,6 +114,8 @@ public partial class MainWindow : Window
             _dispatcher,
             LogActivity,
             LogCommandActivity);
+        _connection.AppTaskUpdated += update => Dispatcher.BeginInvoke(() => HandleAppTaskUpdate(update));
+        _connection.AppTaskReplied += reply => Dispatcher.BeginInvoke(() => HandleAppTaskReply(reply));
         _taskBorder.Failed += () => LogActivity("Windows could not display the task border.");
         _visualGate.EnabledChanged += enabled => Dispatcher.BeginInvoke(() =>
         {
@@ -334,6 +337,13 @@ public partial class MainWindow : Window
         RouteSummary.Text = summary;
         StopButton.IsEnabled = _visualGate.IsEnabled || state is ConnectionState.Connecting or ConnectionState.Connected;
         var connected = state == ConnectionState.Connected;
+        InAppTaskInput.IsEnabled = connected;
+        RunInAppTaskButton.IsEnabled = connected;
+        if (state == ConnectionState.Disconnected)
+        {
+            _activeBrowserTaskId = null;
+            CancelInAppTaskButton.Visibility = Visibility.Collapsed;
+        }
         RouteLine.StrokeDashArray = connected ? null : new DoubleCollection { 3, 3 };
         AgentNode.Fill = (MediaBrush)FindResource(connected ? "OnlineBrush" : "MapIdleNode");
         UpdateMapMotion();
@@ -400,6 +410,12 @@ public partial class MainWindow : Window
     private void EmergencyStop()
     {
         BrowserCompanion.Stop();
+        if (_activeBrowserTaskId is { } activeBrowserId && _connection.IsConnected)
+        {
+            _ = _connection.SendAppTaskAsync(Guid.NewGuid().ToString("N"), "cancel", taskId: activeBrowserId);
+            _activeBrowserTaskId = null;
+            CancelInAppTaskButton.Visibility = Visibility.Collapsed;
+        }
         _diagnostics?.Reset();
         var wasEnabled = _visualGate.IsEnabled;
         _visualGate.EmergencyStop();
@@ -541,6 +557,131 @@ public partial class MainWindow : Window
         _pendingApproval = null;
         UpdateTaskBorder();
         completion?.TrySetResult(approved);
+    }
+
+    private void InAppTaskInput_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
+    {
+        InAppTaskPlaceholder.Visibility = string.IsNullOrEmpty(InAppTaskInput.Text)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void InAppTaskInput_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == System.Windows.Input.Key.Enter)
+        {
+            e.Handled = true;
+            _ = SubmitInAppTaskAsync();
+        }
+    }
+
+    private async void RunInAppTask_Click(object sender, RoutedEventArgs e) => await SubmitInAppTaskAsync();
+
+    private async Task SubmitInAppTaskAsync()
+    {
+        var text = InAppTaskInput.Text.Trim();
+        if (string.IsNullOrEmpty(text) || !_connection.IsConnected) return;
+        InAppTaskInput.Clear();
+        RunInAppTaskButton.IsEnabled = false;
+        try
+        {
+            var sent = await _connection.SendAppTaskAsync(Guid.NewGuid().ToString("N"), "run", message: text);
+            if (!sent)
+                LogActivity("Could not send command — connection is not active.");
+            else
+                PrependActivity(DateTimeOffset.Now, "In-app task: " + text,
+                    new ActivityEntry(DateTimeOffset.Now.ToString("HH:mm:ss"), "In-app: " + text, "RUN", true, "Sent to ExperienceAI bridge."));
+        }
+        finally
+        {
+            RunInAppTaskButton.IsEnabled = _state == ConnectionState.Connected;
+        }
+    }
+
+    private async void CancelInAppTask_Click(object sender, RoutedEventArgs e)
+    {
+        var taskId = _activeBrowserTaskId;
+        BrowserCompanion.Stop();
+        CancelInAppTaskButton.IsEnabled = false;
+        try
+        {
+            if (!string.IsNullOrEmpty(taskId) && _connection.IsConnected)
+                await _connection.SendAppTaskAsync(Guid.NewGuid().ToString("N"), "cancel", taskId: taskId);
+        }
+        finally
+        {
+            CancelInAppTaskButton.IsEnabled = true;
+        }
+    }
+
+    private void HandleAppTaskReply(AppTaskReply reply)
+    {
+        var now = DateTimeOffset.Now;
+        var time = now.ToString("HH:mm:ss");
+        if (reply.Queued && !string.IsNullOrEmpty(reply.TaskId))
+        {
+            _activeBrowserTaskId = reply.TaskId;
+            CancelInAppTaskButton.Visibility = Visibility.Visible;
+            TaskStateText.Text = reply.Backend == "expaibr_dom" ? "Browser Agent" : "Visual Autopilot";
+            TaskProgressText.Text = reply.Reply ?? "Running…";
+            return;
+        }
+        var label = reply.Ok ? "PASS" : "FAILED";
+        var summary = reply.Ok ? (reply.Reply ?? "Done.") : (reply.Error ?? "Command failed.");
+        var details = $"Backend: {reply.Backend ?? "bridge"} · {reply.ElapsedMs} ms\n{summary}";
+        PrependActivity(now, $"In-app [{label}]: {summary}", new ActivityEntry(time, summary, label, reply.Ok, details));
+        if (_activeTask is null && _activeBrowserTaskId is null)
+        {
+            TaskStateText.Text = reply.Ok ? "Completed" : "Failed";
+            TaskObjectiveText.Text = summary;
+            TaskProgressText.Text = $"{reply.Backend ?? "bridge"} · {reply.ElapsedMs} ms";
+        }
+    }
+
+    private void HandleAppTaskUpdate(AppTaskUpdate update)
+    {
+        var now = DateTimeOffset.Now;
+        var time = now.ToString("HH:mm:ss");
+        var isRunning = update.Phase is "queued" or "running" or "waiting" or "paused";
+        if (isRunning)
+        {
+            _activeBrowserTaskId = update.TaskId;
+            CancelInAppTaskButton.Visibility = Visibility.Visible;
+            if (_activeTask is null)
+            {
+                TaskStateText.Text = "Browser Agent";
+                if (!string.IsNullOrEmpty(update.Objective))
+                {
+                    TaskObjectiveText.Text = update.Objective;
+                    TaskObjectiveText.ToolTip = update.Objective;
+                }
+                TaskProgressText.Text = update.Progress ?? update.Phase;
+                _actionHud.UpdateStatus(new NativeActionStatus(true, "Browser Agent", update.Progress ?? update.Objective ?? "Working…", update.TaskId));
+                _taskBorder.Show(TaskBorder.Mode.Orchestrating);
+            }
+            return;
+        }
+
+        if (_activeBrowserTaskId == update.TaskId)
+        {
+            _activeBrowserTaskId = null;
+            CancelInAppTaskButton.Visibility = Visibility.Collapsed;
+        }
+        var passed = update.Phase == "completed";
+        var label = passed ? "PASS" : update.Phase.ToUpperInvariant().Replace('_', ' ');
+        if (label.Length > 12) label = label[..12];
+        var summary = !string.IsNullOrEmpty(update.Result) ? update.Result : (update.Progress ?? update.Objective ?? update.Phase);
+        var details = $"Task ID: {update.TaskId}\nBackend: {update.Backend ?? "expaibr_dom"}\nStatus: {update.Phase}\nObjective: {update.Objective}\nResult: {summary}";
+        PrependActivity(now, $"Browser task [{update.Phase}]: {summary}", new ActivityEntry(time, update.Objective ?? summary, label, passed, details));
+        if (_activeTask is null)
+        {
+            TaskStateText.Text = passed ? "Completed" : "Stopped (" + update.Phase.Replace('_', ' ') + ")";
+            TaskObjectiveText.Text = update.Objective ?? "No objective is running.";
+            TaskProgressText.Text = summary;
+            _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty));
+            _borderHoldTimer.Stop();
+            _borderHoldTimer.Start();
+        }
     }
 
     private void Window_Closing(object? sender, CancelEventArgs e)

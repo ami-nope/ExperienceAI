@@ -42,6 +42,10 @@ var nativeSnapActiveIntent = regexp.MustCompile(`(?i)^snap\s+(?:(?:the\s+)?windo
 var nativeSwitchTabIntent = regexp.MustCompile(`(?i)^switch\s+to\s+tab\s+([1-9])$`)
 var nativeRoutineIntent = regexp.MustCompile(`(?i)^(?:run|start)\s+routine\s+([A-Za-z0-9 _-]{1,64})$`)
 var nativeDriveSpaceIntent = regexp.MustCompile(`(?i)^(?:(?:check\s+|show\s+|get\s+)?free\s+space\s+on\s+(?:the\s+)?[a-z](?:\s*:)?(?:\s+drive)?|[a-z](?:\s*:)?\s+drive\s+(?:free\s+)?space)$`)
+var nativeSiteSearchIntent = regexp.MustCompile(`(?i)^search\s+([A-Za-z0-9.+()/: -]{2,48}?)\s+for\s+(.+)$`)
+var nativeSiteSearchOnIntent = regexp.MustCompile(`(?i)^(?:search|find)\s+(?:for\s+)?(.+?)\s+on\s+([A-Za-z0-9.+()/: -]{2,48})$`)
+var nativeSiteGoToIntent = regexp.MustCompile(`(?i)^(?:go\s+to|visit|check|show\s+my|open\s+my)\s+([A-Za-z0-9.+()/: -]{2,64})$`)
+var nativeMultiStepConnector = regexp.MustCompile(`(?i)\b(?:and|then|after\s+that|open\s+the|click|select|pick|choose|play|watch|compare|read\s+the|find\s+the|section|glossary|profile)\b`)
 var nativeBluetoothDisconnectIntent = regexp.MustCompile(`(?i)^disconnect\s+(?:bluetooth\s+)?(?:my\s+|the\s+)?(.+?)(?:\s+from\s+bluetooth)?$`)
 var nativeBluetoothDeviceStatusIntent = regexp.MustCompile(`(?i)^(?:is\s+(?:my\s+|the\s+)?(.+?)\s+connected(?:\s+(?:to|on)\s+bluetooth)?|check\s+bluetooth\s+(?:for\s+|status\s+of\s+)?(.+))$`)
 
@@ -70,6 +74,7 @@ var nonAppTargets = map[string]bool{
 	"music": true, "song": true, "track": true, "media": true,
 	"app": true, "application": true, "browser": true,
 	"it": true, "that": true, "this": true, "everything": true,
+	"entry without a hostname": true,
 }
 
 func clearNativeIntentCache() {
@@ -95,6 +100,15 @@ func shouldCacheIntent(call geminiFunctionCall) bool {
 	switch call.Name {
 	case "type_text", "search_web", "spotify_search", "open_url":
 		return false
+	case "browser_dom_action":
+		var op, rawURL string
+		if raw, ok := call.Args["operation"]; ok {
+			_ = json.Unmarshal(raw, &op)
+		}
+		if raw, ok := call.Args["url"]; ok {
+			_ = json.Unmarshal(raw, &rawURL)
+		}
+		return op == "navigate" && !strings.Contains(rawURL, "?") && !strings.Contains(rawURL, "#search")
 	case "spotify_play":
 		_, hasQuery := call.Args["query"]
 		return !hasQuery
@@ -232,7 +246,7 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 		return nativeCall("keyboard_shortcut", map[string]any{"shortcut": lower}), true
 	case "select all":
 		return nativeCall("keyboard_shortcut", map[string]any{"shortcut": "select_all"}), true
-	case "new tab", "open new tab", "open a new tab":
+	case "new tab", "open new tab", "open a new tab", "chrome new tab", "open chrome new tab":
 		return nativeCall("browser_action", map[string]any{"operation": "new_tab"}), true
 	case "close tab", "close this tab", "close current tab":
 		return nativeCall("browser_action", map[string]any{"operation": "close_tab"}), true
@@ -411,6 +425,40 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 			}), true
 		}
 	}
+	if !nativeMultiStepConnector.MatchString(text) {
+		if matches := nativeSiteSearchIntent.FindStringSubmatch(text); len(matches) == 3 {
+			siteName := strings.TrimSpace(matches[1])
+			query := strings.TrimSpace(matches[2])
+			if site, ok := lookupSite(siteName); ok && site.LegacyOpenWebsite != "google" && site.LegacyOpenWebsite != "youtube" {
+				if searchURL, ok := buildSiteSearchURL(site, query); ok {
+					return nativeCall("browser_dom_action", map[string]any{"operation": "navigate", "url": searchURL}), true
+				}
+			}
+		}
+		if matches := nativeSiteSearchOnIntent.FindStringSubmatch(text); len(matches) == 3 {
+			query := strings.TrimSpace(matches[1])
+			siteName := strings.TrimSpace(matches[2])
+			if site, ok := lookupSite(siteName); ok && site.LegacyOpenWebsite != "google" && site.LegacyOpenWebsite != "youtube" {
+				if searchURL, ok := buildSiteSearchURL(site, query); ok {
+					return nativeCall("browser_dom_action", map[string]any{"operation": "navigate", "url": searchURL}), true
+				}
+			}
+		}
+	}
+	if matches := nativeSiteGoToIntent.FindStringSubmatch(text); len(matches) == 2 && !nativeMultiStepConnector.MatchString(text) {
+		rawTarget := strings.TrimSpace(matches[1])
+		if _, _, subURL, ok := lookupSiteSubroute(rawTarget); ok {
+			return nativeCall("browser_dom_action", map[string]any{"operation": "navigate", "url": subURL}), true
+		}
+		if strings.HasPrefix(lower, "go to ") || strings.HasPrefix(lower, "visit ") {
+			if site, ok := lookupSite(rawTarget); ok {
+				if site.LegacyOpenWebsite != "" {
+					return nativeCall("open_website", map[string]any{"target": site.LegacyOpenWebsite, "browser": "default"}), true
+				}
+				return nativeCall("browser_dom_action", map[string]any{"operation": "navigate", "url": site.URL}), true
+			}
+		}
+	}
 	if matches := nativeWindowOpIntent.FindStringSubmatch(text); len(matches) == 3 {
 		op := strings.ToLower(strings.TrimSpace(matches[1]))
 		rawTarget := strings.TrimSpace(matches[2])
@@ -430,8 +478,20 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 	if matches := nativeLaunchIntent.FindStringSubmatch(text); len(matches) == 2 {
 		rawTarget := strings.TrimSpace(matches[1])
 		target := strings.ToLower(rawTarget)
+		if target == "entry without a hostname" {
+			return geminiFunctionCall{}, false
+		}
 		if app, exists := nativeApplicationPhrases[target]; exists {
 			return nativeCall("launch_application", map[string]any{"app": app}), true
+		}
+		if _, _, subURL, ok := lookupSiteSubroute(rawTarget); ok {
+			return nativeCall("browser_dom_action", map[string]any{"operation": "navigate", "url": subURL}), true
+		}
+		if site, ok := lookupSite(rawTarget); ok {
+			if site.LegacyOpenWebsite != "" {
+				return nativeCall("open_website", map[string]any{"target": site.LegacyOpenWebsite, "browser": "default"}), true
+			}
+			return nativeCall("browser_dom_action", map[string]any{"operation": "navigate", "url": site.URL}), true
 		}
 		switch target {
 		case "google", "youtube", "twitch", "chatgpt":

@@ -258,6 +258,7 @@ type command struct {
 
 type commandReply struct {
 	BrowserEvent       *browserEvent   `json:"expaibr,omitempty"`
+	AppTask            *appTaskRequest `json:"app_task,omitempty"`
 	ID                 string          `json:"id"`
 	OK                 bool            `json:"ok"`
 	Message            string          `json:"message"`
@@ -389,6 +390,12 @@ func configuredBridge(cfg config, logger *jsonLineLogger) *bridge {
 	}
 	b.costLedger = newCostLedger(cfg.dataDir, cfg.visualAI)
 	b.workflows = newWorkflowStore(cfg.dataDir)
+	if cfg.dataDir != "" {
+		_ = loadSiteRegistryOverrides(cfg.dataDir + "/sites.json")
+	}
+	if customPath := envOrDefault("EXPERIENCE_SITES_PATH", ""); customPath != "" {
+		_ = loadSiteRegistryOverrides(customPath)
+	}
 	b.dashboardEnabled = cfg.dashboard.enabled
 	b.dashboardToken = cfg.dashboard.token
 	b.siriEnabled = cfg.siriEnabled
@@ -733,6 +740,10 @@ func (b *bridge) readMessages(session *deviceSession) {
 		}
 		if reply.BrowserEvent != nil {
 			b.handleBrowser(session, *reply.BrowserEvent)
+			continue
+		}
+		if reply.AppTask != nil {
+			go b.handleAppTask(session, *reply.AppTask)
 			continue
 		}
 		session.pendingMu.Lock()

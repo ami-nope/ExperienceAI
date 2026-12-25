@@ -1,0 +1,215 @@
+package main
+
+import (
+	"context"
+	"strings"
+	"time"
+)
+
+type appTaskRequest struct {
+	RequestID string `json:"request_id"`
+	Action    string `json:"action"` // "run" | "cancel"
+	Message   string `json:"message,omitempty"`
+	TaskID    string `json:"task_id,omitempty"`
+}
+
+type appTaskReply struct {
+	RequestID string `json:"request_id"`
+	OK        bool   `json:"ok"`
+	Queued    bool   `json:"queued,omitempty"`
+	TaskID    string `json:"task_id,omitempty"`
+	Backend   string `json:"backend,omitempty"`
+	Reply     string `json:"reply"`
+	Error     string `json:"error,omitempty"`
+	ElapsedMS int64  `json:"elapsed_ms,omitempty"`
+}
+
+type appTaskUpdate struct {
+	TaskID    string `json:"task_id"`
+	Phase     string `json:"phase"` // "queued" | "running" | "completed" | "partially_completed" | "failed" | "cancelled" | "timed_out"
+	Objective string `json:"objective,omitempty"`
+	Progress  string `json:"progress,omitempty"`
+	Result    string `json:"result,omitempty"`
+	Backend   string `json:"backend,omitempty"`
+}
+
+func (b *bridge) sendAppTaskEnvelope(session *deviceSession, payload any) {
+	if session == nil {
+		return
+	}
+	select {
+	case <-session.done:
+		return
+	default:
+	}
+	session.writeMu.Lock()
+	defer session.writeMu.Unlock()
+	_ = session.connection.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	_ = session.connection.WriteJSON(payload)
+	_ = session.connection.SetWriteDeadline(time.Time{})
+}
+
+func (b *bridge) notifyBrowserTask(deviceID, taskID, phase, objective, progress, result string) {
+	// Skip in mock/unit tests that inject visualExecutor directly.
+	if b.visualExecutor != nil || deviceID == "" || taskID == "" {
+		return
+	}
+	b.sessionsM.RLock()
+	session := b.sessions[deviceID]
+	b.sessionsM.RUnlock()
+	if session == nil {
+		return
+	}
+	b.sendAppTaskEnvelope(session, map[string]any{
+		"app_task_update": appTaskUpdate{
+			TaskID:    taskID,
+			Phase:     phase,
+			Objective: truncateUTF8(objective, 240),
+			Progress:  truncateUTF8(progress, 240),
+			Result:    truncateUTF8(result, 800),
+			Backend:   "expaibr_dom",
+		},
+	})
+}
+
+func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
+	started := time.Now()
+	reqID := strings.TrimSpace(req.RequestID)
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = "run"
+	}
+
+	reply := func(r appTaskReply) {
+		r.RequestID = reqID
+		if r.ElapsedMS == 0 {
+			r.ElapsedMS = time.Since(started).Milliseconds()
+		}
+		b.sendAppTaskEnvelope(session, map[string]any{"app_task_reply": r})
+	}
+
+	if action == "cancel" {
+		taskID := strings.TrimSpace(req.TaskID)
+		if taskID == "" {
+			reply(appTaskReply{OK: false, Error: "task_id is required to cancel"})
+			return
+		}
+		task, err := b.visualTasks.getAny(taskID)
+		if err != nil {
+			reply(appTaskReply{OK: false, TaskID: taskID, Error: "task not found"})
+			return
+		}
+		if task.deviceID != session.deviceID {
+			reply(appTaskReply{OK: false, TaskID: taskID, Error: "task belongs to a different device"})
+			return
+		}
+		cancelled := task.requestCancel(time.Now())
+		if cancelled && task.snapshot().TaskKind != string(taskKindComplexBrowser) {
+			go b.notifyVisualTaskCancel(task)
+		}
+		b.notifyBrowserTask(session.deviceID, taskID, "cancelled", task.snapshot().Objective, "Cancelled from ExperienceAI.", "")
+		reply(appTaskReply{OK: cancelled, TaskID: taskID, Reply: "Cancellation requested."})
+		return
+	}
+
+	if action != "run" {
+		reply(appTaskReply{OK: false, Error: "unsupported app_task action"})
+		return
+	}
+
+	message := strings.TrimSpace(req.Message)
+	if message == "" || len(message) > maxVisualObjectiveBytes {
+		reply(appTaskReply{OK: false, Error: "message must contain 1-4096 bytes"})
+		return
+	}
+
+	classified := classifyTaskWithContext(message, b.visualAICfg, b.getBrowserServiceContext(session.deviceID))
+
+	// Fast path: single deterministic native commands, routines, and calculator (0 AI calls).
+	if classified.HasNativeCall && (classified.Kind == taskKindNativeCommand || classified.Kind == taskKindNativeRoutine || classified.Kind == taskKindCalculator) {
+		cmd, _, err := commandForFunction(classified.NativeCall)
+		if err != nil {
+			reply(appTaskReply{OK: false, Backend: "native", Error: err.Error()})
+			return
+		}
+		if !validCommand(cmd) {
+			reply(appTaskReply{OK: false, Backend: "native", Error: "command is not allowlisted"})
+			return
+		}
+		deadline := classified.Deadline
+		if deadline <= 0 {
+			deadline = nativeCommandDeadline
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), deadline)
+		res, _, execErr := b.sendCommand(ctx, session.deviceID, cmd, deadline)
+		cancel()
+		if execErr != nil {
+			reply(appTaskReply{OK: false, Backend: "native", Error: execErr.Error()})
+			return
+		}
+		if !res.OK {
+			reply(appTaskReply{OK: false, Backend: "native", Error: firstNonEmpty(res.Message, res.ErrorCode)})
+			return
+		}
+		reply(appTaskReply{OK: true, Backend: "native", Reply: firstNonEmpty(res.Message, "Done.")})
+		return
+	}
+
+	// Complex browser or visual task: execute asynchronously inside ExperienceAI and stream live updates.
+	if classified.Kind == taskKindComplexBrowser || classified.Kind == taskKindVisualAutopilot {
+		callerID := callerFingerprint(b.token)
+		key := "app-" + fingerprintChatRequest(reqID+"|"+message, session.deviceID, "in-app")
+		task, created, err := b.visualTasks.create(callerID, session.deviceID, key, message, time.Now())
+		if err != nil {
+			reply(appTaskReply{OK: false, Error: "unable to reserve task: " + err.Error()})
+			return
+		}
+		taskID := task.snapshot().TaskID
+		if classified.Kind == taskKindComplexBrowser {
+			task.setTaskKind(string(taskKindComplexBrowser), time.Now())
+			task.setBackend("expaibr_dom", "in_app_complex_browser", time.Now())
+		}
+		if created {
+			if err := b.visualTasks.enqueue(task, b.runVisualTask); err != nil {
+				b.visualTasks.discard(task)
+				reply(appTaskReply{OK: false, Error: "task queue is full"})
+				return
+			}
+		}
+		backend := "visual_autopilot"
+		ack := "Running visual task in ExperienceAI."
+		if classified.Kind == taskKindComplexBrowser {
+			backend = "expaibr_dom"
+			ack = "Running browser task in ExperienceAI."
+			if classified.SiteName != "" {
+				ack = "Running " + classified.SiteName + " task in ExperienceAI."
+			}
+		}
+		b.notifyBrowserTask(session.deviceID, taskID, "queued", message, ack, "")
+		reply(appTaskReply{OK: true, Queued: true, TaskID: taskID, Backend: backend, Reply: ack})
+		return
+	}
+
+	// Ordinary Gemini reasoning (tool-free concise response).
+	if b.ai == nil || strings.TrimSpace(b.ai.apiKey) == "" {
+		reply(appTaskReply{OK: false, Backend: "gemini", Error: "AI provider is not configured on the server; direct site/native commands still work."})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), geminiTaskDeadline)
+	defer cancel()
+	res, _, err := b.ai.generateToolFree(ctx, b.ai.model, []geminiContent{textContent("user", message)},
+		"Answer concisely in plain text. No markdown fences.", 400, 0)
+	if err != nil {
+		reply(appTaskReply{OK: false, Backend: "gemini", Error: err.Error()})
+		return
+	}
+	text := ""
+	if len(res.Candidates) > 0 {
+		text = strings.TrimSpace(visibleText(res.Candidates[0].Content))
+	}
+	if text == "" {
+		reply(appTaskReply{OK: false, Backend: "gemini", Error: "empty response from AI provider"})
+		return
+	}
+	reply(appTaskReply{OK: true, Backend: "gemini", Reply: truncateUTF8(text, 1200)})
+}
