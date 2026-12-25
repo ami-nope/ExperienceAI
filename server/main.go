@@ -1029,7 +1029,7 @@ func validCommand(requested command) bool {
 		case "press_allowed_key":
 			return oneOf(requested.Key, "Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Space", "PageDown", "PageUp", "Home", "End")
 		case "wait_for_condition":
-			return oneOf(requested.Condition, "", "settled", "url_changed", "text_appears", "control_appears", "dialog_closed")
+			return oneOf(requested.Condition, "", "settled", "url_changed", "text_appears", "control_appears", "dialog_closed","media_ready")
 		case "play_media":
 			label := strings.TrimSpace(firstNonEmpty(requested.Target, requested.ElementName))
 			return label == "" || (len(label) <= 160 && !containsCredentialKeyword(label))

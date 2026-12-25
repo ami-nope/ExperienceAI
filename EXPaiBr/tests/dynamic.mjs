@@ -248,6 +248,58 @@ try{
  assert.equal(media.observed.playback.advancing,true)
  assert.equal(await page.locator('h1').innerText(),'Breaking Bad')
  assert.equal(await page.locator('input').inputValue(),'breakin bad')
+ // Same search route, delayed details layer, autoplaying preview, misleading
+ // controls outside the dialog, and no literal Play button for the episode.
+ for(const label of ['Next Episode','Resume','Watch Now','Wrong title','Preview only']){
+  await page.goto('https://www.netflix.com/')
+  await page.evaluate(label=>{
+   window.events=[]
+   window.openShow=(ev,title)=>{
+    ev.preventDefault()
+    window.events.push('details')
+    const decoy=document.createElement('button')
+    decoy.textContent='Play'
+    decoy.onclick=()=>window.events.push('wrong')
+    document.querySelector('main').append(decoy)
+    const dialog=document.createElement('div')
+    dialog.setAttribute('role','dialog')
+    dialog.setAttribute('aria-modal','true')
+    dialog.style.cssText='position:fixed;inset:30px;background:black;z-index:10'
+    dialog.innerHTML='<h2></h2><button>Play Trailer</button><video muted loop width="140"></video>'
+    dialog.querySelector('h2').textContent=label==='Wrong title'?'Another series':title
+    dialog.querySelector('button').onclick=()=>window.events.push('trailer')
+    document.body.append(dialog)
+    const trailer=dialog.querySelector('video')
+    trailer.muted=true;trailer.src=window.testClip;trailer.play()
+    setTimeout(()=>{
+     const primary=document.createElement('button')
+     primary.textContent=['Wrong title','Preview only'].includes(label)?'Next Episode':label
+     primary.onclick=()=>{
+      window.events.push(label)
+      if(label==='Preview only'){
+       const replacement=trailer.cloneNode()
+       trailer.replaceWith(replacement)
+       replacement.muted=true;replacement.play()
+       return
+      }
+      dialog.remove()
+      history.pushState({},'','/watch/1')
+      setTimeout(()=>startVideo(true),120)
+     }
+     dialog.append(primary)
+    },350)
+   }
+  },label)
+  const blocked=['Wrong title','Preview only'].includes(label)
+  const task=await run('select AMIYA profile and search for Breaking Bad and play in 2x',blocked?'Partially completed':'Completed')
+  assert.deepEqual(await page.evaluate(()=>window.events),label==='Wrong title'?['details']:['details',label])
+  assert.equal(task.usage.length,0)
+  if(!blocked){
+   assert.equal(task.observed.playback.playbackRate,2)
+   assert.equal(task.observed.playback.advancing,true)
+   assert.match(page.url(),/\/watch\/1$/)
+  }
+ }
  console.log('DYNAMIC PASS',ctx.browser()?.version())
 }finally{
  await ctx.close()

@@ -119,6 +119,7 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 		verified("select_profile", "profile_active", "Verified profile selection")
 	}
 	title := c.SearchQuery
+	var detailsTitle string
 	if title != "" {
 		if containsCredentialKeyword(title) {
 			return "", errors.New("Sensitive search blocked.")
@@ -190,8 +191,17 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 				if err != nil {
 					return "", err
 				}
-				if !onTitle() && (d.PageURL == "" || d.PageURL == before || isSearchResultsPage(d)) {
-					return "", errors.New("The requested title did not open.")
+				if (d.World != nil && d.World.Dialogs > 0) || (!onTitle() && (d.PageURL == "" || d.PageURL == before || isSearchResultsPage(d))) {
+					// A details dialog may keep the search path and document title.
+					// Inspect it without repeating the card click or accepting a background player.
+					details, readErr := call(command{Operation: "wait_for_condition", Condition: "media_ready", Target: title, TimeoutMs: 4200}, "none")
+					if readErr != nil {
+						return "", readErr
+					}
+					if details.OutcomeSummary != "Playback available for "+title || tab != w.TabID || profile != w.ActiveProfile {
+						return "", errors.New("Could not verify a playback control for the selected title.")
+					}
+					detailsTitle = title
 				}
 				setMilestone(cp, "match_identified", "verified", title)
 				verified("click_element", "destination_opened", "Opened "+title)
@@ -201,7 +211,7 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 	var playback *browserPlayback
 	advancing := func(p *browserPlayback) bool { return p != nil && p.Playing && p.Advancing && !p.Paused }
 	if c.WantsPlay {
-		d, err := call(command{Operation: "play_media", Target: "Play"}, "none")
+		d, err := call(command{Operation: "play_media", Target: "Play", Query: detailsTitle}, "none")
 		if err != nil {
 			return "", err
 		}

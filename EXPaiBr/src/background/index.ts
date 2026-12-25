@@ -353,8 +353,13 @@ async function execute(a:Step,signal:AbortSignal){
    nav=await click(next[0],fresh.observationId)
   }
   await boundary(signal)
-  if(site(nav.evidence.url)!==site(evidence.url)||nav.evidence.url===evidence.url&&!nav.evidence.controls.some(c=>c.kind==='play'))
-   throw new BrowserActionError('action_verification_failed','No title page or playback control appeared.')
+  if(site(nav.evidence.url)!==site(evidence.url))throw new BrowserActionError('permission_denied','Title opened on another origin.')
+  if(nav.evidence.url===evidence.url||nav.evidence.dialogs||/\/(search|results)\b/i.test(new URL(nav.evidence.url).pathname)){
+   phase('Recovering')
+   nav.evidence=await observe({op:'wait_condition',condition:'media_ready',target:target.name,timeoutMs:4200},signal)
+   const next=s.steps[s.index+1]
+   if(next?.op==='play_media')next.detailsTitle=target.name
+  }
   s.observed=nav.evidence;s.title=nav.evidence.title;s.result='Opened '+target.name
   return
  }
@@ -568,6 +573,17 @@ async function execute(a:Step,signal:AbortSignal){
   }
   return
  }
+ if(a.op==='play_media'){
+  await boundary(signal);phase('Executing')
+  const nav=await dispatchNavigationSafe(p,a,run,signal,undefined,isAutopilot(),++generation)
+  await boundary(signal)
+  if(site(nav.evidence.url)!==site(t.url))throw new BrowserActionError('permission_denied','Player opened on another origin.')
+  // Full document navigation closes the old channel. Verify the new player
+  // without reissuing the action that opened it.
+  const ev=nav.evidence.playback?nav.evidence:await observe({op:'check_playback'},signal)
+  if(!ev.playback?.playing||!ev.playback.advancing)throw new BrowserActionError('action_verification_failed','Player opened but playback is not advancing.')
+  s.observed=ev;s.title=ev.title;s.result=ev.outcomeSummary||ev.text;return
+ }
  if(a.op==='scroll')phase('Executing')
  const evidence=await observe(a,signal)
  evidence.tabId=tab
@@ -586,7 +602,7 @@ function remotePlan(m:Request):Step[]{
   case 'find_elements':return [{op:'controls'}]
   case 'inspect_element':return [{op:'inspect',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{}),...(m.group?{group:m.group}:{})}]
   case 'wait_transition':return [{op:'status'}]
-  case 'wait_for_condition':return [{op:'wait_condition',condition:(m.condition||'settled') as 'settled'|'url_changed'|'text_appears'|'control_appears'|'dialog_closed',...(m.target?{target:m.target}:{}),...(m.timeoutMs?{timeoutMs:m.timeoutMs}:{})}]
+  case 'wait_for_condition':return [{op:'wait_condition',condition:(m.condition||'settled') as 'settled'|'url_changed'|'text_appears'|'control_appears'|'dialog_closed'|'media_ready',...(m.target?{target:m.target}:{}),...(m.timeoutMs?{timeoutMs:m.timeoutMs}:{})}]
   case 'read_content':
   case 'read_visible_text':return [{op:'read',...(m.offset!=null?{offset:m.offset}:{}),...(m.limit!=null?{limit:Math.min(4000,Math.max(100,m.limit))}:{})}]
   case 'read_article':return [{op:'article'}]
@@ -610,7 +626,7 @@ function remotePlan(m:Request):Step[]{
   case 'press_allowed_key':return [{op:'press_key',key:(m.key||'Enter') as 'Enter'|'Escape'|'Tab'|'ArrowDown'|'ArrowUp'|'ArrowLeft'|'ArrowRight'|'Space'|'PageDown'|'PageUp'|'Home'|'End'}]
   case 'select_profile':return [{op:'select_profile',target:m.target||''}]
   case 'check_playback':return [{op:'check_playback'}]
-  case 'play_media':return [{op:'play_media',...(m.target?{target:m.target}:{})}]
+  case 'play_media':return [{op:'play_media',...(m.target?{target:m.target}:{}),...(m.query?{detailsTitle:m.query}:{})}]
   case 'set_playback_rate':return [{op:'set_playback_rate',rate:Number(m.rate)}]
   case 'capture_tab':return [{op:'capture_tab'}]
   case 'search':return [{op:'search',value:m.query||''}]

@@ -9,7 +9,7 @@ import (
 
 func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 	const objective = "open netflix and select any profile and search for breakin bad and play in 2x"
-	for _, scenario := range []string{"success", "wrong rate", "no result", "paused", "wrong query", "already active", "stale", "denied", "replaced", "changed link", "stale twice", "unknown"} {
+	for _, scenario := range []string{"success", "wrong rate", "no result", "paused", "wrong query", "already active", "stale", "denied", "replaced", "changed link", "stale twice", "unknown", "details", "wrong dialog"} {
 		t.Run(scenario, func(t *testing.T) {
 			b := newBridge(testToken, testAPIToken, nil)
 			c := classifyTask(objective, b.visualAICfg)
@@ -27,6 +27,17 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 				case "observe", "wait_for_condition":
 					if len(calls) > 2 {
 						d.PageURL = "https://www.netflix.com/search"
+						if cmd.Condition == "media_ready" {
+							if !validCommand(cmd) || cmd.Target != "Breaking Bad" || clicks != 1 {
+								t.Fatal(cmd)
+							}
+							d.ObservationID = "dialog"
+							d.OutcomeSummary = "Playback available for Breaking Bad"
+							if scenario == "wrong dialog" {
+								d.OutcomeSummary = "Playback available for another title"
+							}
+							break
+						}
 						if clicks > 0 {
 							d.ObservationID = "refreshed"
 							d.ObservedQuery = "breakin bad"
@@ -89,7 +100,14 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 					}
 					d.PageURL = "https://www.netflix.com/title/1"
 					d.PageTitle = "Breaking Bad"
+					if scenario == "details" || scenario == "wrong dialog" {
+						d.PageURL = "https://www.netflix.com/search"
+						d.PageTitle = "Netflix"
+					}
 				case "play_media", "set_playback_rate":
+					if scenario == "wrong dialog" || scenario == "details" && cmd.Operation == "play_media" && cmd.Query != "Breaking Bad" {
+						t.Fatal(cmd)
+					}
 					if scenario == "denied" || scenario == "wrong query" || scenario == "no result" || scenario == "stale" {
 						t.Fatal("played without matching title")
 					}
@@ -113,8 +131,11 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 			task, _, _ := b.visualTasks.create("owner", testDeviceID, "media", objective, time.Now())
 			b.runVisualTask(task)
 			st := task.snapshot()
-			success := scenario == "success" || scenario == "already active" || scenario == "replaced"
+			success := scenario == "success" || scenario == "already active" || scenario == "replaced" || scenario == "details"
 			maxCalls := 7
+			if scenario == "details" {
+				maxCalls = 8
+			}
 			if scenario == "replaced" {
 				maxCalls = 9
 			}

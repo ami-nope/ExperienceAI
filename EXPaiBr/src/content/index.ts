@@ -137,7 +137,7 @@ function controlKind(e:HTMLElement):ControlKind|undefined{
  const n=name(e).toLowerCase()
  const uia=(e.getAttribute('data-uia')||'').toLowerCase()
  if(uia.includes('profile')||/\bprofile\b/.test(n)||e.closest('.profile-link,.profile-icon,.profiles-gate-container .profile,[data-profile-name]'))return 'profile'
- if(/^(play|resume|watch|watch now)$/.test(n)||/\bplay[-_ ]?(?:button|btn)\b/.test(uia))return 'play'
+ if(/^(play|resume|watch|watch now|next episode|play next episode|continue watching)$/.test(n)||/\bplay[-_ ]?(?:button|btn)\b/.test(uia))return 'play'
  return undefined
 }
 const localFilterRe=/\b(filter|find\s+a\s+repositor|find\s+in|your\s+repositor|filter\s+by|narrow|quick\s+filter)\b/i
@@ -932,8 +932,48 @@ function extractSection(target:string){
  return parts.filter(Boolean).join('\n')
 }
 
+// A search page can have a playing trailer, a hidden carousel and the
+// requested details dialog at once. Only the top layer owns its actions.
+const detailSelector='dialog[open],[role=dialog],[aria-modal=true],[data-uia*="preview-modal" i],.previewModal--container,[data-media-details]'
+const previewSelector='[data-preview],[data-uia*="trailer" i],[aria-label*="trailer" i],[data-uia*="preview-player" i]'
+function detailLayer(){
+ const modal=activeModalRoot()
+ if(modal instanceof HTMLElement)return modal
+ return Array.from(document.querySelectorAll<HTMLElement>(detailSelector)).filter(visible).at(-1)
+}
+function matchesDetails(root:HTMLElement,title:string){
+ const labels=[root.getAttribute('aria-label'),root.getAttribute('data-title')]
+ for(const id of (root.getAttribute('aria-labelledby')||'').split(/\s+/))if(id)labels.push(document.getElementById(id)?.textContent||'')
+ for(const el of Array.from(root.querySelectorAll<HTMLElement>('h1,h2,[role=heading],img[alt],[data-title],[class*="title-logo" i]')).slice(0,25)){
+  if(!visible(el)||el.closest('button,[role=listitem],[role=gridcell]'))continue
+  if(el.closest('a')&&!el.matches('img[class*="titleTreatment" i],img[class*="title-logo" i]'))continue
+  labels.push(el.getAttribute('alt'),el.getAttribute('data-title'),el.getAttribute('aria-label'),el.innerText)
+ }
+ return labels.some(label=>label&&titleScore(title,label)>0)
+}
+function playbackOption(title?:string){
+ const layer=detailLayer()
+ if(title&&(!layer||!matchesDetails(layer,title)))return
+ const root=layer||document
+ const options:Array<{el:HTMLElement,label:string,rank:number}>=[]
+ for(const el of Array.from(root.querySelectorAll<HTMLElement>('button,a[href],[role=button],[role=link]')).slice(0,180)){
+  if(!visible(el)||el.matches(':disabled,[aria-disabled=true]')||el.closest('form,[inert],'+previewSelector)||isOccluded(el))continue
+  if(el instanceof HTMLAnchorElement&&(site(el.href)!==location.origin||el.hasAttribute('download')||el.target&&el.target!=='_self'))continue
+  const labels=[name(el),clean(el.innerText||'',80),el.title,humanizeHint(el.dataset.uia)]
+  if(labels.some(l=>danger.test(l)||sensitive.test(l)||/\b(trailer|preview|teaser|rent|buy|shuffle|restart|from beginning)\b/i.test(l)))continue
+  const label=labels.find(l=>/^(?:resume(?: playing| watching)?|continue (?:watching|playing)|next episode|play next episode|play(?: episode| now)?|watch(?: now)?)$/i.test(l.trim()))
+  if(!label)continue
+  // Prefer continuing a series over restarting or choosing an arbitrary episode.
+  const rank=/^(resume|continue)/i.test(label)?0:/next episode/i.test(label)?1:2
+  options.push({el,label,rank})
+ }
+ options.sort((a,b)=>a.rank-b.rank)
+ if(options.length&&options[0].rank!==options[1]?.rank)return options[0]
+}
+
 function readBestMedia():HTMLMediaElement|undefined{
- const media=queryAllDeep<HTMLMediaElement>('video,audio',20).filter(visible)
+ const layer=detailLayer()
+ const media=queryAllDeep<HTMLMediaElement>('video,audio',20).filter(e=>visible(e)&&!e.closest(previewSelector)&&(!layer||layer.contains(e)))
  const playing=media.find(m=>!m.paused&&!m.ended&&m.readyState>=2)
  if(playing)return playing
  const video=media.find(m=>m.tagName==='VIDEO')
@@ -1078,6 +1118,8 @@ async function run(m:any,signal:AbortSignal){
    await wait(()=>read('body',4000).toLowerCase().includes(targetStr),signal,wMs,'page_loading','Expected text did not appear before timeout.')
   }else if(a.condition==='control_appears'){
    await wait(()=>candidates().some(e=>name(e).toLowerCase().includes(targetStr)||titleScore(targetStr,name(e))>0),signal,wMs,'dom_element_not_found','Target control "'+targetStr+'" did not appear before timeout.')
+  }else if(a.condition==='media_ready'){
+   await wait(()=>!!a.target&&!!playbackOption(a.target),signal,wMs,'dom_element_not_found','Could not match a playback action to the requested title. Open the title details or select an episode.')
   }else if(a.condition==='dialog_closed'){
    await wait(()=>queryAllDeep('dialog:modal,[aria-modal="true"],[role=dialog]',20).filter(visible).length<beforeDlg,signal,wMs,'page_loading','Dialog did not close before timeout.')
   }
@@ -1156,7 +1198,7 @@ async function run(m:any,signal:AbortSignal){
   let playback:PlaybackState|undefined
   let alreadyCompleted=false
   let inspected:Record<string,unknown>|undefined
-  let outcomeSummary:string|undefined
+  let outcomeSummary:string|undefined=a.op==='wait_condition'&&a.condition==='media_ready'?'Playback available for '+a.target:undefined
   let el=target as HTMLElement
   if(a.op==='search'&&!el){
    // MutationObserver-driven search discovery: wait for either an editable search input
@@ -1340,34 +1382,33 @@ async function run(m:any,signal:AbortSignal){
   }else if(a.op==='check_playback'){
    playback=await verifyPlayback(signal,600)
   }else if(a.op==='play_media'){
+   const title=a.detailsTitle
+   // Re-resolve after hydration. Authorization and content may have changed
+   // since the details panel was observed.
+   await wait(()=>!!playbackOption(title)||!title&&!detailLayer()&&!!readBestMedia(),signal,3500,'dom_element_not_found','No unambiguous playback control is available. Check the title or select an episode.')
+   valid()
+   const option=playbackOption(title)
    const current=readBestMedia()
-   const existing=current&&!current.paused?await verifyPlayback(signal,450):mediaSnapshot(current)
-   if(existing.playing){
-    playback=existing
-    alreadyCompleted=true
-   }else{
-    const media=readBestMedia()
-    if(media&&media.paused){
-     void media.play().catch(()=>{})
-    }
-    const desired='target'in a&&a.target?a.target.toLowerCase():''
-    const playBtn=candidates().find(c=>{
-     const r=role(c),n=name(c).toLowerCase()
-     if(!/button|link/.test(r))return false
-     if(desired)return n===desired||desired==='play'&&/^(resume|watch now|play episode|continue playing)$/.test(n)
-     return /^(play|resume|watch|watch now)$/.test(n)||/\b(play|resume)\b/.test(n)
-    })
-    if(playBtn&&(!media||media.paused)){
-     playBtn.click()
-    }
-    playback=await verifyPlayback(signal,1800)
-    if(!playback.playing){
-     const reason=playback.srcPresent
-      ?`Media element is present (paused=${playback.paused}, readyState=${playback.readyState}, currentTime=${playback.currentTime}), but playback is not advancing.`
-      :'No actively playing video was detected after Play (may require sign-in, DRM interaction, or autoplay approval).'
-     throw new BrowserActionError('action_verification_failed',reason)
-    }
-   }
+   const panel=detailLayer()
+   const previousSource=current?.currentSrc
+   if(option&&(panel||!current||current.paused)){
+    const button=option.el
+    if(!button.isConnected||isRegionBusy(button))throw new BrowserActionError('stale_observation','Playback control changed. Check the player.')
+    button.click()
+    outcomeSummary='Activated '+option.label
+    // A refreshed preview in an open details panel is not an episode.
+    await wait(()=>{
+     const player=readBestMedia()
+     return !!player&&(!panel||(!detailLayer()&&(player!==current||player.currentSrc!==previousSource)))
+    },signal,5500,'action_verification_failed','Playback control activated, but no episode player appeared. Check the tab for a prompt.')
+   }else if(current&&!panel&&!title){
+    if(current.paused)void current.play().catch(()=>{})
+    else alreadyCompleted=true
+   }else throw new BrowserActionError('dom_element_not_found','Playback context changed. Check the active title.')
+   valid()
+   playback=await verifyPlayback(signal,3500)
+   if(!playback.playing)throw new BrowserActionError('action_verification_failed','Playback did not advance. Check the player for a required user gesture.')
+   outcomeSummary=(outcomeSummary||'Player ready')+' - playback advancing'
   }
   const acted=performance.now()
   if(post){
