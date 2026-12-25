@@ -104,6 +104,27 @@ const server=createServer((req,res)=>{
    </body>`)
   return
  }
+ if(u.pathname==='/netflix-search'){
+  res.writeHead(200,htmlHeaders)
+  res.end(`<!doctype html><meta charset="utf-8"><title>Search - Netflix</title>
+   <body>
+    <header>
+     <nav aria-label="Primary">
+      <button data-uia="account-menu-button" aria-label="AMIYA Profile">Profiles</button>
+     </nav>
+    </header>
+    <main>
+     <div class="title-card" data-uia="title-card-0">
+      <a role="link" tabindex="0" class="slider-refocus">
+       <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="Breaking Bad">
+       <div class="fallback-text">Breaking Bad</div>
+      </a>
+     </div>
+     <video id="player" width="320" height="180" muted src="about:blank"></video>
+    </main>
+   </body>`)
+  return
+ }
  res.writeHead(404,htmlHeaders);res.end('<title>404</title>Not found')
 })
 
@@ -193,7 +214,24 @@ try{
  assert.equal(readRes2.data.contentOffset,200)
  assert.ok(readRes2.data.text.length>0,'expected second chunk content')
 
- console.log('context_engine_regression: PASS (search cleaning, URL normalization, detail extraction, no-fabrication, alerts, chunked read)')
+ // 5. Netflix-style SPA card discovery, compact eN refs, corner profile demotion, and 2x playback speed
+ await page.goto(baseUrl+'/netflix-search',{waitUntil:'load'})
+ await delay(100)
+ const nfObs=await sendDom({op:'observe'})
+ assert.ok(!nfObs.error,'netflix observe failed: '+nfObs.error)
+ const ctrls=nfObs.data.controls
+ assert.ok(ctrls.length>=2,'expected >=2 controls on netflix fixture')
+ assert.ok(ctrls.every(c=>/^e\d+$/.test(c.id)),'expected compact eN refs instead of UUIDs, got '+JSON.stringify(ctrls.map(c=>c.id)))
+ const bbIdx=ctrls.findIndex(c=>c.name==='Breaking Bad')
+ const profIdx=ctrls.findIndex(c=>/profile/i.test(c.name))
+ assert.ok(bbIdx>=0,'expected Breaking Bad SPA card discovered via fallback-text/img alt')
+ assert.ok(profIdx<0||bbIdx<profIdx,'Breaking Bad card must rank ahead of corner Profile button! got bb='+bbIdx+' prof='+profIdx)
+
+ const rateRes=await sendDom({op:'set_playback_rate',rate:2})
+ assert.ok(!rateRes.error,'set_playback_rate failed: '+rateRes.error)
+ assert.equal(rateRes.data.playback?.playbackRate,2,'expected playback.playbackRate===2')
+
+ console.log('context_engine_regression: PASS (search cleaning, URL normalization, detail extraction, no-fabrication, alerts, chunked read, compact eN refs, Netflix SPA card ranking, 2x playback speed)')
 }finally{
  await ctx.close()
  server.close()

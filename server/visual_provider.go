@@ -216,15 +216,21 @@ func loadVisualAIConfig(aiTimeout time.Duration) (visualAIConfig, error) {
 			*dest = v
 		}
 	}
-	for key, dest := range map[string]*bool{"VISUAL_LUNA_ENABLED": &cfg.lunaEnabled, "VISUAL_DECISIONS_ENABLED": &cfg.decisionsEnabled, "VISUAL_TERRA_ESCALATION": &cfg.escalationEnabled} {
+	for key, dest := range map[string]*bool{"VISUAL_LUNA_ENABLED": &cfg.lunaEnabled, "VISUAL_TERRA_ESCALATION": &cfg.escalationEnabled} {
 		if *dest, err = envBool(key, false); err != nil {
 			return cfg, err
 		}
 	}
+	// Automatically enable Luna Decisions whenever Luna is enabled unless explicitly disabled.
+	if strings.TrimSpace(os.Getenv("VISUAL_DECISIONS_ENABLED")) == "" {
+		cfg.decisionsEnabled = cfg.lunaEnabled
+	} else if cfg.decisionsEnabled, err = envBool("VISUAL_DECISIONS_ENABLED", false); err != nil {
+		return cfg, err
+	}
 	if cfg.observationFPS, err = envBoundedInt("VISUAL_OBSERVATION_FPS", 1, 1, 5); err != nil {
 		return cfg, err
 	}
-	if cfg.decisionThreshold, err = envBoundedFloat("VISUAL_DECISION_THRESHOLD", .85, .5, 1); err != nil {
+	if cfg.decisionThreshold, err = envBoundedFloat("VISUAL_DECISION_THRESHOLD", .78, .5, 1); err != nil {
 		return cfg, err
 	}
 	for key, dest := range map[string]*float64{"VISUAL_USD_INR": &cfg.usdINR, "VISUAL_LUNA_INPUT_INR_PER_1M": &cfg.lunaInput, "VISUAL_LUNA_CACHED_INR_PER_1M": &cfg.lunaCached, "VISUAL_LUNA_OUTPUT_INR_PER_1M": &cfg.lunaOutput} {

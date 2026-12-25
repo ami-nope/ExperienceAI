@@ -32,7 +32,8 @@ internal sealed record BrowserPlaybackInfo(
     double CurrentTime,
     double Duration,
     bool Advancing,
-    bool SrcPresent);
+    bool SrcPresent,
+    double? PlaybackRate = null);
 
 internal sealed record BrowserFrameInfo(
     string CaptureID,
@@ -100,7 +101,7 @@ internal sealed class Win32BrowserAutomationBackend(
     NativeWindowManager windowManager,
     NativeApplicationCapability apps) : IBrowserAutomationBackend
 {
-    private static readonly string[] SupportedBrowsers = ["chrome", "edge", "brave", "firefox"];
+    private static readonly string[] SupportedBrowsers = ["chrome", "edge", "brave", "vivaldi", "opera", "chromium", "arc", "firefox"];
     private static readonly string[] CredentialKeywords =
         ["password", "passcode", "cookie", "secret", "token", "otp", "2fa", "cvv", "credit card", "api key"];
 

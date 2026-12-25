@@ -246,9 +246,10 @@ type command struct {
 	Direction     string `json:"direction,omitempty"`
 	Shortcut            string `json:"shortcut,omitempty"`
 	Refresh             bool   `json:"refresh,omitempty"`
-	Limit               int    `json:"limit,omitempty"`
-	Offset              int    `json:"offset,omitempty"`
-	Group               string `json:"group,omitempty"`
+	Limit               int     `json:"limit,omitempty"`
+	Offset              int     `json:"offset,omitempty"`
+	Rate                float64 `json:"rate,omitempty"`
+	Group               string  `json:"group,omitempty"`
 	Condition           string `json:"condition,omitempty"`
 	TimeoutMs           int    `json:"timeout_ms,omitempty"`
 	AllowLegacyFallback bool   `json:"allow_legacy_fallback,omitempty"`
@@ -990,13 +991,16 @@ func validCommand(requested command) bool {
 			"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text",
 			"read_article", "read_title", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab",
 			"scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links",
-			"check_playback", "play_media", "capture_tab",
+			"check_playback", "play_media", "set_playback_rate", "capture_tab",
 			"observe", "find_controls", "inspect_element", "read_content", "read_section",
 			"hover_element", "expand_element", "focus_element", "press_allowed_key", "wait_for_condition",
 			"extract_structured", "scroll_to", "read_tab", "close_tab") {
 			return false
 		}
-		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox") {
+		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "vivaldi", "opera", "chromium", "arc", "firefox") {
+			return false
+		}
+		if requested.Rate < 0 || requested.Rate > 4 {
 			return false
 		}
 		if requested.Limit < 0 || requested.Limit > 4000 {

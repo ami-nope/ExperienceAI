@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -543,5 +546,290 @@ func TestBenchmarkContextEngineBeforeAfter(t *testing.T) {
 	}
 	if new3TurnEst >= legacy6TurnEst {
 		t.Fatalf("expected new 3-turn est (%d) lower than legacy 6-turn est (%d)", new3TurnEst, legacy6TurnEst)
+	}
+}
+
+func TestClassifierParsesPlaybackRateAndStripsFromQuery(t *testing.T) {
+	c := classifyTask("Open Netflix, select my AMIYA profile, search for Breaking Bad and then play it in 2x", defaultVisualAIConfig())
+	if c.ProfileName != "AMIYA" {
+		t.Fatalf("expected ProfileName=AMIYA, got %q", c.ProfileName)
+	}
+	if !strings.EqualFold(c.SearchQuery, "Breaking Bad") {
+		t.Fatalf("expected SearchQuery='Breaking Bad', got %q", c.SearchQuery)
+	}
+	if !c.WantsPlay || !c.WantsShowPage {
+		t.Fatalf("expected WantsPlay=true and WantsShowPage=true, got play=%t show=%t", c.WantsPlay, c.WantsShowPage)
+	}
+	if c.PlaybackRate != 2.0 {
+		t.Fatalf("expected PlaybackRate=2.0, got %v", c.PlaybackRate)
+	}
+}
+
+func TestNetflixProfileSearchClickBreakingBadPlay2xWithDecisions(t *testing.T) {
+	var decisionCalls atomic.Int32
+	var responsesCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/decisions":
+			decisionCalls.Add(1)
+			var q decisionRequest
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			// Corner profile button MUST NOT even be offered as a candidate after profile selection.
+			for k, v := range q.Questions["next"].Criteria {
+				if strings.Contains(strings.ToLower(v), "profile") || strings.Contains(strings.ToLower(v), "amiya") {
+					t.Errorf("corner profile control leaked into Decisions candidates: %s=%q", k, v)
+				}
+			}
+			// Pick e2 ("Breaking Bad").
+			choice := "e2"
+			probs := map[string]float64{}
+			for k := range q.Questions["next"].Criteria {
+				probs[k] = 0.01
+			}
+			if _, ok := q.Questions["next"].Criteria[choice]; !ok {
+				for k := range q.Questions["next"].Criteria {
+					if strings.Contains(strings.ToLower(q.Questions["next"].Criteria[k]), "breaking bad") {
+						choice = k
+						break
+					}
+				}
+			}
+			probs[choice] = 0.96
+			// Normalize sum ~1.0
+			rem := 1.0 - 0.96
+			n := len(probs) - 1
+			for k := range probs {
+				if k != choice && n > 0 {
+					probs[k] = rem / float64(n)
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"next": map[string]any{"type": "choice", "choice": choice, "confidence": 0.96, "probabilities": probs},
+				},
+				"usage": map[string]any{"input_tokens": 115, "output_tokens": 0, "cost": 0.00001},
+			})
+		case "/responses":
+			responsesCalls.Add(1)
+			http.Error(w, "should not need /responses for Netflix milestone flow", 500)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := defaultVisualAIConfig()
+	cfg.provider = "openai_compatible"
+	cfg.baseURL = srv.URL
+	cfg.apiKey = "test-key"
+	cfg.lunaEnabled = true
+	cfg.decisionsEnabled = true
+	cfg.decisionThreshold = 0.78
+	cfg.browserAgentV2Enabled = true
+
+	var clickedID, clickedName string
+	var setRate float64
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = cfg
+	b.aiConfig = aiConfig{maxVisualRequests: 25, maxVisualInputTokens: 40000, maxVisualTotalTokens: 50000, maxVisualCalls: 40}
+	b.visualTasks = newVisualTaskManager(4, 16, time.Minute, time.Minute)
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustJSON(t, browserReplyData{
+				Tabs: []struct {
+					ID     int    `json:"id"`
+					Title  string `json:"title"`
+					Origin string `json:"origin"`
+					Active bool   `json:"active"`
+				}{{ID: 1, Title: "Netflix", Origin: "https://www.netflix.com", Active: true}},
+			})}, true, nil
+		case "observe":
+			return commandReply{OK: true, Data: mustJSON(t, browserReplyData{
+				TabID: 1, DocumentID: "nf-doc-1", ObservationID: "obs-1",
+				PageURL: "https://www.netflix.com/browse", PageTitle: "Netflix",
+				Elements: []browserElementData{
+					{Name: "AMIYA - Account & Profiles", Role: "button", AutomationID: "e1", Kind: "profile", Region: "chrome", Enabled: true},
+				},
+			})}, true, nil
+		case "select_profile":
+			return commandReply{OK: true, Data: mustJSON(t, browserReplyData{
+				TabID: 1, DocumentID: "nf-doc-2", ObservationID: "obs-2",
+				PageURL: "https://www.netflix.com/browse", PageTitle: "Home - Netflix", ActiveProfile: "AMIYA",
+			})}, true, nil
+		case "search":
+			return commandReply{OK: true, Data: mustJSON(t, browserReplyData{
+				TabID: 1, DocumentID: "nf-doc-3", ObservationID: "obs-3",
+				PageURL: "https://www.netflix.com/search?q=Breaking+Bad", PageTitle: "Search - Netflix",
+				ObservedQuery: "Breaking Bad", ActiveProfile: "AMIYA",
+				Elements: []browserElementData{
+					{Name: "AMIYA - Profiles", Role: "button", AutomationID: "e1", Kind: "profile", Region: "chrome", Enabled: true},
+					{Name: "Breaking Bad", Role: "link", AutomationID: "e2", Region: "main", Enabled: true},
+					{Name: "El Camino: A Breaking Bad Movie", Role: "link", AutomationID: "e3", Region: "main", Enabled: true},
+				},
+			})}, true, nil
+		case "click_element":
+			clickedID = cmd.ElementID
+			clickedName = cmd.Target
+			return commandReply{OK: true, Data: mustJSON(t, browserReplyData{
+				TabID: 1, DocumentID: "nf-doc-4", ObservationID: "obs-4",
+				PageURL: "https://www.netflix.com/title/70143836", PageTitle: "Breaking Bad - Netflix", ActiveProfile: "AMIYA",
+			})}, true, nil
+		case "play_media":
+			return commandReply{OK: true, Data: mustJSON(t, browserReplyData{
+				TabID: 1, DocumentID: "nf-doc-4", ObservationID: "obs-5",
+				PageURL: "https://www.netflix.com/watch/70196252", PageTitle: "Breaking Bad - Netflix",
+				Playback: &browserPlayback{Playing: true, Paused: false, ReadyState: 4, CurrentTime: 1.2, Advancing: true, SrcPresent: true, PlaybackRate: 1.0},
+			})}, true, nil
+		case "set_playback_rate":
+			setRate = cmd.Rate
+			return commandReply{OK: true, Data: mustJSON(t, browserReplyData{
+				TabID: 1, DocumentID: "nf-doc-4", ObservationID: "obs-6",
+				PageURL: "https://www.netflix.com/watch/70196252", PageTitle: "Breaking Bad - Netflix",
+				Playback: &browserPlayback{Playing: true, Paused: false, ReadyState: 4, CurrentTime: 2.0, Advancing: true, SrcPresent: true, PlaybackRate: cmd.Rate},
+			})}, true, nil
+		default:
+			return commandReply{OK: true}, true, nil
+		}
+	}
+
+	obj := "Open Netflix, select my AMIYA profile, search for Breaking Bad and then play it in 2x"
+	task, _, err := b.visualTasks.create("owner", testDeviceID, "nf-1", obj, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := classifyTask(obj, cfg)
+	b.runUnifiedBrowserAgent(context.Background(), task, c)
+	st := task.snapshot()
+	if st.Status != "completed" {
+		t.Fatalf("expected completed, got %+v", st)
+	}
+	if decisionCalls.Load() != 1 {
+		t.Fatalf("expected Luna Decisions called once, got %d", decisionCalls.Load())
+	}
+	if responsesCalls.Load() != 0 {
+		t.Fatalf("expected 0 heavy /responses calls, got %d", responsesCalls.Load())
+	}
+	if clickedID != "e2" || clickedName != "Breaking Bad" {
+		t.Fatalf("expected click on e2 ('Breaking Bad'), got id=%q name=%q", clickedID, clickedName)
+	}
+	if setRate != 2.0 {
+		t.Fatalf("expected playback rate set to 2.0, got %v", setRate)
+	}
+	if st.TokenUsage.TotalTokens > 500 {
+		t.Fatalf("expected ultra-low token usage (<500), got %d", st.TokenUsage.TotalTokens)
+	}
+}
+
+func TestUnifiedAgentUsesLunaDecisionsOnUnfamiliarSite(t *testing.T) {
+	var decisionCalls atomic.Int32
+	var responsesCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/decisions" {
+			decisionCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if decisionCalls.Load() == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"answers": map[string]any{
+						"next": map[string]any{
+							"type": "choice", "choice": "e2", "confidence": 0.94,
+							"probabilities": map[string]float64{"e1": 0.02, "e2": 0.94, "e3": 0.02, "use_planner": 0.01, "finish": 0.01},
+						},
+					},
+					"usage": map[string]any{"input_tokens": 95, "output_tokens": 0, "cost": 0.00001},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"next": map[string]any{
+						"type": "choice", "choice": "finish", "confidence": 0.93,
+						"probabilities": map[string]float64{"e1": 0.03, "e2": 0.02, "use_planner": 0.02, "finish": 0.93},
+					},
+				},
+				"usage": map[string]any{"input_tokens": 80, "output_tokens": 0, "cost": 0.00001},
+			})
+			return
+		}
+		responsesCalls.Add(1)
+		http.Error(w, "unexpected /responses call", 500)
+	}))
+	defer srv.Close()
+
+	cfg := defaultVisualAIConfig()
+	cfg.provider = "openai_compatible"
+	cfg.baseURL = srv.URL
+	cfg.apiKey = "test-key"
+	cfg.lunaEnabled = true
+	cfg.decisionsEnabled = true
+	cfg.decisionThreshold = 0.78
+	cfg.browserAgentV2Enabled = true
+
+	var clickedID string
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = cfg
+	b.aiConfig = aiConfig{maxVisualRequests: 25, maxVisualInputTokens: 40000, maxVisualTotalTokens: 50000, maxVisualCalls: 40}
+	b.visualTasks = newVisualTaskManager(4, 16, time.Minute, time.Minute)
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "observe":
+			return commandReply{OK: true, Data: mustJSON(t, browserReplyData{
+				TabID: 1, DocumentID: "u-1", ObservationID: "obs-u1",
+				PageURL: "https://example-app.local/hub", PageTitle: "Workspace Hub",
+				Elements: []browserElementData{
+					{Name: "Profile Settings", Role: "button", AutomationID: "e1", Region: "chrome", Enabled: true},
+					{Name: "Analytics Dashboard", Role: "link", AutomationID: "e2", Region: "main", Enabled: true},
+					{Name: "Billing History", Role: "link", AutomationID: "e3", Region: "main", Enabled: true},
+				},
+			})}, true, nil
+		case "click_element":
+			clickedID = cmd.ElementID
+			return commandReply{OK: true, Data: mustJSON(t, browserReplyData{
+				TabID: 1, DocumentID: "u-2", ObservationID: "obs-u2",
+				PageURL: "https://example-app.local/analytics", PageTitle: "Analytics Dashboard",
+				VisibleText: "Active users: 1,240",
+				Elements: []browserElementData{
+					{Name: "Profile Settings", Role: "button", AutomationID: "e1", Region: "chrome", Enabled: true},
+					{Name: "Export CSV", Role: "button", AutomationID: "e2", Region: "main", Enabled: true},
+				},
+			})}, true, nil
+		default:
+			return commandReply{OK: true}, true, nil
+		}
+	}
+
+	task, _, err := b.visualTasks.create("owner", testDeviceID, "u-task", "Open the Analytics Dashboard", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.runUnifiedBrowserAgent(context.Background(), task, taskClassification{Kind: taskKindComplexBrowser})
+	st := task.snapshot()
+	if st.Status != "completed" || clickedID != "e2" || decisionCalls.Load() < 1 || responsesCalls.Load() != 0 {
+		t.Fatalf("expected unfamiliar site handled by Decisions API only: status=%s clicked=%q decisions=%d responses=%d",
+			st.Status, clickedID, decisionCalls.Load(), responsesCalls.Load())
+	}
+}
+
+func TestTokenBudgetOptimizationMetrics(t *testing.T) {
+	toolBytes, _ := json.Marshal(browserNextActionResponsesTool())
+	toolToks := (len(toolBytes) + 3) / 4
+	sysToks := estimateTextTokens(browserAgentSystemPrompt())
+	b := visualTokenBudget{maxInputTokens: 40000, maxTotalTokens: 50000, maxRequests: 25}
+	routineOut := plannerOutputAllowance(&b, 600, false, false)
+	researchOut := plannerOutputAllowance(&b, 600, true, false)
+	t.Logf("TOKEN METRICS: tool_schema=%d tok (was 618), system_prompt=%d tok, routine_out_cap=%d (was 1200), research_out_cap=%d",
+		toolToks, sysToks, routineOut, researchOut)
+	if toolToks >= 500 {
+		t.Fatalf("expected compact tool schema <500 tokens, got %d", toolToks)
+	}
+	if routineOut > 512 {
+		t.Fatalf("expected routine output cap <=512 tokens, got %d", routineOut)
+	}
+	if researchOut > 768 {
+		t.Fatalf("expected research output cap <=768 tokens, got %d", researchOut)
 	}
 }

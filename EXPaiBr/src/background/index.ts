@@ -562,6 +562,7 @@ function remotePlan(m:Request):Step[]{
   case 'select_profile':return [{op:'select_profile',target:m.target||''}]
   case 'check_playback':return [{op:'check_playback'}]
   case 'play_media':return [{op:'play_media',...(m.target?{target:m.target}:{})}]
+  case 'set_playback_rate':return [{op:'set_playback_rate',rate:Math.max(0.25,Math.min(4,Number(m.rate??(m.value?m.value/100:1))))}]
   case 'capture_tab':return [{op:'capture_tab'}]
   case 'search':return [{op:'search',value:m.query||''}]
   case 'navigate':return [{op:'navigate',url:m.url||''}]

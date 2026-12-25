@@ -83,6 +83,7 @@ type browserTaskTelemetry struct {
 	BrowserOperations              int     `json:"browser_operations,omitempty"`
 	RequirementsCompleted          int     `json:"requirements_completed,omitempty"`
 	RequirementsTotal              int     `json:"requirements_total,omitempty"`
+	DecisionRequests               int     `json:"decision_requests,omitempty"`
 	InferenceRequests              int     `json:"inference_requests"`
 	TotalTokens                    int     `json:"total_tokens"`
 	EstimatedCostINR               float64 `json:"estimated_cost_inr"`
@@ -377,7 +378,7 @@ func selectBrowserReasoningAndProvider(turn int, world *browserWorldState, c tas
 		effort = "medium"
 		reason = "research_synthesis"
 	}
-	if world.Memory.ConsecutiveNoProgress >= 1 || world.Memory.ConsecutiveDuplicateObserves >= 1 {
+	if world.Memory.ConsecutiveNoProgress >= 2 || world.Memory.CurrentApproach >= 2 {
 		effort = "medium"
 		reason = "no_progress_escalation"
 	}

@@ -11,13 +11,14 @@ import (
 )
 
 type browserPlayback struct {
-	Playing     bool    `json:"playing"`
-	Paused      bool    `json:"paused"`
-	ReadyState  int     `json:"readyState"`
-	CurrentTime float64 `json:"currentTime"`
-	Duration    float64 `json:"duration"`
-	Advancing   bool    `json:"advancing"`
-	SrcPresent  bool    `json:"srcPresent"`
+	Playing      bool    `json:"playing"`
+	Paused       bool    `json:"paused"`
+	ReadyState   int     `json:"readyState"`
+	CurrentTime  float64 `json:"currentTime"`
+	Duration     float64 `json:"duration"`
+	Advancing    bool    `json:"advancing"`
+	SrcPresent   bool    `json:"srcPresent"`
+	PlaybackRate float64 `json:"playbackRate,omitempty"`
 }
 
 type browserFrameData struct {

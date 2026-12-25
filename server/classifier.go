@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -134,10 +135,37 @@ type taskClassification struct {
 	ClickTarget        string
 	WantsPlay          bool
 	WantsShowPage      bool
+	PlaybackRate       float64
 	WantsGlossary      bool
 	TargetSection      string
 	CompletionCriteria string
 	ExecutionMode      string
+}
+
+var (
+	playbackRateNumRe    = regexp.MustCompile(`(?i)\b(?:in|at|with|to)?\s*(\d+(?:\.\d{1,2})?)\s*x\s*(?:speed|playback)?\b`)
+	playbackRateWordRe   = regexp.MustCompile(`(?i)\b(double|half|normal|regular)\s+speed\b`)
+	playbackRateTailRe   = regexp.MustCompile(`(?i)\s*(?:,\s*|\s+)(?:and\s+)?(?:then\s+)?(?:play(?:\s+it)?|watch(?:\s+it)?|at|in|on)\s+\d+(?:\.\d{1,2})?\s*x(?:\s+speed)?\s*$|\s*(?:in|at)\s+\d+(?:\.\d{1,2})?\s*x(?:\s+speed)?\s*$`)
+)
+
+func extractPlaybackRate(objective string) float64 {
+	if m := playbackRateNumRe.FindStringSubmatch(objective); len(m) == 2 {
+		var rate float64
+		if _, err := fmt.Sscanf(m[1], "%f", &rate); err == nil && rate >= 0.25 && rate <= 4.0 {
+			return rate
+		}
+	}
+	if m := playbackRateWordRe.FindStringSubmatch(objective); len(m) == 2 {
+		switch strings.ToLower(m[1]) {
+		case "double":
+			return 2.0
+		case "half":
+			return 0.5
+		case "normal", "regular":
+			return 1.0
+		}
+	}
+	return 0
 }
 
 func extractSearchQuery(objective string) string {
@@ -150,6 +178,7 @@ func extractSearchQuery(objective string) string {
 	}
 	q := strings.TrimSpace(sm[1])
 	q = searchTailPattern.ReplaceAllString(q, "")
+	q = playbackRateTailRe.ReplaceAllString(q, "")
 	q = strings.TrimSpace(strings.TrimRight(q, ",;:.!?\"'"))
 	if len(q) < 2 || len(q) > 80 {
 		return ""
@@ -419,6 +448,7 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 				SearchQuery:        query,
 				WantsPlay:          wantsPlay,
 				WantsShowPage:      wantsPlay,
+				PlaybackRate:       extractPlaybackRate(trimmed),
 				CompletionCriteria: "Verify the requested browser media workflow completed.",
 			}
 			applySiteMetadata(&tc, site)
@@ -530,7 +560,8 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 		}
 		searchQuery := extractSearchQuery(trimmed)
 		wantsPlay := browserPlayPattern.MatchString(trimmed)
-		wantsShow := browserShowPattern.MatchString(trimmed)
+		wantsShow := browserShowPattern.MatchString(trimmed) || wantsPlay
+		playbackRate := extractPlaybackRate(trimmed)
 		targetSection := extractTargetSection(trimmed)
 		wantsGlossary := strings.EqualFold(targetSection, "glossary")
 		clickTarget := ""
@@ -549,6 +580,7 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 			ClickTarget:        clickTarget,
 			WantsPlay:          wantsPlay,
 			WantsShowPage:      wantsShow,
+			PlaybackRate:       playbackRate,
 			WantsGlossary:      wantsGlossary,
 			TargetSection:      targetSection,
 			CompletionCriteria: "Verify the requested browser page transition or target action completed.",

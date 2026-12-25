@@ -2,7 +2,7 @@ import {clean,danger,sensitive,site,step,BrowserActionError,type Evidence,type C
 import {glow} from '../animations/overlay'
 const world=globalThis as typeof globalThis & {expInstalled?:boolean}
 const privateZone='[hidden],[inert],[aria-hidden=true],textarea,[contenteditable],input:not([type=search]):not([type=text]):not([type=button]):not([type=submit]),[autocomplete^=cc-],[autocomplete*=password],form:has(input[type=password],input[autocomplete^=cc-])'
-const selector='a[href],button,input,select,summary,video,audio,[role=button],[role=tab],[role=link],[role=searchbox],[role=combobox],[role=textbox],[role=menuitem],[role=option],[aria-expanded],[aria-haspopup],[tabindex="0"],[data-uia]'
+const selector='a[href],a:not([href]),button,input,select,summary,video,audio,[role=button],[role=tab],[role=link],[role=searchbox],[role=combobox],[role=textbox],[role=menuitem],[role=option],[role=gridcell] a,[aria-expanded],[aria-haspopup],[tabindex="0"],[data-uia],[data-uia*="card" i],[data-uia*="title" i],[data-testid*="card" i],[data-testid*="title" i],[class*="title-card" i],[class*="slider-refocus" i]'
 const searchTriggerRe=/\bsearch\b|search[-_ ]?(tab|btn|button|icon|launcher|toggle|trigger)|magnifying/i
 const searchInputRe=/\b(search|find|query|titles?|genres?|filter)\b/i
 const interactiveUiaRe=/(?:button|launcher|toggle|input|link|profile|search|play|tab|card|item|option|menu)/i
@@ -72,10 +72,11 @@ function name(e:HTMLElement){
  const labelledBy=e.getAttribute('aria-labelledby')?.split(/\s+/).map(id=>(byId(id) as HTMLElement|null)?.innerText).join(' ')
  const direct=clean(labelledBy||e.getAttribute('aria-label')||(e as HTMLInputElement).labels?.[0]?.innerText||e.getAttribute('placeholder')||(e instanceof HTMLSelectElement?'':e.innerText)||e.title||(e instanceof HTMLMediaElement?e.localName:''),100)
  if(direct)return direct
+ const fallbackText=e.querySelector('.fallback-text,[class*="fallback-text" i]')?.textContent
  const svgTitle=e.querySelector('svg title')?.textContent
  const childLabel=e.querySelector('svg[aria-label],[aria-label]')?.getAttribute('aria-label')
  const imgAlt=e.querySelector('img[alt]')?.getAttribute('alt')
- const fromChild=clean(svgTitle||childLabel||imgAlt||'',100)
+ const fromChild=clean(fallbackText||svgTitle||childLabel||imgAlt||'',100)
  if(fromChild)return fromChild
  const srOnly=e.querySelector('.sr-only,.visually-hidden,[class*="sr-only"],[class*="visually-hidden"]')
  const srText=srOnly?clean(srOnly.textContent||'',80):''
@@ -668,7 +669,8 @@ function buildControls():{controls:Control[],deltaCount:number,rawElementCount:n
   if(k==='search_trigger'&&scope==='global')return 3
   if(k==='search_trigger')return 4
   if(k==='play')return 4
-  if(k==='profile')return 5
+  if(k==='profile'&&isProfileChooserActive())return 5
+  if(k==='profile'&&region==='chrome')return 11
   const n=name(e)
   if(/^(next|previous|prev|load more|show more|more results)$/i.test(n)||e.getAttribute('rel')==='next')return 5
   if(region==='main'){
@@ -694,7 +696,7 @@ function buildControls():{controls:Control[],deltaCount:number,rawElementCount:n
   const dedupeKey=[r,n.toLowerCase(),group||'',layer||'',cleanHref].join('|')
   if(seenControlKeys.has(dedupeKey)){filteredElementCount++;continue}
   seenControlKeys.add(dedupeKey)
-  const id=crypto.randomUUID()
+  const id='e'+(controls.length+1)
   const searchScope=k?classifySearchScope(e):undefined
   const desc=readDescription(e),st=readControlState(e)
   const key=[r,n.toLowerCase(),group||'',layer||''].join('|')
@@ -950,7 +952,8 @@ function mediaSnapshot(el?:HTMLMediaElement,advancing=false):PlaybackState{
   currentTime:Number(el.currentTime.toFixed(2)),
   duration:Number(duration.toFixed(2)),
   advancing,
-  srcPresent
+  srcPresent,
+  playbackRate:Number((el.playbackRate||1).toFixed(2))
  }
 }
 
@@ -1219,7 +1222,7 @@ async function run(m:any,signal:AbortSignal){
     const beforeVer=domVersion
     el.click()
     post=()=>a.op==='expand'?el.getAttribute('aria-expanded')==='true'||!!details?.open:
-     href!==location.href||!!dialog&&!visible(dialog)||expanded!==el.getAttribute('aria-expanded')||pressed!==el.getAttribute('aria-pressed')||!!details?.open||old!==read('[role=status],[role=alert],main h1')||!el.isConnected||name(el)!==label||(!visible(el)&&!find(label).some(c=>role(c)===origRole))||(!hadInput&&!!findSearchInput())||queryAllDeep('[role=menu],[role=listbox]',20).filter(visible).length>hadMenuCount||(!hadPlaying&&queryAllDeep<HTMLMediaElement>('video,audio',10).some(m=>!m.paused&&!m.ended))||el.getAttribute('aria-expanded')==='true'||(document.activeElement instanceof HTMLInputElement&&['text','search'].includes(document.activeElement.type)&&visible(document.activeElement))||(domVersion!==beforeVer&&!!el.closest('[role=menu],[role=dialog],dialog'))
+     href!==location.href||!!dialog&&!visible(dialog)||expanded!==el.getAttribute('aria-expanded')||pressed!==el.getAttribute('aria-pressed')||!!details?.open||old!==read('[role=status],[role=alert],main h1')||!el.isConnected||name(el)!==label||(!visible(el)&&!find(label).some(c=>role(c)===origRole))||(!hadInput&&!!findSearchInput())||queryAllDeep('[role=menu],[role=listbox]',20).filter(visible).length>hadMenuCount||(!hadPlaying&&queryAllDeep<HTMLMediaElement>('video,audio',10).some(m=>!m.paused&&!m.ended))||el.getAttribute('aria-expanded')==='true'||(document.activeElement instanceof HTMLInputElement&&['text','search'].includes(document.activeElement.type)&&visible(document.activeElement))||(domVersion!==beforeVer&&!!el.closest('[role=menu],[role=dialog],dialog,[data-uia*="card" i],[class*="title-card" i],article,[role=article],main'))
     outcomeSummary='Activated '+label
    }else if(a.op==='focus'||a.op==='insert'||a.op==='search'){
     if(!(el instanceof HTMLInputElement)||!['text','search',''].includes(el.type)||el.readOnly)throw new BrowserActionError('unsupported_operation','Only plain text and search fields are supported')
@@ -1315,6 +1318,18 @@ async function run(m:any,signal:AbortSignal){
    if(!scrollTarget)throw new BrowserActionError('dom_element_not_found','Scroll target not found.')
    scrollTarget.scrollIntoView({behavior:'instant',block:'center'})
    outcomeSummary='Scrolled target into view'
+  }else if(a.op==='set_playback_rate'){
+   const targetRate=Math.max(0.25,Math.min(4,Number(a.rate)||1))
+   let media=readBestMedia()
+   if(!media){
+    try{await wait(()=>!!readBestMedia(),signal,1500,'dom_element_not_found','No video/audio element found to change playback speed.')}catch{}
+    media=readBestMedia()
+   }
+   if(!media)throw new BrowserActionError('dom_element_not_found','No video/audio element found to set playback speed.')
+   media.playbackRate=targetRate
+   if(Math.abs(media.playbackRate-targetRate)>=0.05)throw new BrowserActionError('action_verification_failed','Playback speed change was not applied by the player.')
+   playback=mediaSnapshot(media,!media.paused&&!media.ended&&media.readyState>=2)
+   outcomeSummary='Set playback speed to '+playback.playbackRate+'x'
   }else if(a.op==='check_playback'){
    playback=await verifyPlayback(signal,600)
   }else if(a.op==='play_media'){
@@ -1411,10 +1426,12 @@ async function run(m:any,signal:AbortSignal){
    sectionText=extractSection(a.target)
    if(!sectionText)throw new BrowserActionError('dom_element_not_found','Section "'+a.target+'" was not found on this page.')
    text=sectionText
-  }else if(a.op==='check_playback'||a.op==='play_media'){
-   text=playback?.playing
-    ?`Playing (${playback.currentTime}s${playback.duration?' / '+playback.duration+'s':''}, readyState=${playback.readyState})`
-    :`Not playing (paused=${playback?.paused??true}, readyState=${playback?.readyState??0})`
+  }else if(a.op==='check_playback'||a.op==='play_media'||a.op==='set_playback_rate'){
+   text=a.op==='set_playback_rate'
+    ?`Playback speed: ${playback?.playbackRate??1}x`
+    :playback?.playing
+     ?`Playing (${playback.currentTime}s${playback.duration?' / '+playback.duration+'s':''}, ${playback.playbackRate??1}x, readyState=${playback.readyState})`
+     :`Not playing (paused=${playback?.paused??true}, readyState=${playback?.readyState??0})`
   }else if(a.op==='hover'||a.op==='press_key'||a.op==='wait_condition'){
    headings=extractHeadings(6)
    text=outcomeSummary||pageTitle

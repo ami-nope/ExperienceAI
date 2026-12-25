@@ -1,7 +1,7 @@
 param([string]$ClientPath = "$PSScriptRoot\..\..\ExperienceAI\bin\Release\net10.0-windows10.0.19041.0\ExperienceAI.exe",
-      [switch]$Uninstall, [ValidateSet('Chrome','Edge','Brave')][string[]]$Browsers=@('Chrome','Edge'))
+      [switch]$Uninstall, [ValidateSet('Chrome','Edge','Brave','Chromium','Vivaldi','Opera')][string[]]$Browsers=@('Chrome','Edge','Brave','Chromium','Vivaldi','Opera'))
 $ErrorActionPreference='Stop'
-$paths=@{Chrome='Google\Chrome';Edge='Microsoft\Edge';Brave='BraveSoftware\Brave-Browser'}
+$paths=@{Chrome='Google\Chrome';Edge='Microsoft\Edge';Brave='BraveSoftware\Brave-Browser';Chromium='Chromium';Vivaldi='Vivaldi';Opera='Opera Software\Opera Stable'}
 $settings='HKCU:\Software\ExperienceAI\EXPaiBr'
 $folder=Join-Path $env:LOCALAPPDATA 'ExperienceAI\EXPaiBr'
 $manifest=Join-Path $folder 'com.experienceai.expaibr.json'

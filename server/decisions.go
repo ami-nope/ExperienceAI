@@ -141,12 +141,37 @@ func (b *bridge) decide(ctx context.Context, t *visualTask, budget *visualTokenB
 	t.setProvider("decisions", time.Now())
 	started := time.Now()
 	d, err := (decisionsClient{cfg, &http.Client{Timeout: cfg.requestTimeout}}).choose(ctx, q)
-	rec := usageRecord{TaskID: status.TaskID, Provider: "decisions", Model: q.Model, Event: "decision", InputTokens: d.Usage.Input, OutputTokens: d.Usage.Output, CostINR: d.INR, LatencyMS: time.Since(started).Milliseconds(), Outcome: "ok"}
+	latencyMS := time.Since(started).Milliseconds()
+	rec := usageRecord{TaskID: status.TaskID, Provider: "decisions", Model: q.Model, Event: "decision", InputTokens: d.Usage.Input, OutputTokens: d.Usage.Output, CostINR: d.INR, LatencyMS: latencyMS, Outcome: "ok"}
 	if err != nil {
 		rec.Outcome = "failed"
 	}
 	if b.costLedger != nil {
 		b.costLedger.RecordUsage(rec)
+	}
+	if b.logger != nil {
+		okVal := err == nil
+		errDetail := ""
+		errCode := ""
+		if err != nil {
+			errCode = "decision_failed"
+			errDetail = truncateUTF8(redactSensitiveText(err.Error()), 160)
+		}
+		_ = b.logger.write(logRecord{
+			Level:               "info",
+			Event:               "browser_decision_attempt",
+			DeviceID:            t.deviceID,
+			TaskID:              status.TaskID,
+			OK:                  &okVal,
+			Provider:            "decisions",
+			Model:               q.Model,
+			PromptTokens:        d.Usage.Input,
+			CandidateTokens:     d.Usage.Output,
+			TotalTokens:         d.Usage.Input + d.Usage.Output,
+			LatencyMS:           latencyMS,
+			ProviderErrorCode:   errCode,
+			ProviderErrorDetail: errDetail,
+		})
 	}
 	t.addCostINR(d.INR, time.Now())
 	usage := tokenUsage{PromptTokens: d.Usage.Input, CandidateTokens: d.Usage.Output, TotalTokens: d.Usage.Input + d.Usage.Output}

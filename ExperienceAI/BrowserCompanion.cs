@@ -455,7 +455,7 @@ internal static class BrowserCompanion
         try
         {
             var window = DesktopWindows.Read(DesktopWindows.RawForeground);
-            if (window == null || window.Root.ProcessName.ToLowerInvariant() is not ("chrome" or "msedge" or "brave")
+            if (window == null || window.Root.ProcessName.ToLowerInvariant() is not ("chrome" or "msedge" or "brave" or "vivaldi" or "opera" or "chromium" or "arc")
                 || title.Length is < 1 or > 100 || !window.Title.StartsWith(title + " - ", StringComparison.Ordinal))
                 throw new InvalidOperationException();
             string? previous = null;
@@ -484,7 +484,7 @@ internal static class BrowserCompanion
     private static bool IsMutatingOperation(string? operation) =>
         operation?.Trim().ToLowerInvariant() is
             "click_element" or "select_profile" or "search" or "insert_text" or
-            "select_option" or "play_media" or "navigate" or "open_tab" or
+            "select_option" or "play_media" or "set_playback_rate" or "navigate" or "open_tab" or
             "go_back" or "go_forward" or "scroll" or "switch_tab" or
             "hover_element" or "expand_element" or "focus_element" or "press_allowed_key" or
             "scroll_to" or "close_tab";
@@ -542,6 +542,7 @@ internal static class BrowserCompanion
                 browser = command.Browser,
                 direction = command.Direction,
                 value = command.Value,
+                rate = command.Rate,
                 limit = command.Limit,
                 offset = command.Offset,
                 elementId = command.ElementId,

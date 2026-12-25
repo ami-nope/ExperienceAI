@@ -77,10 +77,10 @@ func loadContextBudgetConfig() contextBudgetConfig {
 		return v
 	}
 	return contextBudgetConfig{
-		SimpleTokens:   260,
-		RoutineTokens:  parseBounded("BROWSER_CTX_ROUTINE_TOKENS", 800, 300, 2000),
-		ResearchTokens: parseBounded("BROWSER_CTX_RESEARCH_TOKENS", 1400, 600, 3200),
-		DetailTokens:   parseBounded("BROWSER_CTX_DETAIL_TOKENS", 2200, 1000, 4000),
+		SimpleTokens:   200,
+		RoutineTokens:  parseBounded("BROWSER_CTX_ROUTINE_TOKENS", 450, 250, 2000),
+		ResearchTokens: parseBounded("BROWSER_CTX_RESEARCH_TOKENS", 950, 450, 3200),
+		DetailTokens:   parseBounded("BROWSER_CTX_DETAIL_TOKENS", 1500, 800, 4000),
 	}
 }
 
@@ -486,6 +486,10 @@ func isPaginationLabel(name string) bool {
 }
 
 func rankBrowserControls(controls []browserElementData, intent taskIntent, exploredControls map[string]int, visitedURLs map[string]bool, weights contextScoringWeights) []rankedControl {
+	return rankBrowserControlsWithFocus(controls, intent, exploredControls, visitedURLs, weights, false, "")
+}
+
+func rankBrowserControlsWithFocus(controls []browserElementData, intent taskIntent, exploredControls map[string]int, visitedURLs map[string]bool, weights contextScoringWeights, profileDone bool, activeFocus string) []rankedControl {
 	if len(controls) == 0 {
 		return nil
 	}
@@ -493,13 +497,16 @@ func rankBrowserControls(controls []browserElementData, intent taskIntent, explo
 	for i, c := range controls {
 		texts[i] = strings.Join([]string{c.Name, c.Role, c.Group, c.Description, c.Landmark}, " ")
 	}
+	focusLower := strings.ToLower(strings.TrimSpace(activeFocus))
 	corpus := newBM25Corpus(texts)
 	out := make([]rankedControl, 0, len(controls))
 	for i, c := range controls {
 		lower := strings.ToLower(texts[i])
+		lowerName := strings.ToLower(c.Name)
+		isProfileCorner := c.Kind == "profile" || ((c.Region == "chrome" || c.Landmark == "navigation" || c.Landmark == "banner") && regexp.MustCompile(`(?i)\b(profile|account|switch profile|manage profile)\b`).MatchString(c.Name))
 		mustKeep := c.Layer == "dialog" || c.Region == "dialog" ||
 			c.Kind == "search_input" || c.Kind == "search_trigger" ||
-			c.Kind == "profile" || isPaginationLabel(c.Name)
+			(c.Kind == "profile" && !profileDone) || isPaginationLabel(c.Name)
 		if intent.IsFormTask && (c.Role == "textbox" || c.Role == "combobox" || c.Role == "checkbox" || c.Role == "radio" || c.Role == "button" && c.Landmark == "form") {
 			mustKeep = true
 		}
@@ -509,6 +516,16 @@ func rankBrowserControls(controls []browserElementData, intent taskIntent, explo
 		score := weights.BM25Weight * corpus.score(i, intent.Keywords)
 		if mustKeep {
 			score += weights.DialogRegionBonus
+		}
+		if profileDone && isProfileCorner && !intent.WantsAccountOrCart {
+			score -= 4.5
+		}
+		if focusLower != "" && c.Region != "chrome" {
+			if lowerName == focusLower {
+				score += 10.0
+			} else if strings.Contains(lowerName, focusLower) {
+				score += 8.0
+			}
 		}
 		for _, ph := range intent.ExactPhrases {
 			if strings.Contains(lower, strings.ToLower(ph)) {
@@ -1466,8 +1483,12 @@ func buildTaskAwareBrowserPrompt(
 	}
 	weights := defaultContextScoringWeights()
 	rankedRecs := rankBrowserRecords(world.StructuredItems, intent, visited, missing, weights)
-	rankedCtrls := rankBrowserControls(world.Controls, intent, explored, visited, weights)
-	filteredCtrls := selectControlsWithBroadening(rankedCtrls, 8, 22)
+	rankedCtrls := rankBrowserControlsWithFocus(world.Controls, intent, explored, visited, weights, world.ProfileDone || world.ActiveProfile != "", world.ActiveFocus)
+	maxCtrlKeep := 14
+	if intent.IsResearch || intent.IsComparison {
+		maxCtrlKeep = 20
+	}
+	filteredCtrls := selectControlsWithBroadening(rankedCtrls, 6, maxCtrlKeep)
 
 	var delta observationDelta
 	if world.Snapshots != nil {
@@ -1586,17 +1607,20 @@ func buildTaskAwareBrowserPrompt(
 		}
 	}
 
-	// 5. Concise main-content excerpt if room remains (and content changed or full sync).
-	if world.VisibleText != "" && (!delta.IsDelta || delta.ContentChanged) && sb.Len() < maxChars-160 {
-		avail := min(700, maxChars-sb.Len()-120)
+	// 5. Concise main-content excerpt only when needed (omit on routine turns with enough controls/records to cut tokens).
+	wantsTextRead := intent.IsResearch || intent.IsComparison || world.ContentTruncated ||
+		regexp.MustCompile(`(?i)\b(?:read|summarize|summary|glossary|section|article|what\s+does|explain|tell\s+me)\b`).MatchString(intent.RawObjective)
+	needText := wantsTextRead || (len(rankedRecs) < 3 && len(filteredCtrls) < 3)
+	if needText && world.VisibleText != "" && (!delta.IsDelta || delta.ContentChanged) && sb.Len() < maxChars-160 {
+		avail := min(500, maxChars-sb.Len()-120)
 		if avail >= 80 {
 			fmt.Fprintf(&sb, "Text: %s\n", truncateUTF8(world.VisibleText, avail))
 		}
 	}
 
-	// 6. Recent actions + verified facts + approach status
-	if len(world.Memory.VerifiedFacts) > 0 && sb.Len() < maxChars-100 {
-		sb.WriteString("Facts: " + truncateUTF8(strings.Join(world.Memory.VerifiedFacts, " ; "), min(420, maxChars-sb.Len()-60)) + "\n")
+	// 6. Recent actions + non-duplicated facts + approach status
+	if len(world.Memory.VerifiedFacts) > 0 && (world.Research == nil || world.Research.DiscoveredCount == 0) && sb.Len() < maxChars-100 {
+		sb.WriteString("Facts: " + truncateUTF8(strings.Join(world.Memory.VerifiedFacts, " ; "), min(320, maxChars-sb.Len()-60)) + "\n")
 	}
 	if len(world.Memory.RecentActions) > 0 && sb.Len() < maxChars-80 {
 		start := max(0, len(world.Memory.RecentActions)-4)

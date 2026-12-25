@@ -164,6 +164,9 @@ type browserWorldState struct {
 	DialogText       string                `json:"dialog_text,omitempty"`
 	ActiveLayer      string                `json:"active_layer,omitempty"`
 	ActiveProfile    string                `json:"active_profile,omitempty"`
+	ProfileDone      bool                  `json:"profile_done,omitempty"`
+	SearchDone       bool                  `json:"search_done,omitempty"`
+	ActiveFocus      string                `json:"active_focus,omitempty"`
 	SiteContext      string                `json:"site_context,omitempty"`
 	Viewport         *browserViewport      `json:"viewport,omitempty"`
 	Landmarks        []browserLandmark     `json:"landmarks,omitempty"`
@@ -278,6 +281,16 @@ func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, no
 	}
 	if data.ActiveProfile != "" {
 		w.ActiveProfile = sanitizeUntrustedBrowserText(data.ActiveProfile, 48)
+		w.ProfileDone = true
+	}
+	if op == "select_profile" {
+		w.ProfileDone = true
+	}
+	if op == "search" {
+		w.SearchDone = true
+		if data.ObservedQuery != "" {
+			w.ActiveFocus = sanitizeUntrustedBrowserText(data.ObservedQuery, 80)
+		}
 	}
 	if data.DialogText != "" {
 		w.DialogText = sanitizeUntrustedBrowserText(data.DialogText, 200)
