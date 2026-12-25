@@ -16,7 +16,10 @@ internal sealed record BrowserElementInfo(
     string? Description = null,
     string? Kind = null,
     bool? IsNew = null,
-    JsonElement? State = null);
+    JsonElement? State = null,
+    string? Link = null,
+    string? SearchScope = null,
+    string? Region = null);
 
 internal sealed record BrowserHeadingInfo(int Level, string Text);
 
@@ -81,7 +84,12 @@ internal sealed record BrowserDomResult(
     bool? ObservationComplete = null,
     string? ObservedQuery = null,
     JsonElement? ScrollInfo = null,
-    JsonElement? StructuredData = null);
+    JsonElement? StructuredData = null,
+    int? RawElementCount = null,
+    int? FilteredElementCount = null,
+    int? ContentOffset = null,
+    int? ContentTotalLength = null,
+    bool? ContentTruncated = null);
 
 internal interface IBrowserAutomationBackend
 {
@@ -571,6 +579,11 @@ internal sealed class NativeBrowserAutomationCapability(
             observed_query = res.ObservedQuery,
             scroll_info = res.ScrollInfo,
             structured_data = res.StructuredData,
+            raw_element_count = res.RawElementCount,
+            filtered_element_count = res.FilteredElementCount,
+            content_offset = res.ContentOffset,
+            content_total_length = res.ContentTotalLength,
+            content_truncated = res.ContentTruncated,
             elements = res.Elements
         }, WebJson);
 

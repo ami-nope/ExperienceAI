@@ -1,4 +1,4 @@
-import {clean,danger,sensitive,site,step,BrowserActionError,type Evidence,type Control,type ControlKind,type ControlLayer,type ControlState,type Heading,type LandmarkSummary,type ViewportInfo,type WorldStateSummary,type PlaybackState,type ReadinessState,type ScrollInfo,type StructuredData,type StructuredItem} from '../browser/schema.ts'
+import {clean,danger,sensitive,site,step,BrowserActionError,type Evidence,type Control,type ControlKind,type ControlLayer,type ControlRegion,type ControlState,type Heading,type LandmarkSummary,type ViewportInfo,type WorldStateSummary,type PlaybackState,type ReadinessState,type ScrollInfo,type StructuredData,type StructuredItem} from '../browser/schema.ts'
 import {glow} from '../animations/overlay'
 const world=globalThis as typeof globalThis & {expInstalled?:boolean}
 const privateZone='[hidden],[inert],[aria-hidden=true],textarea,[contenteditable],input:not([type=search]):not([type=text]):not([type=button]):not([type=submit]),[autocomplete^=cc-],[autocomplete*=password],form:has(input[type=password],input[autocomplete^=cc-])'
@@ -355,42 +355,259 @@ function extractProfileMetrics():Record<string,string>{
  }
  return metrics
 }
-function extractStructuredData(target?:string):StructuredData{
- const items:StructuredItem[]=[]
- const rootSel=target?'section,article,main,div[role=region]':'article,[role=article],[role=listitem],li,[data-result],[data-testid*="result" i],.card,.product'
- const priceRe=/(?:₹|Rs\.?|\$|€|£)\s?\d[\d,]*(?:\.\d{1,2})?/i
- const starRe=/\b(\d[\d.,]*\s*[kKmM]?)\s*(?:stars?|★)/i
+const trackingParamRe=/^(?:utm_[a-z0-9_]+|ref|ref_|pf_rd_[a-z0-9_]+|pd_rd_[a-z0-9_]+|qid|sr|sprefix|dib|dib_tag|crid|fbclid|gclid|mc_cid|mc_eid|tag|linkcode|camp|creative|creativeasin|th|psc|spm|s_kwcid|keywords)$/i
+const noiseTextRe=/^(?:skip to (?:main )?content|keyboard shortcuts?|shift\s*\+\s*alt|alt\s*\+\s*[a-z/]|open menu|close menu|all departments|back to top|cookie (?:settings|preferences|policy)|accept all cookies|delivering to\b|select your address|hello,\s*sign in|account\s*&\s*lists|returns\s*&\s*orders|cart\s*\d*)$/i
+const shortcutLineRe=/(?:shift\s*\+\s*alt\s*\+|press\s+(?:alt|ctrl|shift)\s*\+\s*[a-z]|keyboard\s+shortcuts?\s*(?:help|menu|opt))/i
+const chromeRegionSel='header,nav,footer,[role=banner],[role=navigation],[role=contentinfo],#navbar,#navFooter,#shortcut-menu,.nav-a11y-shortcut,[data-component-type="s-header"]'
+const mainRegionSel='main,[role=main],#search,.s-main-slot,[data-component-type="s-search-result"],#dp,#centerCol,#productDescription,#prodDetails,#technicalSpecifications_section_1,#productDetails_techSpec_section_1,.markdown-body,article,[role=article]'
+const asideRegionSel='aside,[role=complementary]'
+const dialogRegionSel='dialog:modal,[aria-modal="true"],[role=dialog],[role=alertdialog]'
+const alertRegionSel='[role=alert],[aria-invalid="true"],.error,.validation-error,.alert-danger,[data-testid*="error" i]'
+
+function cleanUrl(raw:string):string{
+ if(!raw||typeof raw!=='string')return ''
+ const trimmed=raw.trim()
+ if(!trimmed||trimmed.startsWith('javascript:')||trimmed.startsWith('#')||trimmed.startsWith('data:'))return ''
+ if(!site(trimmed))return ''
+ try{
+  const u=new URL(trimmed)
+  if(!/^https?:$/.test(u.protocol)||u.username||u.password)return ''
+  // Reject Amazon/SPA redirect wrappers or CSS selector garbage in URLs.
+  if(/[\s{}<>\\"]/.test(u.pathname))return ''
+  if(u.pathname.includes('/gp/slredirect/')||u.pathname.includes('/sspa/click')){
+   const embedded=u.searchParams.get('url')
+   if(embedded){
+    const decoded=decodeURIComponent(embedded)
+    if(decoded.startsWith('/'))return cleanUrl(u.origin+decoded)
+    return cleanUrl(decoded)
+   }
+  }
+  const kept=new URLSearchParams()
+  for(const [k,v] of u.searchParams.entries()){
+   if(!trackingParamRe.test(k)&&!sensitive.test(k)&&!sensitive.test(v)&&v.length<=120){
+    kept.append(k,v)
+   }
+  }
+  const qs=kept.toString()
+  // Normalize Amazon /dp/<ASIN>/ref=... paths cleanly.
+  const path=u.pathname.replace(/\/ref=[^/]*.*$/i,'').slice(0,220)
+  return (u.origin+path+(qs?'?'+qs:'')).slice(0,320)
+ }catch{
+  return ''
+ }
+}
+
+function classifyRegion(el:Element):ControlRegion{
+ if(el.closest(dialogRegionSel)||el.closest(alertRegionSel))return 'dialog'
+ if(el.closest('[data-component-type="s-search-result"],#dp,#centerCol,#search,.s-main-slot,article,[role=article],main,[role=main],.markdown-body'))return 'main'
+ if(el.closest(asideRegionSel))return 'aside'
+ if(el.closest(chromeRegionSel))return 'chrome'
+ return 'main'
+}
+
+function isNoiseText(text:string):boolean{
+ const t=text.trim()
+ if(!t)return true
+ if(noiseTextRe.test(t))return true
+ if(shortcutLineRe.test(t)&&t.length<180)return true
+ if(/^[\d\s.,·|•\-–—:/()]+$/.test(t)&&t.length<=3)return true
+ return false
+}
+
+const priceExtractRe=/(?:₹|Rs\.?|\$|€|£)\s?\d[\d,]*(?:\.\d{1,2})?(?![0-9])/i
+const starExtractRe=/\b(\d[\d.,]*\s*[kKmM]?)\s*(?:stars?|★)/i
+const ratingExtractRe=/\b([1-5](?:\.\d)?)\s*(?:out of 5|\/\s*5|stars?\b)/i
+const vramExtractRe=/\b(\d{1,2}\s*GB\s*(?:GDDR\dX?|HBM\d?|DDR\d)?)\b/i
+const coolingExtractRe=/\b((?:triple|dual|single|quad|2x?|3x?|two|three|one)[-\s]*(?:fan|axial(?:\s*-?\s*tech)?(?:\s*fan)?|torx(?:\s*fan)?)|windforce\s*\d*[xX]?\s*(?:cooling|fan)|liquid\s*cool(?:ed|er|ing)|aio\s*cool(?:ed|er)|blower\s*cool(?:ed|er)|vapor\s*chamber)\b/i
+const specsExtractRe=/\b((?:PCIe?\s*\d\.\d|DisplayPort\s*\d\.\d[a-z]?|HDMI\s*\d\.\d[a-z]?|\d{3,4}\s*MHz|\d{2,3}\s*W\b|128[-\s]*bit|192[-\s]*bit|256[-\s]*bit|CUDA\s*Cores?\s*[:\-]?\s*\d{3,5}|DLSS\s*\d(?:\.\d)?))\b/gi
+
+function readSpacedText(el:Element,maxLen=1600):string{
+ const parts:string[]=[]
+ let rem=maxLen,seen=0
+ const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT)
+ let node:Node|null
+ while((node=walker.nextNode())&&rem>0&&seen++<400){
+  const pe=node.parentElement
+  if(!pe||pe.closest('script,style,noscript,[hidden],[aria-hidden=true]'))continue
+  const t=(node.textContent||'').replace(/\s+/g,' ').trim()
+  if(!t)continue
+  parts.push(t)
+  rem-=t.length+1
+ }
+ return parts.join(' ').slice(0,maxLen)
+}
+
+function extractItemAttrs(text:string,extraText=''):Record<string,string>{
+ const combined=(text+' '+extraText).slice(0,2200)
+ const attrs:Record<string,string>={}
+ const p=combined.match(priceExtractRe)
+ if(p)attrs.price=clean(p[0],32)
+ const v=combined.match(vramExtractRe)
+ if(v)attrs.memory=clean(v[1],32)
+ const c=combined.match(coolingExtractRe)
+ if(c)attrs.cooling=clean(c[1],48)
+ const r=combined.match(ratingExtractRe)
+ if(r)attrs.rating=clean(r[1]+'/5',16)
+ const st=combined.match(starExtractRe)
+ if(st&&!r)attrs.stars=clean(st[1],24)
+ const specHits:string[]=[]
+ const seenSpec=new Set<string>()
+ let sm:RegExpExecArray|null
+ specsExtractRe.lastIndex=0
+ while((sm=specsExtractRe.exec(combined))&&specHits.length<6){
+  const tok=clean(sm[1],32)
+  const k=tok.toLowerCase()
+  if(tok&&!seenSpec.has(k)){seenSpec.add(k);specHits.push(tok)}
+ }
+ if(specHits.length)attrs.specs=specHits.join(', ')
+ return attrs
+}
+
+function matchActionIdForRecord(controls:Control[],recordUrl:string,title:string):string|undefined{
+ if(recordUrl){
+  const byUrl=controls.find(c=>c.link&&cleanUrl(c.link)===recordUrl)
+  if(byUrl)return byUrl.id
+ }
+ const tLower=title.toLowerCase().slice(0,60)
+ if(tLower.length>=4){
+  const byName=controls.find(c=>{
+   const cn=c.name.toLowerCase()
+   return c.role==='link'&&(cn===tLower||cn.includes(tLower)||tLower.includes(cn))
+  })
+  if(byName)return byName.id
+ }
+ return undefined
+}
+
+function extractStructuredData(target?:string,offset=0,limit=18,controls:Control[]=[]):StructuredData{
+ const rawItems:StructuredItem[]=[]
  const needle=(target||'').toLowerCase().trim()
- const nodes=queryAllDeep<HTMLElement>(rootSel,220).filter(visible)
+ const wantsChrome=/\b(account|cart|basket|sign\s*in|nav|menu|footer|header|orders?)\b/i.test(needle)
+ const inMainRoot=document.querySelector('main,[role=main],#search,.s-main-slot,#dp,#centerCol,article,[role=article]')
+ const rawNodes=queryAllDeep<HTMLElement>(
+  '[data-component-type="s-search-result"],[data-asin]:not([data-asin=""]),article,[role=article],.product,.card,[data-result],[data-testid*="result" i],main li,[role=main] li,[role=listitem],table,form',
+  260
+ )
+ const rawElementCount=rawNodes.length
+ let filteredElementCount=0
  const seen=new Set<string>()
- for(const el of nodes){
-  if(items.length>=18)break
-  if(needle&&!(el.innerText||'').toLowerCase().includes(needle))continue
-  const text=clean((el.innerText||el.textContent||'').slice(0,300),220)
-  if(!text||text.length<4||sensitive.test(text))continue
-  const link=el.querySelector<HTMLAnchorElement>('a[href]')
-  const titleEl=el.querySelector<HTMLElement>('h1,h2,h3,h4,[role=heading],a[href]')
-  const title=clean((titleEl?.innerText||text.split(/[\n·|]/)[0]||'').slice(0,120),120)
-  if(!title||seen.has(title.toLowerCase()))continue
-  const priceMatch=text.match(priceRe)
-  const starMatch=text.match(starRe)
-  const safeHref=link&&site(link.href)?link.href:undefined
+ const idCounters:Record<string,number>={}
+ const nextId=(kind:StructuredItem['kind'])=>{
+  const prefix=({product:'p',repo:'r',article:'a',table:'t',form:'f',doc:'d',card:'c',link:'l',profile:'u',pagination:'g',meta:'m'} as Record<string,string>)[kind]||'i'
+  idCounters[prefix]=(idCounters[prefix]||0)+1
+  return prefix+idCounters[prefix]
+ }
+
+ // 1. Product/detail page primary record (e.g. Amazon #dp/#centerCol or single item page with h1 + price/spec table).
+ const detailRoot=document.querySelector<HTMLElement>('#dp,#centerCol,[itemtype*="Product" i]')
+ if(detailRoot&&visible(detailRoot)&&!needle){
+  const h1=detailRoot.querySelector<HTMLElement>('h1,#productTitle')||document.querySelector<HTMLElement>('main h1,h1')
+  const h1Title=h1?clean((h1.innerText||h1.textContent||'').slice(0,160),140):''
+  if(h1Title){
+   const specContainer=document.querySelector<HTMLElement>('#productDetails_techSpec_section_1,#technicalSpecifications_section_1,#prodDetails,#productDescription,#feature-bullets,main')
+   const detailText=clean(readSpacedText(detailRoot,1600),1600)
+   const specText=specContainer?clean(readSpacedText(specContainer,1800),1800):''
+   const attrs=extractItemAttrs(detailText,specText)
+   const canonical=cleanUrl(location.href)
+   const metaParts:string[]=[]
+   for(const [k,v] of Object.entries(attrs)){if(k!=='price')metaParts.push(k+'='+v)}
+   if(Object.keys(attrs).length>0){
+    rawItems.push({
+     id:nextId('product'),
+     kind:'product',
+     title:h1Title,
+     ...(attrs.price?{value:attrs.price}:{}),
+     ...(metaParts.length?{meta:clean(metaParts.join(' | '),180)}:{}),
+     ...(canonical?{url:canonical}:{}),
+     attrs,
+     region:'main'
+    })
+    seen.add(canonical||h1Title.toLowerCase())
+   }
+  }
+ }
+
+ // 2. Repeated semantic cards, results, repos, articles, tables, forms.
+ for(const el of rawNodes){
+  if(!visible(el)){filteredElementCount++;continue}
+  const region=classifyRegion(el)
+  if(!wantsChrome&&(region==='chrome'||region==='aside')){filteredElementCount++;continue}
+  if(inMainRoot&&!wantsChrome&&el.tagName==='LI'&&!el.closest(mainRegionSel)){filteredElementCount++;continue}
+  // Skip tiny nav/icon items or nested wrappers whose parent is already captured as a search result card.
+  if(el.hasAttribute('data-asin')&&el.closest('[data-component-type="s-search-result"]')&&el.getAttribute('data-component-type')!=='s-search-result'){filteredElementCount++;continue}
+  const rawText=readSpacedText(el,600)
+  if(!rawText||rawText.length<4||isNoiseText(rawText)||sensitive.test(rawText)){filteredElementCount++;continue}
+  if(needle&&!rawText.toLowerCase().includes(needle)){filteredElementCount++;continue}
+
+  if(el.tagName==='TABLE'){
+   const headers=Array.from(el.querySelectorAll('th')).slice(0,8).map(th=>clean(th.innerText||'',32)).filter(Boolean)
+   const rows=el.querySelectorAll('tr').length
+   const cap=clean((el.querySelector('caption')?.innerText||headers.join(' | ')||'Table'),100)
+   if(rows>=2&&!seen.has('table:'+cap.toLowerCase())){
+    seen.add('table:'+cap.toLowerCase())
+    const attrs=extractItemAttrs(rawText)
+    if(headers.length)attrs.columns=headers.join(', ')
+    attrs.rows=String(rows)
+    rawItems.push({id:nextId('table'),kind:'table',title:cap,meta:clean(rawText.slice(0,180),180),attrs,region})
+   }
+   continue
+  }
+  if(el.tagName==='FORM'){
+   const fields=Array.from(el.querySelectorAll<HTMLElement>('input:not([type=hidden]):not([type=password]),select,textarea'))
+    .slice(0,10).map(f=>clean(name(f)||f.getAttribute('name')||f.getAttribute('placeholder')||f.localName,32)).filter(Boolean)
+   if(fields.length===0){filteredElementCount++;continue}
+   const fTitle=clean(el.getAttribute('aria-label')||el.querySelector('legend,h1,h2,h3')?.textContent||('Form: '+fields.slice(0,3).join(', ')),100)
+   if(!seen.has('form:'+fTitle.toLowerCase())){
+    seen.add('form:'+fTitle.toLowerCase())
+    rawItems.push({
+     id:nextId('form'),kind:'form',title:fTitle,
+     meta:clean('Fields: '+fields.join(', '),160),
+     attrs:{fields:fields.join(', ')},region
+    })
+   }
+   continue
+  }
+
+  const text=clean(rawText.slice(0,480),280)
+  if(!text||text.length<6){filteredElementCount++;continue}
+  const link=el.querySelector<HTMLAnchorElement>('h1 a[href],h2 a[href],h3 a[href],a[href*="/dp/"],a[href]:not([href^="#"])')
+  const titleEl=el.querySelector<HTMLElement>('h1,h2,h3,h4,[role=heading],[data-cy="title-recipe"] span,a[href*="/dp/"]')||link
+  const title=clean((titleEl?.innerText||text.split(/[\n·|]/)[0]||'').slice(0,140),130)
+  if(!title||title.length<3||isNoiseText(title)){filteredElementCount++;continue}
+  const safeHref=link?cleanUrl(link.href):''
+  const dedupeKey=safeHref||title.toLowerCase()
+  if(seen.has(dedupeKey)){filteredElementCount++;continue}
+  seen.add(dedupeKey)
+  const attrs=extractItemAttrs(rawText)
   let kind:StructuredItem['kind']='card'
-  if(priceMatch)kind='product'
-  else if(starMatch)kind='repo'
-  else if(safeHref&&!priceMatch&&!starMatch&&text.length<100)kind='link'
-  seen.add(title.toLowerCase())
-  items.push({
+  if(attrs.price)kind='product'
+  else if(attrs.stars)kind='repo'
+  else if(el.tagName==='ARTICLE'||el.getAttribute('role')==='article')kind='article'
+  else if(safeHref&&text.length<120)kind='link'
+  const val=attrs.price?attrs.price:attrs.stars?attrs.stars+' stars':undefined
+  const actionId=matchActionIdForRecord(controls,safeHref,title)
+  rawItems.push({
+   id:nextId(kind),
    kind,
    title,
-   ...(priceMatch?{value:clean(priceMatch[0],32)}:starMatch?{value:clean(starMatch[1],24)+' stars'}:{}),
-   ...(text!==title?{meta:clean(text,140)}:{}),
-   ...(safeHref?{url:safeHref.slice(0,300)}:{})
+   ...(val?{value:val}:{}),
+   ...(text!==title?{meta:clean(text,180)}:{}),
+   ...(safeHref?{url:safeHref}:{}),
+   ...(Object.keys(attrs).length?{attrs}:{}),
+   ...(actionId?{actionId}:{}),
+   region
   })
  }
+
+ const totalCount=rawItems.length
+ const safeOffset=Math.max(0,Math.min(offset||0,totalCount))
+ const safeLimit=Math.max(1,Math.min(limit||18,30))
+ const items=rawItems.slice(safeOffset,safeOffset+safeLimit)
+ const truncated=safeOffset+items.length<totalCount
+
  const profileMetrics=extractProfileMetrics()
  const pagination:string[]=[]
- for(const p of queryAllDeep<HTMLElement>('nav[aria-label*="pag" i] a,nav[aria-label*="pag" i] button,a[rel="next"],a[rel="prev"],button,a',180)){
+ for(const p of queryAllDeep<HTMLElement>('nav[aria-label*="pag" i] a,nav[aria-label*="pag" i] button,a[rel="next"],a[rel="prev"],a.s-pagination-next,button,a',180)){
   if(pagination.length>=6||!visible(p))continue
   const lbl=clean(name(p),40)
   if(/^(next|previous|prev|load more|show more|more results)$/i.test(lbl)||p.getAttribute('rel')==='next'){
@@ -405,6 +622,11 @@ function extractStructuredData(target?:string):StructuredData{
  }
  return {
   items,
+  totalCount,
+  offset:safeOffset,
+  truncated,
+  rawElementCount,
+  filteredElementCount,
   ...(Object.keys(profileMetrics).length?{profileMetrics}:{}),
   ...(pagination.length?{pagination}:{}),
   ...(Object.keys(metadata).length?{metadata}:{})
@@ -427,32 +649,53 @@ function isOccluded(e:HTMLElement):boolean{
  if(hit.tagName==='LABEL'&&(hit as HTMLLabelElement).control===e)return false
  return true
 }
-function buildControls():{controls:Control[],deltaCount:number}{
+function buildControls():{controls:Control[],deltaCount:number,rawElementCount:number,filteredElementCount:number}{
  refs.clear()
  const modal=activeModalRoot()
  const all=candidates()
+ const rawElementCount=all.length
+ let filteredElementCount=0
  const rank=(e:HTMLElement):number=>{
   const layer=detectLayer(e)
   if(modal instanceof Element&&modal.contains(e))return 0
-  if(layer==='dialog')return 0
+  if(layer==='dialog'||e.closest(alertRegionSel))return 0
   if(layer==='menu'||layer==='popover')return 1
   const k=controlKind(e)
-  if(k==='search_input')return 2
-  if(k==='search_trigger')return 3
+  const region=classifyRegion(e)
+  const scope=k?classifySearchScope(e):undefined
+  if(k==='search_input'&&scope==='global')return 2
+  if(k==='search_input')return 3
+  if(k==='search_trigger'&&scope==='global')return 3
+  if(k==='search_trigger')return 4
   if(k==='play')return 4
   if(k==='profile')return 5
-  if(e.tagName==='INPUT'||e.tagName==='SELECT'||e.getAttribute('role')==='searchbox')return 6
-  if(e.tagName==='BUTTON'||e.getAttribute('role')==='button'||e.getAttribute('role')==='tab')return 7
-  return 8
+  const n=name(e)
+  if(/^(next|previous|prev|load more|show more|more results)$/i.test(n)||e.getAttribute('rel')==='next')return 5
+  if(region==='main'){
+   if(e.tagName==='INPUT'||e.tagName==='SELECT'||e.getAttribute('role')==='searchbox')return 6
+   if(e.tagName==='BUTTON'||e.getAttribute('role')==='button'||e.getAttribute('role')==='tab')return 7
+   return 8
+  }
+  if(region==='aside')return 10
+  return 11
  }
  const sorted=all.map((e,i)=>({e,r:rank(e),i})).sort((a,b)=>a.r-b.r||a.i-b.i).map(x=>x.e)
  const nextKeys=new Set<string>()
+ const seenControlKeys=new Set<string>()
  const controls:Control[]=[]
  let deltaCount=0
  for(const e of sorted){
-  const id=crypto.randomUUID(),n=name(e),r=role(e),k=controlKind(e)
-  const searchScope=k?classifySearchScope(e):undefined
+  const n=name(e),r=role(e),k=controlKind(e)
+  const region=classifyRegion(e)
+  // Filter pure keyboard-shortcut/decorative chrome controls unless inside a dialog or global search.
+  if(region==='chrome'&&!k&&isNoiseText(n)){filteredElementCount++;continue}
   const layer=detectLayer(e),landmark=detectLandmark(e),group=detectGroup(e)
+  const cleanHref=e instanceof HTMLAnchorElement?cleanUrl(e.href):''
+  const dedupeKey=[r,n.toLowerCase(),group||'',layer||'',cleanHref].join('|')
+  if(seenControlKeys.has(dedupeKey)){filteredElementCount++;continue}
+  seenControlKeys.add(dedupeKey)
+  const id=crypto.randomUUID()
+  const searchScope=k?classifySearchScope(e):undefined
   const desc=readDescription(e),st=readControlState(e)
   const key=[r,n.toLowerCase(),group||'',layer||''].join('|')
   nextKeys.add(key)
@@ -463,19 +706,20 @@ function buildControls():{controls:Control[],deltaCount:number}{
    id,name:n,role:r,
    ...(k?{kind:k}:{}),
    ...(searchScope?{searchScope}:{}),
+   region,
    ...(desc?{description:desc}:{}),
    ...(group?{group}:{}),
    ...(landmark?{landmark}:{}),
    ...(layer?{layer}:{}),
    ...(st?{state:st}:{}),
    ...(isNew?{isNew:true}:{}),
-   link:e instanceof HTMLAnchorElement&&site(e.href)===site(location.href)&&!e.search&&!e.hash?e.href:undefined
+   ...(cleanHref?{link:cleanHref}:{})
   })
   if(controls.length>=64)break
  }
  previousControlUrl=location.href
  previousControlKeys=nextKeys
- return {controls,deltaCount}
+ return {controls,deltaCount,rawElementCount,filteredElementCount}
 }
 function normalizeProfileLabel(raw:string):string|undefined{
  let s=clean(raw,64)
@@ -550,31 +794,46 @@ function isRegionBusy(el:Element):boolean{
  if(!region)return false
  return region.getAttribute('aria-busy')==='true'||region.getAttribute('data-loading')==='true'
 }
-function readFromRoot(root:Document|ShadowRoot,q:string,limit:number){
+function readFromRoot(root:Document|ShadowRoot,q:string,limit:number,skipChrome=false){
  const body=root instanceof Document?root.body:root
  if(!body)return ''
  const lines:string[]=[]
+ const seenLine=new Set<string>()
  const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT)
  const shown=new Map<Element,boolean>()
  let node:Node|null,remaining=limit,count=0
  while((node=walker.nextNode())&&remaining>0&&count++<5000){
   let e=node.parentElement
-  if(!e||!node.textContent?.trim()||e.closest('script,style,noscript,form,input,select,textarea,[contenteditable],[role=textbox],details:not([open])')||!e.closest(q))continue
+  if(!e||!node.textContent?.trim()||e.closest('script,style,noscript,form,input,select,textarea,[contenteditable],[role=textbox],details:not([open]),[aria-hidden=true],[hidden]')||!e.closest(q))continue
+  if(skipChrome&&e.closest(chromeRegionSel+','+asideRegionSel)&&!e.closest(dialogRegionSel+','+alertRegionSel))continue
   // Unwrap display:contents so text shown via its boxed ancestor is kept, while opacity:0 hidden banners are dropped.
   while(e.parentElement&&getComputedStyle(e).display==='contents')e=e.parentElement
   if(!shown.has(e))shown.set(e,e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))
   if(!shown.get(e))continue
   const text=clean(node.textContent,Math.min(remaining,480))
-  if(text){lines.push(text);remaining-=text.length+1}
+  if(!text)continue
+  if(skipChrome&&isNoiseText(text)&&!e.closest(dialogRegionSel+','+alertRegionSel))continue
+  const dedupe=text.toLowerCase()
+  if(seenLine.has(dedupe))continue
+  seenLine.add(dedupe)
+  lines.push(text);remaining-=text.length+1
  }
  return lines.join('\n')
 }
-function read(q:string,limit=2600){
+function read(q:string,limit=2600,skipChrome=false){
  const parts:string[]=[]
  let remaining=limit
+ if(skipChrome){
+  // Always keep visible alert/validation/error text regardless of chrome filtering.
+  for(const al of queryAllDeep<HTMLElement>(alertRegionSel,6)){
+   if(!visible(al)||remaining<=0)continue
+   const t=clean(al.innerText||al.textContent||'',Math.min(remaining,200))
+   if(t&&!parts.includes(t)){parts.push(t);remaining-=t.length+1}
+  }
+ }
  for(const root of collectRoots()){
   if(remaining<=0)break
-  const chunk=readFromRoot(root,q==='body'?'body, :host':q,remaining)
+  const chunk=readFromRoot(root,q==='body'?'body, :host':q,remaining,skipChrome)
   if(chunk){
    parts.push(chunk)
    remaining-=chunk.length+1
@@ -595,6 +854,14 @@ function read(q:string,limit=2600){
   }
  }
  return parts.join('\n')
+}
+function readChunked(q:string,offset=0,limit=2600,skipChrome=true):{text:string,offset:number,totalLength:number,truncated:boolean}{
+ const full=read(q,12000,skipChrome)
+ const totalLength=full.length
+ const safeOff=Math.max(0,Math.min(offset||0,totalLength))
+ const safeLim=Math.max(100,Math.min(limit||2600,4000))
+ const text=full.slice(safeOff,safeOff+safeLim)
+ return {text,offset:safeOff,totalLength,truncated:safeOff+text.length<totalLength}
 }
 function headingLevel(e:Element){
  const m=e.tagName.match(/^H([1-6])$/)
@@ -1086,7 +1353,7 @@ async function run(m:any,signal:AbortSignal){
   }
   valid()
   const checked=performance.now()
-  const {controls,deltaCount}=buildControls()
+  const {controls,deltaCount,rawElementCount,filteredElementCount}=buildControls()
   const activeProfile=detectActiveProfile()
   const landmarks=collectLandmarks()
   const viewport=readViewport()
@@ -1096,32 +1363,38 @@ async function run(m:any,signal:AbortSignal){
   let headings:Heading[]|undefined
   let sectionText:string|undefined
   let structuredData:StructuredData|undefined
+  let contentOffset:number|undefined
+  let contentTotalLength:number|undefined
+  let contentTruncated:boolean|undefined
   let text=''
   const pageTitle=clean(document.title)
   const scrollInfo=readScrollInfo()
   const observedQuery=extractObservedQuery(a.op==='search'&&'value'in a?a.value:undefined)
   if(a.op==='status'||a.op==='observe'){
    headings=extractHeadings(12)
-   const extracted=extractStructuredData()
+   const extracted=extractStructuredData(undefined,0,18,controls)
    if((extracted.profileMetrics&&Object.keys(extracted.profileMetrics).length>0)||extracted.items.length>0||(extracted.pagination&&extracted.pagination.length>0)){
-    structuredData={
-     items:extracted.items.slice(0,8),
-     ...(extracted.profileMetrics?{profileMetrics:extracted.profileMetrics}:{}),
-     ...(extracted.pagination?{pagination:extracted.pagination}:{}),
-     ...(extracted.metadata?{metadata:extracted.metadata}:{})
-    }
+    structuredData=extracted
    }
-   text=a.op==='observe'?read(modalRoot instanceof Element?'dialog,[role=dialog],main,body':'main,body',1800):pageTitle
+   if(a.op==='observe'){
+    const obsRoot=modalRoot instanceof Element?'dialog,[role=dialog],main,[role=main],#dp,#centerCol,#search,.s-main-slot,article,body':'main,[role=main],#dp,#centerCol,#search,.s-main-slot,article,body'
+    text=read(obsRoot,1800,true)
+    if(!text)text=read('body',1200,false)
+   }else{
+    text=pageTitle
+   }
   }else if(a.op==='extract_structured'){
-   structuredData=extractStructuredData('target'in a?a.target:undefined)
+   structuredData=extractStructuredData('target'in a?a.target:undefined,'offset'in a?a.offset:0,'limit'in a?a.limit:18,controls)
    headings=extractHeadings(10)
    const lines:string[]=[]
    if(structuredData.profileMetrics){
     lines.push('Metrics: '+Object.entries(structuredData.profileMetrics).map(([k,v])=>k+'='+v).join(', '))
    }
-   for(const it of structuredData.items.slice(0,12)){
-    lines.push(`[${it.kind}] ${it.title}${it.value?' ('+it.value+')':''}${it.url?' '+it.url:''}`)
+   for(const it of structuredData.items.slice(0,18)){
+    const attrStr=it.attrs?Object.entries(it.attrs).filter(([k])=>k!=='price'&&k!=='stars').map(([k,v])=>k+'='+v).join(', '):''
+    lines.push(`[${it.id||it.kind}] ${it.title}${it.value?' ('+it.value+')':''}${attrStr?' {'+attrStr+'}':''}${it.url?' '+it.url:''}`)
    }
+   if(structuredData.truncated)lines.push(`More records available (offset=${(structuredData.offset||0)+structuredData.items.length}, total=${structuredData.totalCount})`)
    if(structuredData.pagination?.length)lines.push('Pagination: '+structuredData.pagination.join(', '))
    text=lines.join('\n')||pageTitle
   }else if(a.op==='scroll_to'||a.op==='scroll'){
@@ -1145,9 +1418,17 @@ async function run(m:any,signal:AbortSignal){
   }else if(a.op==='hover'||a.op==='press_key'||a.op==='wait_condition'){
    headings=extractHeadings(6)
    text=outcomeSummary||pageTitle
+  }else if(a.op==='read'){
+   const rootSel=document.querySelector('main,[role=main],#dp,#centerCol,#search,.s-main-slot,article,[role=article]')?'main,[role=main],#dp,#centerCol,#search,.s-main-slot,article,[role=article]':'body'
+   const chunk=readChunked(rootSel,a.offset??0,a.limit??2600,true)
+   text=chunk.text||read('body',a.limit??2600,false)
+   contentOffset=chunk.offset
+   contentTotalLength=chunk.totalLength
+   contentTruncated=chunk.truncated
+   if(!text)throw new BrowserActionError('dom_element_not_found','No matching visible content')
   }else{
-   const q=({article:document.querySelector('article')?'article':'main',paragraphs:'p',tables:'th,td',read:'body'} as Record<string,string>)[a.op]
-   text=q?read(q):a.op==='links'?queryAllDeep<HTMLAnchorElement>('a[href]',200).filter(l=>visible(l)&&site(l.href)).slice(0,20).map(l=>clean(l.textContent||'')+' '+site(l.href)+l.pathname.replace(/[\w-]{24,}/g,'…').slice(0,100)).join('\n'):''
+   const q=({article:document.querySelector('article')?'article':'main,[role=main],#dp,#centerCol,body',paragraphs:'p',tables:'th,td'} as Record<string,string>)[a.op]
+   text=q?read(q,2600,a.op==='article'):a.op==='links'?queryAllDeep<HTMLAnchorElement>('a[href]',200).filter(l=>visible(l)&&cleanUrl(l.href)).slice(0,25).map(l=>clean(l.textContent||'')+' '+cleanUrl(l.href)).join('\n'):''
    if((q||a.op==='links')&&!text)throw new BrowserActionError('dom_element_not_found','No matching visible content')
   }
   const loadInfo=inspectLoading()
@@ -1200,6 +1481,11 @@ async function run(m:any,signal:AbortSignal){
    observedQuery,
    scrollInfo,
    structuredData,
+   rawElementCount:structuredData?.rawElementCount??rawElementCount,
+   filteredElementCount:structuredData?.filteredElementCount??filteredElementCount,
+   contentOffset,
+   contentTotalLength,
+   contentTruncated,
    loading:loadInfo.docLoading,
    loadingIndicators:loadInfo.indicators.length?loadInfo.indicators:undefined,
    readinessState:loadInfo.readinessState,

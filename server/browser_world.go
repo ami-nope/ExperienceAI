@@ -178,14 +178,32 @@ type browserWorldState struct {
 	ProfileMetrics       map[string]string       `json:"profile_metrics,omitempty"`
 	StructuredItems      []browserStructuredItem `json:"structured_items,omitempty"`
 	Pagination           []string                `json:"pagination,omitempty"`
+	RawElementCount      int                     `json:"raw_element_count,omitempty"`
+	FilteredElementCount int                     `json:"filtered_element_count,omitempty"`
+	ContentOffset        int                     `json:"content_offset,omitempty"`
+	ContentTotalLength   int                     `json:"content_total_length,omitempty"`
+	ContentTruncated     bool                    `json:"content_truncated,omitempty"`
 	LastCapturedHash     string                  `json:"-"`
 	DeltaCount           int                     `json:"delta_count"`
-	UpdatedAt        time.Time             `json:"updated_at"`
-	Memory           browserTaskMemory     `json:"memory"`
-	RepeatedActions  map[string]int        `json:"-"`
-	LastObservedOp   string                `json:"-"`
-	LastPlayback     *browserPlayback      `json:"last_playback,omitempty"`
-	LastTabs         []browserTabSummaryGo `json:"last_tabs,omitempty"`
+	UpdatedAt            time.Time               `json:"updated_at"`
+	Memory               browserTaskMemory       `json:"memory"`
+	Research             *researchTaskMemory     `json:"-"`
+	Snapshots            *tabSnapshotCache       `json:"-"`
+	LoopGuard            *browserLoopGuard       `json:"-"`
+	RepeatedActions      map[string]int          `json:"-"`
+	LastObservedOp       string                  `json:"-"`
+	LastPlayback         *browserPlayback        `json:"last_playback,omitempty"`
+	LastTabs             []browserTabSummaryGo   `json:"last_tabs,omitempty"`
+}
+
+func (w *browserWorldState) Release() {
+	if w == nil {
+		return
+	}
+	w.Research.Clear()
+	w.Snapshots.Clear()
+	w.LoopGuard.Clear()
+	w.RepeatedActions = nil
 }
 
 type browserTabSummaryGo struct {
@@ -201,6 +219,9 @@ func newBrowserWorldState(deviceID, taskID, objective string) *browserWorldState
 		TaskID:          taskID,
 		RepeatedActions: make(map[string]int),
 		ProfileMetrics:  make(map[string]string),
+		Research:        newResearchTaskMemory(objective),
+		Snapshots:       newTabSnapshotCache(12),
+		LoopGuard:       newBrowserLoopGuard(),
 		Memory: browserTaskMemory{
 			Objective:            objective,
 			ImmutableEntities:    extractImmutableEntities(objective),
@@ -404,7 +425,22 @@ func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, no
 			ts.LastHash = w.StateHash
 		}
 	}
+	if data.RawElementCount > 0 {
+		w.RawElementCount = data.RawElementCount
+	}
+	if data.FilteredElementCount > 0 {
+		w.FilteredElementCount = data.FilteredElementCount
+	}
+	w.ContentOffset = data.ContentOffset
+	w.ContentTotalLength = data.ContentTotalLength
+	w.ContentTruncated = data.ContentTruncated
 	if data.StructuredData != nil {
+		if data.StructuredData.RawElementCount > 0 && w.RawElementCount == 0 {
+			w.RawElementCount = data.StructuredData.RawElementCount
+		}
+		if data.StructuredData.FilteredElementCount > 0 && w.FilteredElementCount == 0 {
+			w.FilteredElementCount = data.StructuredData.FilteredElementCount
+		}
 		if w.ProfileMetrics == nil {
 			w.ProfileMetrics = make(map[string]string)
 		}
@@ -417,13 +453,26 @@ func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, no
 			}
 		}
 		if len(data.StructuredData.Items) > 0 {
-			limit := min(len(data.StructuredData.Items), 12)
+			limit := min(len(data.StructuredData.Items), 24)
 			w.StructuredItems = make([]browserStructuredItem, 0, limit)
 			for i := 0; i < limit; i++ {
 				it := data.StructuredData.Items[i]
-				it.Title = sanitizeUntrustedBrowserText(it.Title, 100)
+				it.Title = sanitizeUntrustedBrowserText(it.Title, 120)
 				it.Value = sanitizeUntrustedBrowserText(it.Value, 32)
-				it.Meta = sanitizeUntrustedBrowserText(it.Meta, 120)
+				it.Meta = sanitizeUntrustedBrowserText(it.Meta, 180)
+				if it.URL != "" {
+					it.URL = canonicalizeURL(it.URL)
+				}
+				if len(it.Attrs) > 0 {
+					cleanAttrs := make(map[string]string, len(it.Attrs))
+					for ak, av := range it.Attrs {
+						cv := sanitizeUntrustedBrowserText(av, 100)
+						if ak != "" && cv != "" {
+							cleanAttrs[ak] = cv
+						}
+					}
+					it.Attrs = cleanAttrs
+				}
 				if it.Title == "" {
 					continue
 				}
@@ -443,6 +492,15 @@ func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, no
 		if len(data.StructuredData.Pagination) > 0 {
 			w.Pagination = append([]string(nil), data.StructuredData.Pagination...)
 		}
+	}
+	if w.Research != nil {
+		isDetail := strings.Contains(strings.ToLower(w.URL), "/dp/") ||
+			strings.Contains(strings.ToLower(w.URL), "/gp/product/") ||
+			(op == "read_tab" || op == "read_content" || op == "read_article") && len(w.StructuredItems) <= 2
+		w.Research.IngestObservation(w.URL, w.Title, w.VisibleText, w.StructuredItems, isDetail)
+	}
+	if w.LoopGuard != nil && w.URL != "" && (op == "navigate" || op == "switch_tab" || op == "go_back" || op == "go_forward") {
+		w.LoopGuard.RecordNavigation(w.URL)
 	}
 	if w.VisibleText != "" {
 		if w.ProfileMetrics == nil {
@@ -565,6 +623,29 @@ func (w *browserWorldState) CompactPromptSummary(prevSentHash string) string {
 			fmt.Fprintf(&b, "%s[%d] %s (%s)", mark, tb.ID, tb.Title, tb.Origin)
 		}
 		b.WriteByte('\n')
+	}
+	if len(w.StructuredItems) > 0 {
+		intent := parseTaskIntent(w.Memory.Objective)
+		var visited map[string]bool
+		var missing []string
+		if w.Research != nil {
+			intent = w.Research.Intent
+			visited = w.Research.VisitedURLs
+			missing = w.Research.aggregateMissingFields()
+		}
+		ranked := rankBrowserRecords(w.StructuredItems, intent, visited, missing, defaultContextScoringWeights())
+		b.WriteString("Structured records (ranked):\n")
+		for i, rr := range ranked {
+			if i >= 10 {
+				break
+			}
+			b.WriteString(formatCompactRecord(rr.Item) + "\n")
+		}
+	}
+	if w.Research != nil && w.Research.DiscoveredCount > 0 {
+		if memStr := w.Research.CompactMemorySummary(900); memStr != "" {
+			b.WriteString("Research memory:\n" + memStr)
+		}
 	}
 	if prevSentHash != "" && prevSentHash == w.StateHash && len(w.Controls) > 0 {
 		fmt.Fprintf(&b, "State unchanged (hash=%s, %d controls previously listed).\n", w.StateHash, len(w.Controls))

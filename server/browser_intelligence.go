@@ -17,18 +17,27 @@ type browserScrollInfo struct {
 }
 
 type browserStructuredItem struct {
-	Kind  string `json:"kind"`
-	Title string `json:"title"`
-	Value string `json:"value,omitempty"`
-	Meta  string `json:"meta,omitempty"`
-	URL   string `json:"url,omitempty"`
+	ID       string            `json:"id,omitempty"`
+	Kind     string            `json:"kind"`
+	Title    string            `json:"title"`
+	Value    string            `json:"value,omitempty"`
+	Meta     string            `json:"meta,omitempty"`
+	URL      string            `json:"url,omitempty"`
+	Attrs    map[string]string `json:"attrs,omitempty"`
+	ActionID string            `json:"actionId,omitempty"`
+	Region   string            `json:"region,omitempty"`
 }
 
 type browserStructuredData struct {
-	Items          []browserStructuredItem `json:"items,omitempty"`
-	ProfileMetrics map[string]string       `json:"profileMetrics,omitempty"`
-	Pagination     []string                `json:"pagination,omitempty"`
-	Metadata       map[string]string       `json:"metadata,omitempty"`
+	Items                []browserStructuredItem `json:"items,omitempty"`
+	ProfileMetrics       map[string]string       `json:"profileMetrics,omitempty"`
+	Pagination           []string                `json:"pagination,omitempty"`
+	Metadata             map[string]string       `json:"metadata,omitempty"`
+	TotalCount           int                     `json:"totalCount,omitempty"`
+	Offset               int                     `json:"offset,omitempty"`
+	Truncated            bool                    `json:"truncated,omitempty"`
+	RawElementCount      int                     `json:"rawElementCount,omitempty"`
+	FilteredElementCount int                     `json:"filteredElementCount,omitempty"`
 }
 
 type tabResearchState struct {
@@ -53,18 +62,30 @@ type browserTaskSummary struct {
 }
 
 type browserTaskTelemetry struct {
-	TotalElapsedMS                int64   `json:"total_elapsed_ms"`
-	NativeLatencyMS               int64   `json:"native_latency_ms"`
-	AIInferenceLatencyMS          int64   `json:"ai_inference_latency_ms"`
-	ReasoningEffort               string  `json:"reasoning_effort,omitempty"`
-	ReasoningTier                 int     `json:"reasoning_tier"`
-	EscalationReason              string  `json:"escalation_reason,omitempty"`
-	UniquePagesVisited            int     `json:"unique_pages_visited"`
-	UsefulFindingsCollected       int     `json:"useful_findings_collected"`
-	DuplicateObservationsPrevented int    `json:"duplicate_observations_prevented"`
-	InferenceRequests             int     `json:"inference_requests"`
-	TotalTokens                   int     `json:"total_tokens"`
-	EstimatedCostINR              float64 `json:"estimated_cost_inr"`
+	TotalElapsedMS                 int64   `json:"total_elapsed_ms"`
+	NativeLatencyMS                int64   `json:"native_latency_ms"`
+	AIInferenceLatencyMS           int64   `json:"ai_inference_latency_ms"`
+	ReasoningEffort                string  `json:"reasoning_effort,omitempty"`
+	ReasoningTier                  int     `json:"reasoning_tier"`
+	EscalationReason               string  `json:"escalation_reason,omitempty"`
+	UniquePagesVisited             int     `json:"unique_pages_visited"`
+	UsefulFindingsCollected        int     `json:"useful_findings_collected"`
+	DuplicateObservationsPrevented int     `json:"duplicate_observations_prevented"`
+	DuplicateActionsPrevented      int     `json:"duplicate_actions_prevented,omitempty"`
+	RawDOMElements                 int     `json:"raw_dom_elements,omitempty"`
+	FilteredElements               int     `json:"filtered_elements,omitempty"`
+	RelevantRecords                int     `json:"relevant_records,omitempty"`
+	RawObservationBytes            int     `json:"raw_observation_bytes,omitempty"`
+	CompressedObservationBytes     int     `json:"compressed_observation_bytes,omitempty"`
+	ToolSchemaTokens               int     `json:"tool_schema_tokens,omitempty"`
+	EstimatedInputTokens           int     `json:"estimated_input_tokens,omitempty"`
+	CacheHits                      int     `json:"cache_hits,omitempty"`
+	BrowserOperations              int     `json:"browser_operations,omitempty"`
+	RequirementsCompleted          int     `json:"requirements_completed,omitempty"`
+	RequirementsTotal              int     `json:"requirements_total,omitempty"`
+	InferenceRequests              int     `json:"inference_requests"`
+	TotalTokens                    int     `json:"total_tokens"`
+	EstimatedCostINR               float64 `json:"estimated_cost_inr"`
 }
 
 // geminiLiveHook reserves an integration boundary for future Gemini Live
@@ -188,6 +209,8 @@ func extractDeliverables(objective string) []string {
 		{"stars", `\bstars?\b`},
 		{"names", `\bnames?\b|\brepos(?:itories)?\b`},
 		{"prices", `\bprices?\b|\bcost\b|\bcheapest\b`},
+		{"specifications", `\bspecs?\b|\bspecifications?\b|\bvram\b`},
+		{"cooling", `\bcoolers?\b|\bcooling\b|\bfans?\b`},
 		{"title", `\bpage\s+title\b|\bwhat(?:'s|\s+is)\s+the\s+title\b`},
 		{"headings", `\bheadings?\b`},
 		{"scores", `\bscores?\b|\bmatch(?:es)?\b`},
@@ -297,7 +320,26 @@ func checkDeliverablesSatisfied(world *browserWorldState, c taskClassification) 
 					matched = append(matched, fmt.Sprintf("%s (%s)", it.Title, it.Value))
 				}
 			}
-			if priceCount < 2 {
+			minReq := 2
+			if world.Research != nil && world.Research.RequiredCount > minReq {
+				minReq = world.Research.RequiredCount
+			}
+			if priceCount < minReq {
+				pending = append(pending, d)
+			}
+		case "specifications", "cooling":
+			if world.Research != nil {
+				ok, _ := world.Research.HasSufficientEvidence()
+				if !ok {
+					pending = append(pending, d)
+				} else {
+					for _, rc := range world.Research.TopRelevantCandidates(max(world.Research.RequiredCount, 3)) {
+						if val := rc.Facts[d]; val != "" {
+							matched = append(matched, fmt.Sprintf("%s %s: %s", rc.ID, d, val))
+						}
+					}
+				}
+			} else {
 				pending = append(pending, d)
 			}
 		case "title":
@@ -373,11 +415,44 @@ func buildStructuredBrowserSummary(
 	}
 	siri := truncateUTF8(strings.TrimSpace(rawReply), 220)
 	if siri == "" {
-		siri = "Finished checking the page."
+		if world != nil && world.Research != nil && world.Research.DiscoveredCount > 0 {
+			siri = truncateUTF8(world.Research.BuildGroundedComparisonAnswer(), 220)
+		} else {
+			siri = "Finished checking the page."
+		}
+	}
+	detailed := strings.TrimSpace(rawReply)
+	if world != nil && world.Research != nil && (world.Research.Intent.IsComparison || world.Research.RequiredCount >= 2) && world.Research.DiscoveredCount > 0 {
+		if detailed == "" || len(detailed) < 40 {
+			if cmp := world.Research.BuildGroundedComparisonAnswer(); cmp != "" {
+				detailed = cmp
+			}
+		}
 	}
 	var findings []string
 	if world != nil {
+		if world.Research != nil && world.Research.DiscoveredCount > 0 {
+			for _, rc := range world.Research.TopRelevantCandidates(max(world.Research.RequiredCount, 5)) {
+				var parts []string
+				for _, k := range []string{"price", "memory", "cooling", "specifications", "stars", "rating"} {
+					if v := rc.Facts[k]; v != "" {
+						parts = append(parts, k+"="+v)
+					}
+				}
+				line := rc.Title
+				if len(parts) > 0 {
+					line += " (" + strings.Join(parts, ", ") + ")"
+				}
+				findings = append(findings, line)
+				if len(findings) >= 10 {
+					break
+				}
+			}
+		}
 		for k, v := range world.ProfileMetrics {
+			if len(findings) >= 10 {
+				break
+			}
 			findings = append(findings, fmt.Sprintf("%s: %s", k, v))
 		}
 		for _, f := range world.Memory.VerifiedFacts {
@@ -389,11 +464,20 @@ func buildStructuredBrowserSummary(
 	}
 	var sources []string
 	if world != nil {
+		if world.Research != nil {
+			for _, rc := range world.Research.TopRelevantCandidates(max(world.Research.RequiredCount, 5)) {
+				if rc.URL != "" && len(sources) < 8 {
+					sources = append(sources, rc.URL)
+				}
+			}
+		}
 		for _, u := range world.Memory.SourceURLs {
 			if len(sources) >= 8 {
 				break
 			}
-			sources = append(sources, u)
+			if !containsStr(sources, u) {
+				sources = append(sources, u)
+			}
 		}
 		if len(sources) == 0 && world.URL != "" {
 			sources = append(sources, world.URL)
@@ -409,7 +493,7 @@ func buildStructuredBrowserSummary(
 	}
 	return browserTaskSummary{
 		SiriSummary:          siri,
-		DetailedReply:        strings.TrimSpace(rawReply),
+		DetailedReply:        detailed,
 		Findings:             findings,
 		Sources:              sources,
 		CompletedMilestones:  completed,

@@ -84,6 +84,8 @@ type browserElementData struct {
 	AutomationID string               `json:"automationId,omitempty"`
 	Kind         string               `json:"kind,omitempty"`
 	SearchScope  string               `json:"searchScope,omitempty"`
+	Region       string               `json:"region,omitempty"`
+	Link         string               `json:"link,omitempty"`
 	Group        string               `json:"group,omitempty"`
 	Landmark     string               `json:"landmark,omitempty"`
 	Layer        string               `json:"layer,omitempty"`
@@ -117,10 +119,15 @@ type browserReplyData struct {
 	Inspected          json.RawMessage       `json:"inspected"`
 	Changed             *bool                 `json:"changed"`
 	OutcomeSummary      string                `json:"outcome_summary"`
-	ObservedQuery       string                `json:"observed_query"`
-	ScrollInfo          *browserScrollInfo    `json:"scroll_info"`
-	StructuredData      *browserStructuredData `json:"structured_data"`
-	PageTitle           string                `json:"page_title"`
+	ObservedQuery        string                 `json:"observed_query"`
+	ScrollInfo           *browserScrollInfo     `json:"scroll_info"`
+	StructuredData       *browserStructuredData `json:"structured_data"`
+	RawElementCount      int                    `json:"raw_element_count"`
+	FilteredElementCount int                    `json:"filtered_element_count"`
+	ContentOffset        int                    `json:"content_offset"`
+	ContentTotalLength   int                    `json:"content_total_length"`
+	ContentTruncated     bool                   `json:"content_truncated"`
+	PageTitle            string                 `json:"page_title"`
 	PageURL            string                `json:"page_url"`
 	NavigationStatus   string                `json:"navigation_status"`
 	VisibleText         string                `json:"visible_text"`

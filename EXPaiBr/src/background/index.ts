@@ -529,7 +529,7 @@ async function execute(a:Step,signal:AbortSignal){
 function remotePlan(m:Request):Step[]{
  switch(m.operation){
   case 'observe':return [{op:'observe'}]
-  case 'extract_structured':return [{op:'extract_structured',...(m.target?{target:m.target}:{})}]
+  case 'extract_structured':return [{op:'extract_structured',...(m.target?{target:m.target}:{}),...(m.offset!=null?{offset:m.offset}:{}),...(m.limit!=null?{limit:Math.min(30,Math.max(1,m.limit))}:{})}]
   case 'read_tab':return [{op:'read_tab',tab:Number(m.value),...(m.target==='extract'||m.target==='text'||m.target==='observe'?{mode:m.target}:{})}]
   case 'close_tab':return [{op:'close_tab',tab:Number(m.value)}]
   case 'scroll_to':return [{op:'scroll_to',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{})}]
@@ -539,7 +539,7 @@ function remotePlan(m:Request):Step[]{
   case 'wait_transition':return [{op:'status'}]
   case 'wait_for_condition':return [{op:'wait_condition',condition:(m.condition||'settled') as 'settled'|'url_changed'|'text_appears'|'control_appears'|'dialog_closed',...(m.target?{target:m.target}:{}),...(m.timeoutMs?{timeoutMs:m.timeoutMs}:{})}]
   case 'read_content':
-  case 'read_visible_text':return [{op:'read'}]
+  case 'read_visible_text':return [{op:'read',...(m.offset!=null?{offset:m.offset}:{}),...(m.limit!=null?{limit:Math.min(4000,Math.max(100,m.limit))}:{})}]
   case 'read_article':return [{op:'article'}]
   case 'read_title':return [{op:'title'}]
   case 'read_headings':return [{op:'headings',...(m.limit?{limit:m.limit}:{})}]
@@ -676,6 +676,11 @@ async function start(text:string,m?:Request,remaining?:Step[]){
   observedQuery:ev?.observedQuery,
   scrollInfo:ev?.scrollInfo,
   structuredData:ev?.structuredData,
+  rawElementCount:ev?.rawElementCount,
+  filteredElementCount:ev?.filteredElementCount,
+  contentOffset:ev?.contentOffset,
+  contentTotalLength:ev?.contentTotalLength,
+  contentTruncated:ev?.contentTruncated,
   timings,
   loading:ev?.loading??false,
   loadingIndicators:ev?.loadingIndicators,
@@ -684,7 +689,8 @@ async function start(text:string,m?:Request,remaining?:Step[]){
   observationComplete:ev?.observationComplete,
   elements:ev?.controls.map(c=>({
    name:c.name,role:c.role,automationId:c.id,enabled:!c.state?.disabled,
-   group:c.group,landmark:c.landmark,layer:c.layer,description:c.description,kind:c.kind,isNew:c.isNew,state:c.state
+   group:c.group,landmark:c.landmark,layer:c.layer,description:c.description,kind:c.kind,isNew:c.isNew,state:c.state,
+   link:c.link,searchScope:c.searchScope,region:c.region
   }))
  }
 }

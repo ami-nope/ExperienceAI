@@ -16,19 +16,21 @@ const (
 )
 
 type browserAgentAction struct {
-	Op        string `json:"op"`
-	ElementID string `json:"element_id,omitempty"`
-	Group     string `json:"group,omitempty"`
-	Target    string `json:"target,omitempty"`
-	Query     string `json:"query,omitempty"`
-	Text      string `json:"text,omitempty"`
-	URL       string `json:"url,omitempty"`
-	Direction string `json:"direction,omitempty"`
-	Key       string `json:"key,omitempty"`
-	Condition string `json:"condition,omitempty"`
-	Value     int    `json:"value,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
-	TimeoutMs int    `json:"timeout_ms,omitempty"`
+	Op        string   `json:"op"`
+	ElementID string   `json:"element_id,omitempty"`
+	Group     string   `json:"group,omitempty"`
+	Target    string   `json:"target,omitempty"`
+	Query     string   `json:"query,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	URL       string   `json:"url,omitempty"`
+	URLs      []string `json:"urls,omitempty"`
+	Direction string   `json:"direction,omitempty"`
+	Key       string   `json:"key,omitempty"`
+	Condition string   `json:"condition,omitempty"`
+	Value     int      `json:"value,omitempty"`
+	Limit     int      `json:"limit,omitempty"`
+	Offset    int      `json:"offset,omitempty"`
+	TimeoutMs int      `json:"timeout_ms,omitempty"`
 }
 
 type browserAgentFinish struct {
@@ -56,7 +58,7 @@ func (b *bridge) runBrowserAgentEntry(ctx context.Context, task *visualTask, c t
 var browserAllowedOps = []string{
 	"observe", "find_controls", "inspect_element", "extract_structured",
 	"read_content", "read_article", "read_title", "read_headings", "read_section", "read_tables", "read_links",
-	"list_tabs", "switch_tab", "open_tab", "read_tab", "close_tab", "navigate", "go_back", "go_forward",
+	"list_tabs", "switch_tab", "open_tab", "read_tab", "close_tab", "investigate_links", "navigate", "go_back", "go_forward",
 	"click_element", "expand_element", "focus_element", "hover_element",
 	"insert_text", "select_option", "search", "press_allowed_key",
 	"scroll", "scroll_to", "wait_for_condition", "check_playback", "play_media", "capture_tab",
@@ -72,15 +74,15 @@ Call browser_next_action with EXACTLY ONE decision:
 - kind="ask_user": ONLY when genuinely blocked by login, CAPTCHA, or sensitive approval. Provide question.
 
 Rules:
-- NEVER fabricate element_id values. Copy an exact ID from the latest Controls list.
-- For global site search, prefer controls tagged scope=global; avoid scope=local_filter unless filtering personal items.
-- Preserve exact entity names and numbers from "Exact entities" verbatim (e.g. keep "RTX 4060", never shorten).
-- Do NOT repeat observe on an unchanged page. Use extract_structured, scroll/scroll_to, open_tab+read_tab, or click an alternative control.
+- NEVER fabricate element_id or URL values. Copy exact IDs/URLs from Records, Controls, or Task memory.
+- For multi-item research/comparison (e.g. compare 3 products/articles), prefer op="investigate_links" with up to 3 observed URLs in urls to inspect detail pages in one parallel read-only step.
+- For global site search, prefer controls tagged scope=global; do NOT repeat an already executed search query.
+- Preserve exact entity names and numbers (e.g. "RTX 4060") verbatim.
+- Use offset on read_content/extract_structured only when truncated.
+- Do NOT repeat observe on an unchanged page. Use extract_structured, investigate_links, scroll, or an alternative control.
 - Use capture_tab ONLY when semantic DOM controls are visually ambiguous.
-- Once all required facts are already in Verified facts, call kind="finish" immediately.
-- Never finish merely because a website opened; complete every requested step.
-- After selecting a profile, move to the next pending milestone — never re-select the same profile.
-- Copy exact observed facts/numbers/names; never invent data.`
+- Never invent missing attributes; state "not listed on observed page" when an inspected page omits a requested detail.
+- Once all required facts are verified in Task memory, call kind="finish" immediately.`
 }
 
 func (b *bridge) hasAnyBrowserPlanner() bool {
@@ -120,11 +122,13 @@ func browserNextActionResponsesTool() []any {
 				"query":      map[string]any{"type": "string", "description": "Search query when op=search."},
 				"text":       map[string]any{"type": "string", "description": "Text or option label when op=insert_text or select_option."},
 				"url":        map[string]any{"type": "string", "description": "HTTP/HTTPS URL when op=navigate or open_tab."},
+				"urls":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Up to 3 observed candidate URLs for op=investigate_links."},
 				"direction":  map[string]any{"type": "string", "enum": []any{"up", "down", "top", "bottom"}, "description": "Scroll direction when op=scroll."},
 				"key":        map[string]any{"type": "string", "enum": []any{"Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Space", "PageDown", "PageUp", "Home", "End"}},
 				"condition":  map[string]any{"type": "string", "enum": []any{"settled", "url_changed", "text_appears", "control_appears", "dialog_closed"}},
 				"value":      map[string]any{"type": "integer", "description": "Tab ID when op=switch_tab."},
-				"limit":      map[string]any{"type": "integer", "description": "Max headings when op=read_headings."},
+				"limit":      map[string]any{"type": "integer", "description": "Max headings/records/chars."},
+				"offset":     map[string]any{"type": "integer", "description": "Pagination offset for read_content or extract_structured."},
 				"result":     map[string]any{"type": "string", "description": "Final grounded answer when kind=finish."},
 				"evidence":   map[string]any{"type": "string", "description": "Exact observed quote, URL, or value proving completion when kind=finish."},
 				"question":   map[string]any{"type": "string", "description": "Clarification or blocker prompt when kind=ask_user."},
@@ -150,11 +154,13 @@ func browserNextActionGeminiTool() []geminiToolSet {
 					"query":      map[string]any{"type": "STRING"},
 					"text":       map[string]any{"type": "STRING"},
 					"url":        map[string]any{"type": "STRING"},
+					"urls":       map[string]any{"type": "ARRAY", "items": map[string]any{"type": "STRING"}, "description": "Up to 3 observed candidate URLs for op=investigate_links."},
 					"direction":  map[string]any{"type": "STRING", "enum": []string{"up", "down", "top", "bottom"}},
 					"key":        map[string]any{"type": "STRING", "enum": []string{"Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Space", "PageDown", "PageUp", "Home", "End"}},
 					"condition":  map[string]any{"type": "STRING", "enum": []string{"settled", "url_changed", "text_appears", "control_appears", "dialog_closed"}},
 					"value":      map[string]any{"type": "INTEGER"},
 					"limit":      map[string]any{"type": "INTEGER"},
+					"offset":     map[string]any{"type": "INTEGER"},
 					"result":     map[string]any{"type": "STRING", "description": "Final grounded answer when kind=finish."},
 					"evidence":   map[string]any{"type": "STRING", "description": "Exact observed quote, URL, or value proving completion when kind=finish."},
 					"question":   map[string]any{"type": "STRING", "description": "Blocker question when kind=ask_user."},
@@ -174,22 +180,24 @@ func toAnySlice(items []string) []any {
 }
 
 type browserNextActionPayload struct {
-	Kind      string `json:"kind"`
-	Op        string `json:"op,omitempty"`
-	ElementID string `json:"element_id,omitempty"`
-	Target    string `json:"target,omitempty"`
-	Group     string `json:"group,omitempty"`
-	Query     string `json:"query,omitempty"`
-	Text      string `json:"text,omitempty"`
-	URL       string `json:"url,omitempty"`
-	Direction string `json:"direction,omitempty"`
-	Key       string `json:"key,omitempty"`
-	Condition string `json:"condition,omitempty"`
-	Value     int    `json:"value,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
-	Result    string `json:"result,omitempty"`
-	Evidence  string `json:"evidence,omitempty"`
-	Question  string `json:"question,omitempty"`
+	Kind      string   `json:"kind"`
+	Op        string   `json:"op,omitempty"`
+	ElementID string   `json:"element_id,omitempty"`
+	Target    string   `json:"target,omitempty"`
+	Group     string   `json:"group,omitempty"`
+	Query     string   `json:"query,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	URL       string   `json:"url,omitempty"`
+	URLs      []string `json:"urls,omitempty"`
+	Direction string   `json:"direction,omitempty"`
+	Key       string   `json:"key,omitempty"`
+	Condition string   `json:"condition,omitempty"`
+	Value     int      `json:"value,omitempty"`
+	Limit     int      `json:"limit,omitempty"`
+	Offset    int      `json:"offset,omitempty"`
+	Result    string   `json:"result,omitempty"`
+	Evidence  string   `json:"evidence,omitempty"`
+	Question  string   `json:"question,omitempty"`
 }
 
 func parseBrowserNextActionArgs(raw json.RawMessage) (browserAgentPlan, string, error) {
@@ -220,11 +228,13 @@ func parseBrowserNextActionArgs(raw json.RawMessage) (browserAgentPlan, string, 
 				Query:     strings.TrimSpace(payload.Query),
 				Text:      strings.TrimSpace(payload.Text),
 				URL:       strings.TrimSpace(payload.URL),
+				URLs:      payload.URLs,
 				Direction: strings.TrimSpace(payload.Direction),
 				Key:       strings.TrimSpace(payload.Key),
 				Condition: strings.TrimSpace(payload.Condition),
 				Value:     payload.Value,
 				Limit:     payload.Limit,
+				Offset:    payload.Offset,
 			}},
 		}, "ok", nil
 	case "finish":
@@ -274,6 +284,7 @@ type plannerAttemptDiag struct {
 	usage               tokenUsage
 	latencyMS           int64
 	terminationReason   string
+	ctxStats            contextPromptStats
 }
 
 func (b *bridge) logBrowserPlannerAttempt(task *visualTask, d plannerAttemptDiag) {
@@ -283,27 +294,34 @@ func (b *bridge) logBrowserPlannerAttempt(task *visualTask, d plannerAttemptDiag
 	status := task.snapshot()
 	ok := d.parseOutcome == "ok" && d.terminationReason == ""
 	_ = b.logger.write(logRecord{
-		Level:               "info",
-		Event:               "browser_planner_attempt",
-		DeviceID:            task.deviceID,
-		TaskID:              status.TaskID,
-		OK:                  &ok,
-		Provider:            d.provider,
-		Model:               d.model,
-		HTTPStatus:          d.httpStatus,
-		CompletionStatus:    d.completionStatus,
-		FinishReason:        d.finishReason,
-		ResponseShape:       d.responseShape,
-		ParseOutcome:        d.parseOutcome,
-		ProviderErrorCode:   d.providerErrorCode,
-		ProviderErrorDetail: truncateUTF8(redactSensitiveText(d.providerErrorDetail), 200),
-		PlannerAttempts:     d.attempt,
-		FallbackReason:      d.fallbackReason,
-		PromptTokens:        d.usage.PromptTokens,
-		CandidateTokens:     d.usage.CandidateTokens,
-		TotalTokens:         d.usage.TotalTokens,
-		LatencyMS:           d.latencyMS,
-		TerminationReason:   d.terminationReason,
+		Level:                      "info",
+		Event:                      "browser_planner_attempt",
+		DeviceID:                   task.deviceID,
+		TaskID:                     status.TaskID,
+		OK:                         &ok,
+		Provider:                   d.provider,
+		Model:                      d.model,
+		HTTPStatus:                 d.httpStatus,
+		CompletionStatus:           d.completionStatus,
+		FinishReason:               d.finishReason,
+		ResponseShape:              d.responseShape,
+		ParseOutcome:               d.parseOutcome,
+		ProviderErrorCode:          d.providerErrorCode,
+		ProviderErrorDetail:        truncateUTF8(redactSensitiveText(d.providerErrorDetail), 200),
+		PlannerAttempts:            d.attempt,
+		FallbackReason:             d.fallbackReason,
+		PromptTokens:               d.usage.PromptTokens,
+		CandidateTokens:            d.usage.CandidateTokens,
+		TotalTokens:                d.usage.TotalTokens,
+		LatencyMS:                  d.latencyMS,
+		TerminationReason:          d.terminationReason,
+		RawDOMElements:             d.ctxStats.RawDOMElements,
+		FilteredElements:           d.ctxStats.FilteredElements,
+		RelevantRecords:            d.ctxStats.RelevantRecords,
+		RawObservationBytes:        d.ctxStats.RawObservationBytes,
+		CompressedObservationBytes: d.ctxStats.CompressedObservationBytes,
+		ToolSchemaTokens:           d.ctxStats.ToolSchemaTokens,
+		EstimatedInputTokens:       d.ctxStats.EstimatedInputTokens,
 	})
 }
 
@@ -341,17 +359,29 @@ func (b *bridge) planBrowserTurn(
 	prevSentHash string,
 	visualHint string,
 ) (browserAgentPlan, string, error) {
+	plan, prov, _, err := b.planBrowserTurnWithStats(ctx, task, world, budget, totalUsage, 1, prevSentHash, visualHint)
+	return plan, prov, err
+}
+
+func (b *bridge) planBrowserTurnWithStats(
+	ctx context.Context,
+	task *visualTask,
+	world *browserWorldState,
+	budget *visualTokenBudget,
+	totalUsage *tokenUsage,
+	turn int,
+	prevSentHash string,
+	visualHint string,
+) (browserAgentPlan, string, contextPromptStats, error) {
 	if !world.HasUsableObservation {
-		return browserAgentPlan{}, "", &browserPlannerError{
+		return browserAgentPlan{}, "", contextPromptStats{}, &browserPlannerError{
 			Kind:   "document_unavailable",
 			Detail: "refusing to invoke planner without usable browser observation",
 		}
 	}
-	summary := world.CompactPromptSummary(prevSentHash)
-	userText := "Objective: " + world.Memory.Objective + "\n\n" + summary
-	if visualHint != "" {
-		userText += "\nVisual observation (untrusted): " + sanitizeUntrustedBrowserText(visualHint, 400) + "\n"
-	}
+	ctxCfg := loadContextBudgetConfig()
+	isDetailRead := world.LastObservedOp == "read_content" || world.LastObservedOp == "read_article" || world.LastObservedOp == "read_section" || strings.Contains(strings.ToLower(world.URL), "/dp/")
+	phaseBudget := phaseTokenBudget(world, ctxCfg, isDetailRead)
 	systemPrompt := browserAgentSystemPrompt()
 
 	var providers []string
@@ -362,8 +392,20 @@ func (b *bridge) planBrowserTurn(
 		providers = append(providers, "gemini")
 	}
 	if len(providers) == 0 {
-		return browserAgentPlan{}, "", &browserPlannerError{Kind: "provider_unavailable", Detail: "no browser planner configured"}
+		return browserAgentPlan{}, "", contextPromptStats{}, &browserPlannerError{Kind: "provider_unavailable", Detail: "no browser planner configured"}
 	}
+
+	respTools := browserNextActionResponsesTool()
+	gemTools := browserNextActionGeminiTool()
+	primaryToolSchema := any(gemTools)
+	if providers[0] == "luna" {
+		primaryToolSchema = respTools
+	}
+	userText, ctxStats := buildTaskAwareBrowserPrompt(world, turn, phaseBudget, primaryToolSchema)
+	if visualHint != "" {
+		userText += "\nVisual observation (untrusted): " + sanitizeUntrustedBrowserText(visualHint, 350) + "\n"
+	}
+	lastStats := ctxStats
 
 	var lastErr *browserPlannerError
 	fallbackReason := ""
@@ -372,7 +414,14 @@ func (b *bridge) planBrowserTurn(
 			break
 		}
 		attempt := idx + 1
-		estimate := estimateTextTokens(systemPrompt + userText)
+		var estimate int
+		if prov == "luna" {
+			estimate = estimateSerializedPlannerTokens(systemPrompt, userText, respTools)
+		} else {
+			estimate = estimateSerializedPlannerTokens(systemPrompt, userText, gemTools)
+		}
+		ctxStats.EstimatedInputTokens = estimate
+		lastStats = ctxStats
 		outLimit := plannerOutputAllowance(budget, estimate)
 
 		if prov == "luna" {
@@ -393,13 +442,13 @@ func (b *bridge) planBrowserTurn(
 					fallbackReason = "luna_budget_exhausted"
 					b.logBrowserPlannerAttempt(task, plannerAttemptDiag{
 						provider: "luna", model: activeModel, completionStatus: "skipped", parseOutcome: "skipped",
-						fallbackReason: fallbackReason, attempt: attempt, terminationReason: "budget_exhausted",
+						fallbackReason: fallbackReason, attempt: attempt, terminationReason: "budget_exhausted", ctxStats: ctxStats,
 					})
 					continue
 				}
 			}
 			if err := budget.reserve(estimate, outLimit); err != nil {
-				return browserAgentPlan{}, "luna", &browserPlannerError{Kind: "budget_exhausted", Provider: "luna", Detail: err.Error()}
+				return browserAgentPlan{}, "luna", lastStats, &browserPlannerError{Kind: "budget_exhausted", Provider: "luna", Detail: err.Error()}
 			}
 			input := []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": userText}}}}
 			provLabel := "luna"
@@ -409,7 +458,7 @@ func (b *bridge) planBrowserTurn(
 			task.setProvider(provLabel, time.Now())
 			started := time.Now()
 			res, httpStatus, err := newTerraClient(cfg).createCustomToolResponse(
-				ctx, systemPrompt, input, outLimit, reasoningEffort, browserNextActionResponsesTool(), "browser_next_action",
+				ctx, systemPrompt, input, outLimit, reasoningEffort, respTools, "browser_next_action",
 			)
 			latencyMS := time.Since(started).Milliseconds()
 			if httpStatus == 0 {
@@ -443,7 +492,7 @@ func (b *bridge) planBrowserTurn(
 
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
-					return browserAgentPlan{}, "luna", err
+					return browserAgentPlan{}, "luna", lastStats, err
 				}
 				kind, errCode, errDetail := classifyProviderRequestError(err, httpStatus)
 				lastErr = &browserPlannerError{Kind: kind, Provider: "luna", HTTPStatus: httpStatus, Detail: errDetail}
@@ -452,7 +501,7 @@ func (b *bridge) planBrowserTurn(
 					provider: "luna", model: cfg.lunaModel, httpStatus: httpStatus,
 					completionStatus: res.Status, responseShape: res.ResponseShape, parseOutcome: "request_failed",
 					providerErrorCode: errCode, providerErrorDetail: errDetail,
-					fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: kind,
+					fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: kind, ctxStats: ctxStats,
 				})
 				continue
 			}
@@ -463,7 +512,7 @@ func (b *bridge) planBrowserTurn(
 				b.logBrowserPlannerAttempt(task, plannerAttemptDiag{
 					provider: "luna", model: cfg.lunaModel, httpStatus: httpStatus,
 					completionStatus: firstNonEmpty(res.Status, "completed"), responseShape: "refusal", parseOutcome: "refusal",
-					fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: "planner_refusal",
+					fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: "planner_refusal", ctxStats: ctxStats,
 				})
 				continue
 			}
@@ -503,35 +552,35 @@ func (b *bridge) planBrowserTurn(
 					provider: "luna", model: cfg.lunaModel, httpStatus: httpStatus,
 					completionStatus: firstNonEmpty(res.Status, "completed"), responseShape: res.ResponseShape, parseOutcome: parseOutcome,
 					providerErrorDetail: parseErr.Error(),
-					fallbackReason:      fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: kind,
+					fallbackReason:      fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: kind, ctxStats: ctxStats,
 				})
 				continue
 			}
 			b.logBrowserPlannerAttempt(task, plannerAttemptDiag{
 				provider: "luna", model: cfg.lunaModel, httpStatus: httpStatus,
 				completionStatus: firstNonEmpty(res.Status, "completed"), responseShape: res.ResponseShape, parseOutcome: "ok",
-				fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS,
+				fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, ctxStats: ctxStats,
 			})
-			return plan, "luna", nil
+			return plan, "luna", lastStats, nil
 		}
 
 		// Gemini native function-calling planner (primary when Luna is unset, or bounded fallback after Luna failure).
 		if err := budget.reserve(estimate, outLimit); err != nil {
 			if lastErr != nil {
-				return browserAgentPlan{}, "gemini", lastErr
+				return browserAgentPlan{}, "gemini", lastStats, lastErr
 			}
-			return browserAgentPlan{}, "gemini", &browserPlannerError{Kind: "budget_exhausted", Provider: "gemini", Detail: err.Error()}
+			return browserAgentPlan{}, "gemini", lastStats, &browserPlannerError{Kind: "budget_exhausted", Provider: "gemini", Detail: err.Error()}
 		}
 		task.setProvider("gemini", time.Now())
 		started := time.Now()
 		res, model, httpStatus, err := b.ai.generateFunctionCall(
 			ctx, b.ai.model, []geminiContent{textContent("user", userText)}, systemPrompt, outLimit, 0,
-			browserNextActionGeminiTool(), "browser_next_action",
+			gemTools, "browser_next_action",
 		)
 		latencyMS := time.Since(started).Milliseconds()
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
-				return browserAgentPlan{}, "gemini", err
+				return browserAgentPlan{}, "gemini", lastStats, err
 			}
 			kind, errCode, errDetail := classifyProviderRequestError(err, httpStatus)
 			lastErr = &browserPlannerError{Kind: kind, Provider: "gemini", HTTPStatus: httpStatus, Detail: errDetail}
@@ -540,7 +589,7 @@ func (b *bridge) planBrowserTurn(
 				provider: "gemini", model: model, httpStatus: httpStatus,
 				completionStatus: "failed", parseOutcome: "request_failed",
 				providerErrorCode: errCode, providerErrorDetail: errDetail,
-				fallbackReason: fallbackReason, attempt: attempt, latencyMS: latencyMS, terminationReason: kind,
+				fallbackReason: fallbackReason, attempt: attempt, latencyMS: latencyMS, terminationReason: kind, ctxStats: ctxStats,
 			})
 			continue
 		}
@@ -564,7 +613,7 @@ func (b *bridge) planBrowserTurn(
 			b.logBrowserPlannerAttempt(task, plannerAttemptDiag{
 				provider: "gemini", model: model, httpStatus: httpStatus,
 				completionStatus: "empty", responseShape: "empty", parseOutcome: "malformed_json",
-				fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: "planner_malformed",
+				fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: "planner_malformed", ctxStats: ctxStats,
 			})
 			continue
 		}
@@ -575,7 +624,7 @@ func (b *bridge) planBrowserTurn(
 			b.logBrowserPlannerAttempt(task, plannerAttemptDiag{
 				provider: "gemini", model: model, httpStatus: httpStatus,
 				completionStatus: "refusal", finishReason: finishReason, responseShape: "refusal", parseOutcome: "refusal",
-				fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: "planner_refusal",
+				fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: "planner_refusal", ctxStats: ctxStats,
 			})
 			continue
 		}
@@ -630,21 +679,21 @@ func (b *bridge) planBrowserTurn(
 				provider: "gemini", model: model, httpStatus: httpStatus,
 				completionStatus: completionStatus, finishReason: finishReason, responseShape: responseShape,
 				parseOutcome: parseOutcome, providerErrorDetail: parseErr.Error(),
-				fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: kind,
+				fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, terminationReason: kind, ctxStats: ctxStats,
 			})
 			continue
 		}
 		b.logBrowserPlannerAttempt(task, plannerAttemptDiag{
 			provider: "gemini", model: model, httpStatus: httpStatus,
 			completionStatus: completionStatus, finishReason: finishReason, responseShape: responseShape,
-			parseOutcome: "ok", fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS,
+			parseOutcome: "ok", fallbackReason: fallbackReason, attempt: attempt, usage: tu, latencyMS: latencyMS, ctxStats: ctxStats,
 		})
-		return plan, "gemini", nil
+		return plan, "gemini", lastStats, nil
 	}
 	if lastErr != nil {
-		return browserAgentPlan{}, lastErr.Provider, lastErr
+		return browserAgentPlan{}, lastErr.Provider, lastStats, lastErr
 	}
-	return browserAgentPlan{}, "", &browserPlannerError{Kind: "provider_unavailable", Detail: "all planner providers failed"}
+	return browserAgentPlan{}, "", lastStats, &browserPlannerError{Kind: "provider_unavailable", Detail: "all planner providers failed"}
 }
 
 func extractGeminiFunctionCalls(content geminiContent) []geminiFunctionCall {
@@ -792,13 +841,65 @@ func validateBrowserFinish(c taskClassification, objective string, world *browse
 			return fmt.Sprintf("Requested action on %q has not been performed yet.", c.ClickTarget)
 		}
 	}
+	if world.Research != nil && (world.Research.Intent.IsComparison || world.Research.RequiredCount >= 2) {
+		if ok, reason := world.Research.HasSufficientEvidence(); !ok && len(world.Research.NextCandidates) > 0 {
+			return reason
+		}
+	}
 	return ""
+}
+
+func isObservedBrowserURL(rawURL string, world *browserWorldState) bool {
+	target := canonicalizeURL(rawURL)
+	if target == "" {
+		return false
+	}
+	for _, it := range world.StructuredItems {
+		if canonicalizeURL(it.URL) == target {
+			return true
+		}
+	}
+	for _, ctrl := range world.Controls {
+		if canonicalizeURL(ctrl.Link) == target {
+			return true
+		}
+	}
+	if world.Research != nil {
+		for _, c := range world.Research.Candidates {
+			if c != nil && canonicalizeURL(c.URL) == target {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (b *bridge) validateAndBuildBrowserCommand(action browserAgentAction, world *browserWorldState, objective string) (command, string, error) {
 	op := strings.ToLower(strings.TrimSpace(action.Op))
 	if op == "" {
 		return command{}, "", errors.New("missing action op")
+	}
+	if op == "investigate_links" {
+		if len(action.URLs) == 0 {
+			return command{}, "", errors.New("investigate_links requires 1 to 3 observed urls")
+		}
+		if len(action.URLs) > 3 {
+			action.URLs = action.URLs[:3]
+		}
+		for _, raw := range action.URLs {
+			u := strings.TrimSpace(raw)
+			if !safeHTTPURL(u) {
+				return command{}, "", errors.New("unsafe or invalid URL in investigate_links")
+			}
+			if !isObservedBrowserURL(u, world) {
+				return command{}, "", errors.New("investigate_links URL was not observed on the page: " + truncateUTF8(u, 80))
+			}
+			destOrigin := originOfURL(u)
+			if world.AuthorizedOrigin != "" && destOrigin != world.AuthorizedOrigin {
+				return command{}, "", errors.New("blocked cross-origin investigate_links URL: " + destOrigin)
+			}
+		}
+		return command{Command: "browser_dom_action", Operation: "investigate_links"}, strings.Join(action.URLs, ","), nil
 	}
 	cmd := command{
 		Command:       "browser_dom_action",
@@ -815,6 +916,7 @@ func (b *bridge) validateAndBuildBrowserCommand(action browserAgentAction, world
 		Condition:     strings.TrimSpace(action.Condition),
 		Value:         action.Value,
 		Limit:         action.Limit,
+		Offset:        action.Offset,
 		TimeoutMs:     action.TimeoutMs,
 		ObservationID: world.ObservationID,
 	}
@@ -927,6 +1029,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	taskID := status.TaskID
 	objective := status.Objective
 	world := newBrowserWorldState(task.deviceID, taskID, objective)
+	defer world.Release()
 	if c.TargetSite != "" {
 		world.AuthorizedOrigin = originOfURL(c.TargetSite)
 	}
@@ -974,6 +1077,9 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		maxInputTokens: max(4000, b.aiConfig.maxVisualInputTokens),
 		maxTotalTokens: max(6000, b.aiConfig.maxVisualTotalTokens),
 	}
+	maxToolCalls := max(10, b.aiConfig.maxVisualCalls)
+	browserOpsCount := 0
+	var lastCtxStats contextPromptStats
 	finalizationReserve := min(2000, max(1200, budget.maxTotalTokens/5))
 	taskStarted := time.Now()
 	var nativeLatencyMS int64
@@ -1004,6 +1110,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		if stepCmd.Browser == "" {
 			stepCmd.Browser = "default"
 		}
+		browserOpsCount++
 		task.setStatus("running", "Browser: "+stepCmd.Operation, time.Now())
 		b.notifyBrowserTask(task.deviceID, taskID, "running", objective, "Browser: "+stepCmd.Operation, "")
 		stepCtx, cancelStep := context.WithTimeout(agentCtx, browserCommandTimeout)
@@ -1065,6 +1172,19 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	}
 
 	buildTelemetry := func() browserTaskTelemetry {
+		dupActions := 0
+		if world.LoopGuard != nil {
+			dupActions = world.LoopGuard.suppressed
+		}
+		cacheHits := 0
+		if world.Snapshots != nil {
+			cacheHits = world.Snapshots.hits
+		}
+		reqComp, reqTot := 0, 0
+		if world.Research != nil {
+			reqComp = world.Research.CompletedCount
+			reqTot = world.Research.RequiredCount
+		}
 		return browserTaskTelemetry{
 			TotalElapsedMS:                 time.Since(taskStarted).Milliseconds(),
 			NativeLatencyMS:                nativeLatencyMS,
@@ -1075,6 +1195,18 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			UniquePagesVisited:             len(world.Memory.VisitedURLs),
 			UsefulFindingsCollected:        len(world.Memory.VerifiedFacts),
 			DuplicateObservationsPrevented: world.Memory.DuplicateObservationsPrevented,
+			DuplicateActionsPrevented:      dupActions,
+			RawDOMElements:                 lastCtxStats.RawDOMElements,
+			FilteredElements:               lastCtxStats.FilteredElements,
+			RelevantRecords:                lastCtxStats.RelevantRecords,
+			RawObservationBytes:            lastCtxStats.RawObservationBytes,
+			CompressedObservationBytes:     lastCtxStats.CompressedObservationBytes,
+			ToolSchemaTokens:               lastCtxStats.ToolSchemaTokens,
+			EstimatedInputTokens:           lastCtxStats.EstimatedInputTokens,
+			CacheHits:                      cacheHits,
+			BrowserOperations:              browserOpsCount,
+			RequirementsCompleted:          reqComp,
+			RequirementsTotal:              reqTot,
 			InferenceRequests:              inferenceRequests,
 			TotalTokens:                    totalUsage.TotalTokens,
 			EstimatedCostINR:               task.snapshot().EstimatedCostINR,
@@ -1121,11 +1253,18 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 
 	finishPartialOrFail := func(state, msg, reason string) {
 		cleanupAgentTabs()
+		if world.Research != nil && world.Research.DiscoveredCount > 0 && state == "failed" {
+			state = "partially_completed"
+		}
 		if len(world.Memory.VerifiedFacts) > 0 && state == "failed" {
 			state = "partially_completed"
 		}
 		fullMsg := msg
-		if len(world.Memory.VerifiedFacts) > 0 {
+		if world.Research != nil && (world.Research.Intent.IsComparison || world.Research.RequiredCount >= 2) && world.Research.DiscoveredCount > 0 {
+			if cmp := world.Research.BuildGroundedComparisonAnswer(); cmp != "" {
+				fullMsg = cmp + "\n\nNote: " + msg
+			}
+		} else if len(world.Memory.VerifiedFacts) > 0 {
 			fullMsg = strings.Join(world.Memory.VerifiedFacts, "; ") + ". Stopped: " + msg
 		}
 		tel := buildTelemetry()
@@ -1373,17 +1512,24 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		// report immediately instead of burning extra exploration turns (e.g. Instagram followers/following).
 		if satisfied, matched, _ := checkDeliverablesSatisfied(world, c); satisfied && len(matched) > 0 {
 			finalAnswer := strings.Join(matched, ", ")
-			if world.Title != "" {
+			if world.Research != nil && (world.Research.Intent.IsComparison || world.Research.RequiredCount >= 2) {
+				if cmp := world.Research.BuildGroundedComparisonAnswer(); cmp != "" {
+					finalAnswer = cmp
+				}
+			} else if world.Title != "" {
 				finalAnswer = fmt.Sprintf("%s: %s", world.Title, finalAnswer)
 			}
 			finishOK(finalAnswer, providerUsed)
 			return
 		}
 
-		// Reserve finalization budget: if exploration budget is exhausted, return collected verified findings.
-		if budget.totalUsed >= budget.maxTotalTokens-finalizationReserve && len(world.Memory.VerifiedFacts) > 0 {
-			partial := "Collected verified findings before budget limit: " + strings.Join(world.Memory.VerifiedFacts, "; ")
-			finishPartialOrFail("partially_completed", partial, "budget_exhausted")
+		// Reserve finalization budget or enforce VISUAL_MAX_TOOL_CALLS ceiling cleanly.
+		if browserOpsCount >= maxToolCalls {
+			finishPartialOrFail("partially_completed", "Reached maximum browser operation limit.", "tool_call_budget_exhausted")
+			return
+		}
+		if budget.totalUsed >= budget.maxTotalTokens-finalizationReserve && (len(world.Memory.VerifiedFacts) > 0 || (world.Research != nil && world.Research.DiscoveredCount > 0)) {
+			finishPartialOrFail("partially_completed", "Reached token budget reserve; returning verified evidence.", "budget_exhausted")
 			return
 		}
 
@@ -1401,8 +1547,11 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 
 		inferenceRequests++
 		planStarted := time.Now()
-		planTurn, usedProv, planErr := b.planBrowserTurn(agentCtx, task, world, &budget, &totalUsage, prevSentHash, lastFrameHint)
+		planTurn, usedProv, turnStats, planErr := b.planBrowserTurnWithStats(agentCtx, task, world, &budget, &totalUsage, turn, prevSentHash, lastFrameHint)
 		aiLatencyMS += time.Since(planStarted).Milliseconds()
+		if turnStats.RawObservationBytes > 0 {
+			lastCtxStats = turnStats
+		}
 		prevSentHash = world.StateHash
 		lastFrameHint = ""
 		if planErr != nil {
@@ -1467,6 +1616,11 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				}
 				if res != "" {
 					world.Memory.addFact(res)
+				}
+				if world.Research != nil && (world.Research.Intent.IsComparison || world.Research.RequiredCount >= 2) && len(res) < 60 {
+					if cmp := world.Research.BuildGroundedComparisonAnswer(); cmp != "" {
+						res = cmp
+					}
 				}
 				finishOK(firstNonEmpty(res, ev), usedProv)
 				return
@@ -1547,6 +1701,85 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				break
 			}
 
+			// Action-fingerprint loop guard (blocks repeated searches across slight state changes,
+			// navigation ping-pong, bottom scrolling, and repeated failed clicks/extractors).
+			scrollAtBottom := world.ScrollInfo != nil && world.ScrollInfo.AtBottom
+			if blocked, reason := world.LoopGuard.Check(cmd.Operation, firstNonEmpty(targetLabel, cmd.Direction), cmd.Query, cmd.URL, world.AuthorizedOrigin, world.DocumentID, world.StateHash, scrollAtBottom); blocked {
+				world.Memory.ConsecutiveNoProgress++
+				world.Memory.recordAction(browserActionRecord{
+					Turn: turn, Approach: world.Memory.CurrentApproach, Operation: cmd.Operation, Target: targetLabel,
+					OK: false, ErrorCode: "duplicate_action_prevented", Summary: reason, StateHash: world.StateHash,
+				})
+				needReplan = true
+				break
+			}
+
+			// Bounded deterministic read-only multi-link investigation: open up to 3 observed
+			// candidate URLs in background tabs, extract structured specs + text in parallel,
+			// merge into researchTaskMemory, and close temporary agent tabs cleanly.
+			if cmd.Operation == "investigate_links" {
+				origTabID := world.TabID
+				var openedTabIDs []int
+				urls := act.URLs
+				if len(urls) > 3 {
+					urls = urls[:3]
+				}
+				for _, u := range urls {
+					if browserOpsCount+2 > maxToolCalls || agentCtx.Err() != nil {
+						break
+					}
+					oRep, oData, _, oErr := execStep(command{Operation: "open_tab", URL: u}, "investigate_open_tab", "none")
+					if oErr == nil && oRep.OK && oData.TabID > 0 {
+						openedTabIDs = append(openedTabIDs, oData.TabID)
+						if world.Memory.Tabs[oData.TabID] != nil {
+							world.Memory.Tabs[oData.TabID].AgentCreated = true
+						}
+					}
+				}
+				investigated := 0
+				if len(openedTabIDs) > 0 {
+					results := extractBackgroundTabsParallel(agentCtx, openedTabIDs, func(pCtx context.Context, tabID int) (commandReply, browserReplyData, error) {
+						r, d, _, e := execStep(command{Operation: "read_tab", Value: tabID, Target: "extract"}, "investigate_read_tab", "none")
+						return r, d, e
+					})
+					for _, pr := range results {
+						if pr.Err == nil && pr.Reply.OK {
+							investigated++
+							if world.Research != nil {
+								var items []browserStructuredItem
+								if pr.Data.StructuredData != nil {
+									items = pr.Data.StructuredData.Items
+								}
+								world.Research.IngestObservation(pr.Data.PageURL, pr.Data.PageTitle, pr.Data.VisibleText, items, true)
+							}
+						}
+					}
+					for _, tabID := range openedTabIDs {
+						if agentCtx.Err() == nil {
+							_, _, _, _ = execStep(command{Operation: "close_tab", Value: tabID}, "investigate_close_tab", "none")
+							if ts := world.Memory.Tabs[tabID]; ts != nil {
+								ts.AgentCreated = false
+							}
+						}
+					}
+					if origTabID > 0 && agentCtx.Err() == nil {
+						_, _, _, _ = execStep(command{Operation: "switch_tab", Value: origTabID}, "investigate_restore_tab", "none")
+					}
+				}
+				mutatedSinceObserve = true
+				world.Memory.ConsecutiveDuplicateObserves = 0
+				if investigated > 0 {
+					world.Memory.ConsecutiveNoProgress = 0
+				}
+				summary := fmt.Sprintf("Investigated %d/%d candidate link(s) in background tabs.", investigated, len(urls))
+				world.Memory.recordAction(browserActionRecord{
+					Turn: turn, Approach: world.Memory.CurrentApproach, Operation: "investigate_links",
+					Target: fmt.Sprintf("%d links", len(urls)), OK: investigated > 0, Summary: summary, StateHash: world.StateHash,
+				})
+				cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:investigate_links")
+				break
+			}
+
 			// Loop / repeated-no-progress detector: switch approach instead of endlessly clicking the same control.
 			repeatKey := fmt.Sprintf("%s|%s|%s", world.StateHash, cmd.Operation, strings.ToLower(targetLabel))
 			world.RepeatedActions[repeatKey]++
@@ -1567,6 +1800,16 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			prevStateBeforeAct := world.StateHash
 			stepRoute := "agent_" + cmd.Operation
 			reply, data, attempted, err := execStep(cmd, stepRoute, usedProv)
+			if world.LoopGuard != nil {
+				world.LoopGuard.RecordOutcome(cmd.Operation, firstNonEmpty(targetLabel, cmd.Direction), world.DocumentID, prevStateBeforeAct, err == nil && reply.OK)
+				if cmd.Operation == "search" && err == nil && reply.OK {
+					itemCnt := 0
+					if data.StructuredData != nil {
+						itemCnt = len(data.StructuredData.Items)
+					}
+					world.LoopGuard.RecordSearch(world.AuthorizedOrigin, cmd.Query, itemCnt)
+				}
+			}
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(agentCtx.Err(), context.Canceled) {
 					finishPartialOrFail("cancelled", "Browser task cancelled.", "cancelled")

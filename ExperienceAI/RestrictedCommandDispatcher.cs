@@ -146,6 +146,9 @@ public sealed class RemoteCommand
     [JsonPropertyName("limit")]
     public int? Limit { get; set; }
 
+    [JsonPropertyName("offset")]
+    public int? Offset { get; set; }
+
     [JsonPropertyName("group")]
     public string? Group { get; set; }
 

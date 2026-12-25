@@ -38,9 +38,10 @@ export class BrowserActionError extends Error{
 export const allowedKey=z.enum(['Enter','Escape','Tab','ArrowDown','ArrowUp','ArrowLeft','ArrowRight','Space','PageDown','PageUp','Home','End'])
 export const waitCondition=z.enum(['settled','url_changed','text_appears','control_appears','dialog_closed'])
 export const step=z.union([
- z.strictObject({op:z.enum(['read','article','title','check_playback','paragraphs','tables','links','controls','status','observe','tabs','reload','back','forward','close','snapshot','capture_tab'])}),
+ z.strictObject({op:z.enum(['article','title','check_playback','paragraphs','tables','links','controls','status','observe','tabs','reload','back','forward','close','snapshot','capture_tab'])}),
+ z.strictObject({op:z.literal('read'),offset:z.number().int().min(0).max(50000).optional(),limit:z.number().int().min(100).max(4000).optional()}),
  z.strictObject({op:z.literal('headings'),limit:z.number().int().min(1).max(50).optional()}),
- z.strictObject({op:z.literal('extract_structured'),target:name.optional()}),
+ z.strictObject({op:z.literal('extract_structured'),target:name.optional(),offset:z.number().int().min(0).max(500).optional(),limit:z.number().int().min(1).max(30).optional()}),
  z.strictObject({op:z.enum(['navigate','open']),url}),
  z.strictObject({op:z.literal('switch'),tab:z.number().int().positive()}),
  z.strictObject({op:z.literal('switch'),target:name}),
@@ -68,6 +69,7 @@ export type ControlState={
  disabled?:boolean
  value?:string
 }
+export type ControlRegion='main'|'chrome'|'aside'|'dialog'
 export type Control={
  id:string
  name:string
@@ -75,6 +77,7 @@ export type Control={
  link?:string
  kind?:ControlKind
  searchScope?:'global'|'local_filter'
+ region?:ControlRegion
  description?:string
  group?:string
  landmark?:string
@@ -90,17 +93,26 @@ export type ScrollInfo={
  scrollableContainers:number
 }
 export type StructuredItem={
- kind:'card'|'product'|'repo'|'profile'|'link'|'pagination'|'meta'
+ id?:string
+ kind:'card'|'product'|'repo'|'profile'|'link'|'pagination'|'meta'|'article'|'table'|'form'|'doc'
  title:string
  value?:string
  meta?:string
  url?:string
+ attrs?:Record<string,string>
+ actionId?:string
+ region?:ControlRegion
 }
 export type StructuredData={
  items:StructuredItem[]
  profileMetrics?:Record<string,string>
  pagination?:string[]
  metadata?:Record<string,string>
+ totalCount?:number
+ offset?:number
+ truncated?:boolean
+ rawElementCount?:number
+ filteredElementCount?:number
 }
 export type LandmarkSummary={role:string,label:string,count:number}
 export type ViewportInfo={width:number,height:number,scrollX:number,scrollY:number,pageWidth:number,pageHeight:number}
@@ -166,6 +178,11 @@ export type Evidence={
  observedQuery?:string,
  scrollInfo?:ScrollInfo,
  structuredData?:StructuredData,
+ rawElementCount?:number,
+ filteredElementCount?:number,
+ contentOffset?:number,
+ contentTotalLength?:number,
+ contentTruncated?:boolean,
  tabId?:number,
  readyMs:number,
  queryMs:number,

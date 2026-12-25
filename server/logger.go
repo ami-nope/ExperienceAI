@@ -78,8 +78,16 @@ type logRecord struct {
 	ParseOutcome        string                     `json:"parse_outcome,omitempty"`
 	ProviderErrorCode   string                     `json:"provider_error_code,omitempty"`
 	ProviderErrorDetail string                     `json:"provider_error_detail,omitempty"`
-	PlannerAttempts     int                        `json:"planner_attempts,omitempty"`
-	VisualInference     *visualInferenceDiagnostic `json:"visual_inference,omitempty"`
+	PlannerAttempts            int                        `json:"planner_attempts,omitempty"`
+	RawDOMElements             int                        `json:"raw_dom_elements,omitempty"`
+	FilteredElements           int                        `json:"filtered_elements,omitempty"`
+	RelevantRecords            int                        `json:"relevant_records,omitempty"`
+	RawObservationBytes        int                        `json:"raw_observation_bytes,omitempty"`
+	CompressedObservationBytes int                        `json:"compressed_observation_bytes,omitempty"`
+	ToolSchemaTokens           int                        `json:"tool_schema_tokens,omitempty"`
+	EstimatedInputTokens       int                        `json:"estimated_input_tokens,omitempty"`
+	DuplicateActionsPrevented  int                        `json:"duplicate_actions_prevented,omitempty"`
+	VisualInference            *visualInferenceDiagnostic `json:"visual_inference,omitempty"`
 }
 
 type jsonLineLogger struct {

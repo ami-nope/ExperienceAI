@@ -543,6 +543,7 @@ internal static class BrowserCompanion
                 direction = command.Direction,
                 value = command.Value,
                 limit = command.Limit,
+                offset = command.Offset,
                 elementId = command.ElementId,
                 group = command.Group,
                 key = command.Key,

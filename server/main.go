@@ -247,6 +247,7 @@ type command struct {
 	Shortcut            string `json:"shortcut,omitempty"`
 	Refresh             bool   `json:"refresh,omitempty"`
 	Limit               int    `json:"limit,omitempty"`
+	Offset              int    `json:"offset,omitempty"`
 	Group               string `json:"group,omitempty"`
 	Condition           string `json:"condition,omitempty"`
 	TimeoutMs           int    `json:"timeout_ms,omitempty"`
@@ -998,7 +999,10 @@ func validCommand(requested command) bool {
 		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox") {
 			return false
 		}
-		if requested.Limit < 0 || requested.Limit > 50 {
+		if requested.Limit < 0 || requested.Limit > 4000 {
+			return false
+		}
+		if requested.Offset < 0 || requested.Offset > 50000 {
 			return false
 		}
 		if requested.TimeoutMs < 0 || requested.TimeoutMs > 12000 {
