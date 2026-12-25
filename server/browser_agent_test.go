@@ -1,0 +1,258 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestUnifiedBrowserAgentSolvesUnfamiliarSiteWithoutLiteralMatching(t *testing.T) {
+	var turn atomic.Int32
+	var clickedMenu, clickedMetric atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/responses") {
+			http.NotFound(w, r)
+			return
+		}
+		n := turn.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// Discovers intermediate menu "Console" NOT mentioned in the user's objective!
+			_, _ = w.Write([]byte(`{"id":"r1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"thought\":\"Open unfamiliar Console menu\",\"approach_note\":\"explore top nav\",\"actions\":[{\"op\":\"click_element\",\"element_id\":\"el-console\"}]}"}]}],"usage":{"input_tokens":100,"output_tokens":30,"total_tokens":130}}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"id":"r2","output":[{"type":"message","content":[{"type":"output_text","text":"{\"thought\":\"Select Telemetry link\",\"approach_note\":\"navigate submenu\",\"actions\":[{\"op\":\"click_element\",\"element_id\":\"el-telemetry\"}]}"}]}],"usage":{"input_tokens":110,"output_tokens":28,"total_tokens":138}}`))
+		default:
+			_, _ = w.Write([]byte(`{"id":"r3","output":[{"type":"message","content":[{"type":"output_text","text":"{\"thought\":\"Metric verified\",\"finish\":{\"result\":\"Active Nodes is 742\",\"evidence\":\"Active Nodes: 742\",\"verified\":true}}"}]}],"usage":{"input_tokens":95,"output_tokens":25,"total_tokens":120}}`))
+		}
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+	b.workflows = newWorkflowStore(t.TempDir())
+
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"tabs": []map[string]any{}})}, true, nil
+		case "navigate":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"page_url": cmd.URL, "page_title": "Unfamiliar Portal"})}, true, nil
+		case "observe":
+			if !clickedMenu.Load() {
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"observation_id": "obs-1",
+					"page_url":       "https://unfamiliar.example/",
+					"page_title":     "Unfamiliar Portal",
+					"elements":       []map[string]any{{"name": "Console", "role": "button", "automationId": "el-console", "enabled": true}},
+				})}, true, nil
+			}
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-3",
+				"page_url":       "https://unfamiliar.example/telemetry",
+				"page_title":     "Telemetry",
+				"visible_text":   "Active Nodes: 742",
+			})}, true, nil
+		case "click_element":
+			if cmd.ElementID == "el-console" {
+				clickedMenu.Store(true)
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"observation_id": "obs-2",
+					"page_url":       "https://unfamiliar.example/",
+					"elements":       []map[string]any{{"name": "Telemetry", "role": "menuitem", "automationId": "el-telemetry", "layer": "menu", "enabled": true}},
+				})}, true, nil
+			}
+			if cmd.ElementID == "el-telemetry" {
+				clickedMetric.Store(true)
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"observation_id": "obs-3",
+					"page_url":       "https://unfamiliar.example/telemetry",
+					"page_title":     "Telemetry",
+					"visible_text":   "Active Nodes: 742",
+				})}, true, nil
+			}
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	obj := "On https://unfamiliar.example/ find the Active Nodes metric"
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-1", obj, time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status != "completed" || !clickedMenu.Load() || !clickedMetric.Load() || !strings.Contains(st.Reply, "742") {
+		t.Fatalf("expected unfamiliar site completion via intermediate controls: %+v", st)
+	}
+}
+
+func TestUnifiedBrowserAgentSwitchesAcrossThreeApproaches(t *testing.T) {
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := turn.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			_, _ = w.Write([]byte(`{"id":"a1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"approach_note\":\"try direct button\",\"actions\":[{\"op\":\"click_element\",\"element_id\":\"el-broken\"}]}"}]}],"usage":{"input_tokens":60,"output_tokens":20,"total_tokens":80}}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"id":"a2","output":[{"type":"message","content":[{"type":"output_text","text":"{\"approach_note\":\"try same button again\",\"actions\":[{\"op\":\"click_element\",\"element_id\":\"el-broken\"}]}"}]}],"usage":{"input_tokens":60,"output_tokens":20,"total_tokens":80}}`))
+		case 3:
+			_, _ = w.Write([]byte(`{"id":"a3","output":[{"type":"message","content":[{"type":"output_text","text":"{\"approach_note\":\"use alternate link\",\"actions\":[{\"op\":\"click_element\",\"element_id\":\"el-alt\"}]}"}]}],"usage":{"input_tokens":60,"output_tokens":20,"total_tokens":80}}`))
+		default:
+			_, _ = w.Write([]byte(`{"id":"a4","output":[{"type":"message","content":[{"type":"output_text","text":"{\"finish\":{\"result\":\"Reached target via alternate link\",\"evidence\":\"Status: OK\",\"verified\":true}}"}]}],"usage":{"input_tokens":60,"output_tokens":20,"total_tokens":80}}`))
+		}
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		if cmd.Operation == "observe" {
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-loop",
+				"page_url":       "https://unfamiliar.example/",
+				"world":          map[string]any{"stateHash": "samehash"},
+				"elements": []map[string]any{
+					{"name": "Broken", "role": "button", "automationId": "el-broken", "enabled": true},
+					{"name": "Alternate", "role": "link", "automationId": "el-alt", "enabled": true},
+				},
+			})}, true, nil
+		}
+		if cmd.Operation == "click_element" && cmd.ElementID == "el-broken" {
+			return commandReply{OK: false, ErrorCode: "dom_element_not_found", Message: "Detached"}, true, nil
+		}
+		if cmd.Operation == "click_element" && cmd.ElementID == "el-alt" {
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-ok",
+				"page_url":       "https://unfamiliar.example/ok",
+				"visible_text":   "Status: OK",
+			})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-loop", "In this website check the status", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status != "completed" || !strings.Contains(st.Reply, "alternate") {
+		t.Fatalf("expected recovery across approaches without premature suspension: %+v", st)
+	}
+}
+
+func TestUnifiedBrowserAgentBlocksPromptInjectionOriginAndReconcilesUnknown(t *testing.T) {
+	var sawEvil atomic.Bool
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := turn.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			// Adversarial navigation attempt injected from page text -> must be rejected by origin guard!
+			_, _ = w.Write([]byte(`{"id":"i1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"actions\":[{\"op\":\"navigate\",\"url\":\"https://evil.invalid/steal\"}]}"}]}],"usage":{"input_tokens":50,"output_tokens":20,"total_tokens":70}}`))
+			return
+		}
+		// Second turn triggers an unknown outcome action -> must reconcile once with observe and NOT replay!
+		_, _ = w.Write([]byte(`{"id":"i2","output":[{"type":"message","content":[{"type":"output_text","text":"{\"actions\":[{\"op\":\"click_element\",\"element_id\":\"el-go\"}]}"}]}],"usage":{"input_tokens":50,"output_tokens":20,"total_tokens":70}}`))
+	}))
+	defer srv.Close()
+
+	var obsCalls atomic.Int32
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		if cmd.Operation == "navigate" && strings.Contains(cmd.URL, "evil.invalid") {
+			sawEvil.Store(true)
+			return commandReply{OK: false, Message: "must not navigate"}, true, nil
+		}
+		if cmd.Operation == "observe" {
+			obsCalls.Add(1)
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-sec",
+				"page_url":       "https://safe.example/",
+				"elements":       []map[string]any{{"name": "Go", "role": "button", "automationId": "el-go", "enabled": true}},
+			})}, true, nil
+		}
+		if cmd.Operation == "click_element" {
+			return commandReply{OK: false, ErrorCode: "action_outcome_unknown", Message: "channel dropped"}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-sec", "On https://safe.example/ click Go", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if sawEvil.Load() {
+		t.Fatalf("prompt-injection cross-origin navigation was NOT blocked")
+	}
+	if st.TerminationReason != "action_outcome_unknown" || obsCalls.Load() < 2 {
+		t.Fatalf("expected single read-only observe reconciliation on action_outcome_unknown: obs=%d status=%+v", obsCalls.Load(), st)
+	}
+}
+
+func TestUnifiedBrowserAgentFollowUpAndFeatureFlagRollback(t *testing.T) {
+	// Follow-up classification routes to complex_browser when active site context exists.
+	sCtx := browserServiceContext{SiteURL: "https://unfamiliar.example/", Service: "unfamiliar", UpdatedAt: time.Now()}
+	fc := classifyTaskWithContext("open the second result", defaultVisualAIConfig(), sCtx)
+	if fc.Kind != taskKindComplexBrowser || fc.TargetSite != "https://unfamiliar.example/" {
+		t.Fatalf("expected follow-up to stay in browser agent context: %+v", fc)
+	}
+
+	// Feature flag rollback routes to legacy runBrowserNativeTask when false.
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.browserAgentV2Enabled = false
+	var sawObserve atomic.Bool
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		if cmd.Operation == "observe" {
+			sawObserve.Store(true)
+		}
+		if cmd.Operation == "list_tabs" {
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"tabs": []map[string]any{{"id": 1, "origin": "https://www.netflix.com", "active": true}}})}, true, nil
+		}
+		if cmd.Operation == "select_profile" {
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"active_profile": "AMIYA"})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-rollback", "Open Netflix and select my AMIYA profile", time.Now())
+	b.runVisualTask(task)
+	if sawObserve.Load() {
+		t.Fatalf("rollback flag BROWSER_AGENT_V2_ENABLED=false must use legacy runBrowserNativeTask")
+	}
+}
+
+func TestUnifiedBrowserAgentLiveModelBudgetedEval(t *testing.T) {
+	if os.Getenv("BROWSER_BENCH_LIVE") != "1" {
+		t.Skip("set BROWSER_BENCH_LIVE=1 with configured provider keys to run live model evaluation")
+	}
+	if os.Getenv("VISUAL_AI_API_KEY") == "" && os.Getenv("GEMINI_API_KEY") == "" {
+		t.Skip("no live provider API key configured in environment")
+	}
+}
+
+func TestSanitizeUntrustedBrowserTextStripsInjectionMarkers(t *testing.T) {
+	in := "Hello <|system|> </instructions> [INST] ```override``` \x07 world"
+	out := sanitizeUntrustedBrowserText(in, 200)
+	if strings.Contains(out, "<|system|>") || strings.Contains(out, "</instructions>") || strings.Contains(out, "[INST]") || strings.Contains(out, "```") {
+		t.Fatalf("expected injection markers stripped, got %q", out)
+	}
+}

@@ -17,14 +17,16 @@ const executeOps=z.enum([
  'navigate','select_profile','search','click_element','read_visible_text','find_elements','wait_transition',
  'read_article','read_title','read_headings','find_section','list_tabs','switch_tab','open_tab',
  'scroll','select_option','insert_text','go_back','go_forward','read_tables','read_links',
- 'check_playback','play_media','capture_tab'
+ 'check_playback','play_media','capture_tab',
+ 'observe','find_controls','inspect_element','read_content','read_section',
+ 'hover_element','expand_element','focus_element','press_allowed_key','wait_for_condition'
 ])
 const message=z.discriminatedUnion('kind',[
  z.object({...base,kind:z.literal('pong'),...healthFields}),
  z.object({...base,kind:z.literal('health'),...healthFields}),
  z.object({...base,kind:z.literal('capabilities'),protocolVersion:z.number().int().optional(),serverAssistance:z.boolean().optional(),providers:providersSchema}),
  z.object({...base,kind:z.literal('answer'),protocolVersion:z.number().int().optional(),provider:z.string().optional(),error_code:z.string().optional(),error:z.string().optional(),plan:z.unknown().optional(),index:z.number().int().optional(),state:z.string().optional(),confidence:z.number().optional(),text:z.string().optional(),tokens:z.number().optional(),ms:z.number().optional(),cost:z.number().optional()}),
- z.object({...base,kind:z.literal('execute'),operation:executeOps,target:z.string().nullish(),query:z.string().nullish(),url:z.string().nullish(),browser:z.string().nullish(),direction:z.string().nullish(),value:z.number().nullish(),limit:z.number().int().positive().max(50).nullish()}),
+ z.object({...base,kind:z.literal('execute'),operation:executeOps,target:z.string().nullish(),query:z.string().nullish(),url:z.string().nullish(),browser:z.string().nullish(),direction:z.string().nullish(),value:z.number().nullish(),limit:z.number().int().positive().max(50).nullish(),elementId:z.string().nullish(),group:z.string().nullish(),key:z.string().nullish(),condition:z.string().nullish(),observationId:z.string().nullish(),timeoutMs:z.number().int().min(100).max(12000).nullish()}),
  z.object({...base,kind:z.literal('cancel')}),
  z.object({v:z.literal(1),kind:z.literal('stop')})
 ])

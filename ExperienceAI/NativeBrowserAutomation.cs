@@ -5,7 +5,18 @@ using System.Windows.Automation;
 
 namespace ExperienceAI;
 
-internal sealed record BrowserElementInfo(string Name, string Role, string AutomationId, bool Enabled);
+internal sealed record BrowserElementInfo(
+    string Name,
+    string Role,
+    string AutomationId,
+    bool Enabled,
+    string? Group = null,
+    string? Landmark = null,
+    string? Layer = null,
+    string? Description = null,
+    string? Kind = null,
+    bool? IsNew = null,
+    JsonElement? State = null);
 
 internal sealed record BrowserHeadingInfo(int Level, string Text);
 
@@ -53,6 +64,16 @@ internal sealed record BrowserDomResult(
     BrowserPlaybackInfo? Playback = null,
     string? ActiveProfile = null,
     BrowserFrameInfo? Frame = null,
+    string? ObservationId = null,
+    string? DocumentId = null,
+    int? Generation = null,
+    JsonElement? World = null,
+    JsonElement? Landmarks = null,
+    JsonElement? Viewport = null,
+    string? DialogText = null,
+    JsonElement? Inspected = null,
+    bool? Changed = null,
+    string? OutcomeSummary = null,
     bool AlreadyCompleted = false);
 
 internal interface IBrowserAutomationBackend
@@ -450,7 +471,9 @@ internal sealed class NativeBrowserAutomationCapability(
             "navigate" or "find_elements" or "click_element" or "select_profile" or "search" or "wait_transition" or "read_visible_text" or
             "read_article" or "read_title" or "read_headings" or "find_section" or "list_tabs" or "switch_tab" or "open_tab" or
             "scroll" or "select_option" or "insert_text" or "go_back" or "go_forward" or "read_tables" or "read_links" or
-            "check_playback" or "play_media" or "capture_tab"))
+            "check_playback" or "play_media" or "capture_tab" or
+            "observe" or "find_controls" or "inspect_element" or "read_content" or "read_section" or
+            "hover_element" or "expand_element" or "focus_element" or "press_allowed_key" or "wait_for_condition"))
         {
             return Failure(command,
                 "operation is not on the browser_dom_action allowlist.",
@@ -520,6 +543,16 @@ internal sealed class NativeBrowserAutomationCapability(
             playback = res.Playback,
             active_profile = res.ActiveProfile,
             frame = res.Frame,
+            observation_id = res.ObservationId,
+            document_id = res.DocumentId,
+            generation = res.Generation,
+            world = res.World,
+            landmarks = res.Landmarks,
+            viewport = res.Viewport,
+            dialog_text = res.DialogText,
+            inspected = res.Inspected,
+            changed = res.Changed,
+            outcome_summary = res.OutcomeSummary,
             already_completed = res.AlreadyCompleted,
             timings = res.Timings,
             loading = res.Loading,

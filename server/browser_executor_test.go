@@ -848,6 +848,7 @@ func TestBrowserRecoveryLadderStageDLunaResponsesValidatedAgainstDOM(t *testing.
 	b.visualAICfg.decisionsEnabled = false
 	b.visualAICfg.lunaEnabled = true
 	b.visualAICfg.useComputerTool = false
+	b.visualAICfg.browserAgentV2Enabled = false
 
 	var clicked string
 	var searchCount atomic.Int32
@@ -915,6 +916,7 @@ func TestBrowserRecoveryLadderStageEScopedTabCaptureNeverUsesDesktopScreenshot(t
 	b.visualAICfg.lunaEnabled = true
 	b.visualAICfg.escalationEnabled = false
 	b.visualAICfg.useComputerTool = false
+	b.visualAICfg.browserAgentV2Enabled = false
 
 	imgB64, w, h := testValidJPEGData()
 	var clicked string

@@ -28,27 +28,97 @@ type browserFrameData struct {
 	Image     string `json:"image"`
 }
 
+type browserControlState struct {
+	Focused  *bool  `json:"focused,omitempty"`
+	Selected *bool  `json:"selected,omitempty"`
+	Expanded *bool  `json:"expanded,omitempty"`
+	Checked  *bool  `json:"checked,omitempty"`
+	Disabled *bool  `json:"disabled,omitempty"`
+	Value    string `json:"value,omitempty"`
+}
+
+type browserLandmark struct {
+	Role  string `json:"role"`
+	Label string `json:"label,omitempty"`
+	Count int    `json:"count"`
+}
+
+type browserViewport struct {
+	Width      int `json:"width"`
+	Height     int `json:"height"`
+	ScrollX    int `json:"scrollX"`
+	ScrollY    int `json:"scrollY"`
+	PageWidth  int `json:"pageWidth"`
+	PageHeight int `json:"pageHeight"`
+}
+
+type browserWorldSnapshot struct {
+	ObservationID string            `json:"observationId,omitempty"`
+	TabID         int               `json:"tabId,omitempty"`
+	WindowID      int               `json:"windowId,omitempty"`
+	FrameID       int               `json:"frameId"`
+	DocumentID    string            `json:"documentId,omitempty"`
+	Generation    int               `json:"generation,omitempty"`
+	URL           string            `json:"url,omitempty"`
+	Title         string            `json:"title,omitempty"`
+	ReadyState    string            `json:"readyState,omitempty"`
+	Loading       bool              `json:"loading"`
+	Dialogs       int               `json:"dialogs"`
+	DialogText    string            `json:"dialogText,omitempty"`
+	ActiveLayer   string            `json:"activeLayer,omitempty"`
+	Viewport      *browserViewport  `json:"viewport,omitempty"`
+	Landmarks     []browserLandmark `json:"landmarks,omitempty"`
+	ActiveProfile string            `json:"activeProfile,omitempty"`
+	DeltaCount    int               `json:"deltaCount"`
+	StateHash     string            `json:"stateHash,omitempty"`
+	Timestamp     int64             `json:"timestamp,omitempty"`
+}
+
+type browserElementData struct {
+	Name         string               `json:"name"`
+	Role         string               `json:"role"`
+	AutomationID string               `json:"automationId,omitempty"`
+	Kind         string               `json:"kind,omitempty"`
+	Group        string               `json:"group,omitempty"`
+	Landmark     string               `json:"landmark,omitempty"`
+	Layer        string               `json:"layer,omitempty"`
+	Description  string               `json:"description,omitempty"`
+	IsNew        bool                 `json:"isNew,omitempty"`
+	Enabled      bool                 `json:"enabled"`
+	State        *browserControlState `json:"state,omitempty"`
+}
+
 type browserReplyData struct {
-	Operation          string            `json:"operation"`
-	ExecutionBackend   string            `json:"execution_backend"`
-	ExtensionConnected *bool             `json:"extension_connected"`
-	BrowserAuthorized  *bool             `json:"browser_authorized"`
-	TabID              int               `json:"tab_id"`
-	TransportMS        int64             `json:"transport_ms"`
-	DomExecutionMS     int64             `json:"dom_execution_ms"`
-	PageWaitMS         int64             `json:"page_wait_ms"`
-	VerificationMS     int64             `json:"verification_ms"`
-	FallbackReason     string            `json:"fallback_reason"`
-	AlreadyCompleted   bool              `json:"already_completed"`
-	ActiveProfile      string            `json:"active_profile"`
-	Frame              *browserFrameData `json:"frame"`
-	PageTitle          string            `json:"page_title"`
-	PageURL            string            `json:"page_url"`
-	NavigationStatus   string            `json:"navigation_status"`
-	VisibleText        string            `json:"visible_text"`
-	SectionText        string            `json:"section_text"`
-	Loading            bool              `json:"loading"`
-	Playback           *browserPlayback  `json:"playback"`
+	Operation          string                `json:"operation"`
+	ExecutionBackend   string                `json:"execution_backend"`
+	ExtensionConnected *bool                 `json:"extension_connected"`
+	BrowserAuthorized  *bool                 `json:"browser_authorized"`
+	TabID              int                   `json:"tab_id"`
+	TransportMS        int64                 `json:"transport_ms"`
+	DomExecutionMS     int64                 `json:"dom_execution_ms"`
+	PageWaitMS         int64                 `json:"page_wait_ms"`
+	VerificationMS     int64                 `json:"verification_ms"`
+	FallbackReason     string                `json:"fallback_reason"`
+	AlreadyCompleted   bool                  `json:"already_completed"`
+	ActiveProfile      string                `json:"active_profile"`
+	Frame              *browserFrameData     `json:"frame"`
+	ObservationID      string                `json:"observation_id"`
+	DocumentID         string                `json:"document_id"`
+	Generation         int                   `json:"generation"`
+	World              *browserWorldSnapshot `json:"world"`
+	Landmarks          []browserLandmark     `json:"landmarks"`
+	Viewport           *browserViewport      `json:"viewport"`
+	DialogText         string                `json:"dialog_text"`
+	Inspected          json.RawMessage       `json:"inspected"`
+	Changed            *bool                 `json:"changed"`
+	OutcomeSummary     string                `json:"outcome_summary"`
+	PageTitle          string                `json:"page_title"`
+	PageURL            string                `json:"page_url"`
+	NavigationStatus   string                `json:"navigation_status"`
+	VisibleText        string                `json:"visible_text"`
+	SectionText        string                `json:"section_text"`
+	Loading            bool                  `json:"loading"`
+	Playback           *browserPlayback      `json:"playback"`
 	Headings           []struct {
 		Level int    `json:"level"`
 		Text  string `json:"text"`
@@ -59,12 +129,7 @@ type browserReplyData struct {
 		Origin string `json:"origin"`
 		Active bool   `json:"active"`
 	} `json:"tabs"`
-	Elements []struct {
-		Name    string `json:"name"`
-		Role    string `json:"role"`
-		Kind    string `json:"kind"`
-		Enabled bool   `json:"enabled"`
-	} `json:"elements"`
+	Elements []browserElementData `json:"elements"`
 }
 
 func (b *bridge) execBrowser(ctx context.Context, deviceID string, cmd command) (commandReply, bool, error) {

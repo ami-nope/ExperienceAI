@@ -146,4 +146,14 @@ Real HTTP multi-document server with `Cache-Control: public, max-age=60` (BFCach
 ### Simulated Verification vs Live Production Verification
 
 - **Verified locally (simulated/fixture)**: All EXPaiBr Chromium fixtures (`chromium.mjs`, `multidoc.mjs`, `dynamic.mjs`), Go mock/provider tests under VPS constraints and `-race`, and `.NET` unit tests + Release build.
-- **Not yet verified in live production**: Signed-in live Netflix (real DOM, real icon-only search expansion, real profile menu, real DRM playback), live VPS deployment of this commit, and live iPhone Siri requests (`"Open Netflix, select my AMIYA profile, search for Breaking Bad, and play the requested show."`) were not run from this workspace. Deploy `server/`, restart `experienceai-bridge`, reload `EXPaiBr/dist` in Chrome, and restart `ExperienceAI.exe` before testing live.
+- **Not yet verified in live production**: Signed-in live Netflix (real DOM, icon-only search expansion, profile switcher, DRM playback), deployed Ubuntu 24.04 VPS binary for `b71deed`, and live iPhone Siri requests (`"Open Netflix, select my AMIYA profile, search for Breaking Bad, and play the requested show."`) were not run from this workspace. Deploy `server/`, restart `experienceai-bridge`, reload `EXPaiBr/dist` in Chrome, and restart `ExperienceAI.exe` before testing live.
+
+## Generalized Browser Intelligence Architecture & Benchmark (After `b71deed`)
+
+See [BROWSER_ARCHITECTURE.md](../BROWSER_ARCHITECTURE.md) for the full reference-project audit (Freefall, OpenSky, Browser Use, Skydive), `BrowserWorldState` design, CDP AX-tree evaluation, unified Observe-Plan-Act-Verify loop (`BROWSER_AGENT_V2_ENABLED=true`, `< 3 min` ceiling, `3` approaches), feature-flag rollback path, and remaining limitations.
+
+- **EXPaiBr randomized unfamiliar-site benchmark (`node tests/benchmark.mjs`)**: **`12/12 PASS (100%)`** on Chromium `161.0.8219.4` — `wrongTargetActions: 0`, `duplicateActions: 0`, `staleRecoveries: 1`, `medianLatencyMs: 98 ms`, `p95LatencyMs: 284 ms`, `avgObservationBytes: 2,256`, `cancelLatencyMs: 7 ms`.
+- **EXPaiBr existing suites**: `npm run build` (`0` errors; `dist/worker.js` `41.73 kB`, `dist/content.js` `120.69 kB`), `npm test` (`4 pass, 0 fail`), `tests/chromium.mjs` (`PASS 161.0.8219.4`, `59.9 Hz`), `tests/multidoc.mjs` (`MULTIDOC PASS 161.0.8219.4`), `tests/dynamic.mjs` (`DYNAMIC PASS 161.0.8219.4`).
+- **Go server**: VPS constraints (`GOMAXPROCS=1 CGO_ENABLED=0`) `PASS` (`1.626s`), `go vet` `0` issues, `linux/amd64` build `PASS`, `-race` `PASS` (`5.404s`), including new `server/browser_agent_test.go` (unfamiliar site discovery without literal matching, 3-approach recovery, prompt-injection origin block + unknown-outcome reconciliation, follow-up context + feature-flag rollback, injection sanitization).
+- **.NET**: `115/115` Debug tests passed; Release build `0 Warning(s), 0 Error(s)`.
+- **Live-provider evaluation**: NOT executed locally because `VISUAL_AI_API_KEY`, `GEMINI_API_KEY`, and `AZURE_AI_API_KEY` are unset in this environment (`BROWSER_BENCH_LIVE=1` hook provided in `server/browser_agent_test.go`).

@@ -247,9 +247,11 @@ async function execute(a:Step,signal:AbortSignal){
  }else if(a.op==='capture_tab'){
   const f=await frame(p,signal,isAutopilot())
   await boundary(signal)
+  const changed=f.hash!==lastFrame
+  lastFrame=f.hash
   s.frames++
-  s.observed={controls:[],text:'Captured scoped browser tab frame.',url:p.origin,title:s.title,tabId:tab,frame:f,readyMs:0,queryMs:0,actionMs:0,verifyMs:0,loading:false,dialogs:0}
-  s.result='Captured '+f.width+' × '+f.height+' · '+f.captureID
+  s.observed={controls:[],text:'Captured scoped browser tab frame.',url:p.origin,title:s.title,tabId:tab,frame:f,changed,readyMs:0,queryMs:0,actionMs:0,verifyMs:0,loading:false,dialogs:0}
+  s.result='Captured '+f.width+' × '+f.height+' · '+f.captureID+(changed?'':' (unchanged)')
   return
  }
  phase('Observing')
@@ -376,7 +378,20 @@ async function execute(a:Step,signal:AbortSignal){
   }
   return
  }
- if(a.op==='search'||('target'in a&&a.target&&a.op!=='wait'&&a.op!=='section'&&a.op!=='play_media')){
+ if(('elementId'in a&&a.elementId)||('group'in a&&a.group&&['click','expand','focus','hover','inspect','insert','select'].includes(a.op))){
+  await boundary(signal);phase(a.op==='inspect'?'Observing':'Executing')
+  const navRes=await dispatchNavigationSafe(p,a,run,signal,'elementId'in a?a.elementId:undefined,isAutopilot(),++generation,mObservationId)
+  await boundary(signal)
+  const after=navRes.evidence
+  const destOrigin=site(after.url)
+  if(destOrigin&&destOrigin!==p.origin){p.origin=destOrigin;save()}
+  s.observed=after;s.title=after.title;after.tabId=tab;after.transitionMs=navRes.transitionMs
+  if(after.world){after.world.tabId=tab;after.world.windowId=t.windowId;after.world.documentId=navRes.documentId;after.world.generation=generation}
+  after.documentId=navRes.documentId;after.generation=generation
+  s.result=after.outcomeSummary||('Verified '+a.op)
+  return
+ }
+ if(a.op==='search'||('target'in a&&a.target&&a.op!=='wait'&&a.op!=='section'&&a.op!=='play_media'&&a.op!=='wait_condition')){
   let pre=await observe({op:'controls'},signal)
   let candidates=pre.controls
   let options=a.op==='search'
@@ -448,14 +463,20 @@ async function execute(a:Step,signal:AbortSignal){
 
 function remotePlan(m:Request):Step[]{
  switch(m.operation){
+  case 'observe':return [{op:'observe'}]
+  case 'find_controls':
   case 'find_elements':return [{op:'controls'}]
+  case 'inspect_element':return [{op:'inspect',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{}),...(m.group?{group:m.group}:{})}]
   case 'wait_transition':return [{op:'status'}]
+  case 'wait_for_condition':return [{op:'wait_condition',condition:(m.condition||'settled') as 'settled'|'url_changed'|'text_appears'|'control_appears'|'dialog_closed',...(m.target?{target:m.target}:{}),...(m.timeoutMs?{timeoutMs:m.timeoutMs}:{})}]
+  case 'read_content':
   case 'read_visible_text':return [{op:'read'}]
   case 'read_article':return [{op:'article'}]
   case 'read_title':return [{op:'title'}]
   case 'read_headings':return [{op:'headings',...(m.limit?{limit:m.limit}:{})}]
   case 'read_tables':return [{op:'tables'}]
   case 'read_links':return [{op:'links'}]
+  case 'read_section':
   case 'find_section':return [{op:'section',target:m.target||''}]
   case 'list_tabs':return [{op:'tabs'}]
   case 'switch_tab':return m.value?[{op:'switch',tab:Number(m.value)}]:[{op:'switch',target:m.target||''}]
@@ -463,23 +484,28 @@ function remotePlan(m:Request):Step[]{
   case 'go_back':return [{op:'back'}]
   case 'go_forward':return [{op:'forward'}]
   case 'scroll':return [{op:'scroll',value:(m.direction||m.query||m.target||'down') as 'up'|'down'|'top'|'bottom'}]
-  case 'select_option':return [{op:'select',target:m.target||'',value:m.query||''}]
-  case 'insert_text':return [{op:'insert',target:m.target||'',value:m.query||''}]
+  case 'select_option':return [{op:'select',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{}),...(m.group?{group:m.group}:{}),value:m.query||''}]
+  case 'insert_text':return [{op:'insert',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{}),...(m.group?{group:m.group}:{}),value:m.query||''}]
+  case 'hover_element':return [{op:'hover',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{}),...(m.group?{group:m.group}:{})}]
+  case 'expand_element':return [{op:'expand',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{}),...(m.group?{group:m.group}:{})}]
+  case 'focus_element':return [{op:'focus',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{}),...(m.group?{group:m.group}:{})}]
+  case 'press_allowed_key':return [{op:'press_key',key:(m.key||'Enter') as 'Enter'|'Escape'|'Tab'|'ArrowDown'|'ArrowUp'|'ArrowLeft'|'ArrowRight'|'Space'|'PageDown'|'PageUp'|'Home'|'End'}]
   case 'select_profile':return [{op:'select_profile',target:m.target||''}]
   case 'check_playback':return [{op:'check_playback'}]
   case 'play_media':return [{op:'play_media',...(m.target?{target:m.target}:{})}]
   case 'capture_tab':return [{op:'capture_tab'}]
   case 'search':return [{op:'search',value:m.query||''}]
   case 'navigate':return [{op:'navigate',url:m.url||''}]
-  default:return [{op:'click',target:m.target||''}]
+  default:return [{op:'click',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{}),...(m.group?{group:m.group}:{})}]
  }
 }
 
+let mObservationId:string|undefined
 async function start(text:string,m?:Request,remaining?:Step[]){
  if(s.running)throw new BrowserActionError('action_verification_failed','A browser task is already running.')
  if(!p.armed)throw new BrowserActionError('browser_authorization_missing','Authorize a tab or enable Browser Autopilot first.')
  task=new AbortController();const signal=task.signal
- run=crypto.randomUUID();remote=m?.id||'';calls=0;lastFrame=lastSignature='';workflow=new Workflow()
+ run=crypto.randomUUID();remote=m?.id||'';mObservationId=m?.observationId||undefined;calls=0;lastFrame=lastSignature='';workflow=new Workflow()
  Object.assign(s,{running:true,started:Date.now(),objective:text,error:'',lastErrorCode:'',executionBackend:'expaibr_dom',result:'',index:0,steps:[],events:[],usage:[],frames:0,learned:false,observed:undefined,provider:'Native DOM'})
  phase('Queued')
  try{
@@ -567,10 +593,23 @@ async function start(text:string,m?:Request,remaining?:Step[]){
   playback:ev?.playback,
   activeProfile:ev?.activeProfile,
   frame:ev?.frame,
+  observationId:ev?.observationId,
+  documentId:ev?.documentId,
+  generation:ev?.generation,
+  world:ev?.world,
+  landmarks:ev?.landmarks,
+  viewport:ev?.viewport,
+  dialogText:ev?.dialogText,
+  inspected:ev?.inspected,
+  changed:ev?.changed,
+  outcomeSummary:ev?.outcomeSummary,
   alreadyCompleted:ev?.alreadyCompleted,
   timings,
   loading:ev?.loading??false,
-  elements:ev?.controls.map(c=>({name:c.name,role:c.role,automationId:c.id,enabled:true}))
+  elements:ev?.controls.map(c=>({
+   name:c.name,role:c.role,automationId:c.id,enabled:!c.state?.disabled,
+   group:c.group,landmark:c.landmark,layer:c.layer,description:c.description,kind:c.kind,isNew:c.isNew,state:c.state
+  }))
  }
 }
 

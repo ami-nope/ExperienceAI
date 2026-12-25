@@ -3,6 +3,7 @@ import {check} from '../permissions/access'
 
 export type DocumentSnapshot={
  tabId:number
+ windowId?:number
  frameId:number
  documentId?:string
  url:string
@@ -11,11 +12,12 @@ export type DocumentSnapshot={
 }
 
 export async function snapshotDocument(tabId:number,generation:number):Promise<DocumentSnapshot>{
- let url='',title='',documentId:string|undefined
+ let url='',title='',documentId:string|undefined,windowId:number|undefined
  try{
   const tab=await chrome.tabs.get(tabId)
   url=tab.url||''
   title=tab.title||''
+  windowId=tab.windowId
  }catch{}
  try{
   const frame=await chrome.webNavigation.getFrame({tabId,frameId:0})
@@ -24,7 +26,7 @@ export async function snapshotDocument(tabId:number,generation:number):Promise<D
    if(frame.url)url=frame.url
   }
  }catch{}
- return {tabId,frameId:0,documentId,url,title,generation}
+ return {tabId,windowId,frameId:0,documentId,url,title,generation}
 }
 
 export function isNavChannelClosure(err:unknown):boolean{
@@ -33,7 +35,7 @@ export function isNavChannelClosure(err:unknown):boolean{
  return /back\/forward cache|message channel closed|message port closed|port closed|receiving end does not exist|frame .* was removed/i.test(msg)
 }
 
-export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false,waitMs?:number):Promise<Evidence>{
+export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false,waitMs?:number,observationId?:string):Promise<Evidence>{
  const tab=p.tab,t=await check(p,tab)
  signal.throwIfAborted()
  if(!id)await chrome.scripting.executeScript({target:{tabId:tab},files:['content.js']})
@@ -41,7 +43,7 @@ export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,i
  const stop=()=>void chrome.tabs.sendMessage(tab,{kind:'stop',run}).catch(()=>{})
  signal.addEventListener('abort',stop)
  try{
-  const res=await chrome.tabs.sendMessage(tab,{kind:'dom',origin:site(t.url),run,id,action,approved,overlay:p.overlay,waitMs},{frameId:0})
+  const res=await chrome.tabs.sendMessage(tab,{kind:'dom',origin:site(t.url),run,id,action,approved,overlay:p.overlay,waitMs,observationId},{frameId:0})
   signal.throwIfAborted()
   if(!res?.data){
    if(res?.errorCode)throw new BrowserActionError(res.errorCode as BrowserErrorCode,res?.error||'No page evidence')
@@ -78,7 +80,8 @@ export async function dispatchNavigationSafe(
  signal:AbortSignal,
  id:string|undefined,
  approved:boolean,
- generation:number
+ generation:number,
+ observationId?:string
 ):Promise<{evidence:Evidence,navigated:boolean,transitionMs:number,documentId?:string}>{
  const tab=p.tab
  const started=Date.now()
@@ -197,7 +200,7 @@ export async function dispatchNavigationSafe(
   let domEvidence:Evidence|undefined
   let closedByNav=false
   try{
-   domEvidence=await dom(p,action,run,signal,id,approved)
+   domEvidence=await dom(p,action,run,signal,id,approved,undefined,observationId)
   }catch(e){
    signal.throwIfAborted()
    if(!isNavChannelClosure(e))throw e

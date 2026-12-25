@@ -146,6 +146,15 @@ public sealed class RemoteCommand
     [JsonPropertyName("limit")]
     public int? Limit { get; set; }
 
+    [JsonPropertyName("group")]
+    public string? Group { get; set; }
+
+    [JsonPropertyName("condition")]
+    public string? Condition { get; set; }
+
+    [JsonPropertyName("timeout_ms")]
+    public int? TimeoutMs { get; set; }
+
     [JsonPropertyName("allow_legacy_fallback")]
     public bool? AllowLegacyFallback { get; set; }
 }

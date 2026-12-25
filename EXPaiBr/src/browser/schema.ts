@@ -1,6 +1,6 @@
 import {z} from 'zod'
 export const sensitive=/(?:password|passcode|secret|one.time.code|token|sessionid|credit.card|card.number|authorization|api.?key|cvv|otp\b|cookie|sign.in|log.in|billing|payment|bank.account|\d(?:[ -]?\d){12,})/i
-export const danger=/\b(delete|remove|buy|send|purchase|pay|order|transfer|checkout|confirm|submit|save|publish|subscribe|agree|account|install|upload|grant|allow|accept|reset|unsubscribe)\b/i
+export const danger=/\b(delete|remove|buy|send|purchase|pay|order|transfer|checkout|confirm|submit|save|publish|subscribe|agree|(?:delete|close|remove|deactivate)\s+account|install|upload|grant|allow|accept|reset|unsubscribe)\b/i
 export function site(raw=''){
  try{const u=new URL(raw);if(/^https?:$/.test(u.protocol)&&!u.username&&!u.password&&!sensitive.test(decodeURIComponent(raw))&&!['chromewebstore.google.com','microsoftedge.microsoft.com'].includes(u.hostname))return u.origin}catch{}
  return ''
@@ -20,6 +20,7 @@ export type BrowserErrorCode=
  |'transport_timeout'
  |'action_outcome_unknown'
  |'sensitive_field_blocked'
+ |'stale_observation'
 
 export class BrowserActionError extends Error{
  code:BrowserErrorCode
@@ -30,22 +31,71 @@ export class BrowserActionError extends Error{
  }
 }
 
+export const allowedKey=z.enum(['Enter','Escape','Tab','ArrowDown','ArrowUp','ArrowLeft','ArrowRight','Space','PageDown','PageUp','Home','End'])
+export const waitCondition=z.enum(['settled','url_changed','text_appears','control_appears','dialog_closed'])
 export const step=z.union([
- z.strictObject({op:z.enum(['read','article','title','check_playback','paragraphs','tables','links','controls','status','tabs','reload','back','forward','close','snapshot','capture_tab'])}),
+ z.strictObject({op:z.enum(['read','article','title','check_playback','paragraphs','tables','links','controls','status','observe','tabs','reload','back','forward','close','snapshot','capture_tab'])}),
  z.strictObject({op:z.literal('headings'),limit:z.number().int().min(1).max(50).optional()}),
  z.strictObject({op:z.enum(['navigate','open']),url}),
  z.strictObject({op:z.literal('switch'),tab:z.number().int().positive()}),
  z.strictObject({op:z.literal('switch'),target:name}),
  z.strictObject({op:z.literal('scroll'),value:z.enum(['up','down','top','bottom'])}),
- z.strictObject({op:z.enum(['click','expand','focus','play','pause','wait','section','select_profile']),target:name}),
+ z.strictObject({op:z.enum(['click','expand','focus','hover','inspect']),target:name.optional(),elementId:name.optional(),group:name.optional()}).refine(v=>!!(v.target||v.elementId),{message:'target or elementId required'}),
+ z.strictObject({op:z.enum(['play','pause','wait','section','select_profile']),target:name}),
  z.strictObject({op:z.literal('play_media'),target:name.optional()}),
- z.strictObject({op:z.enum(['insert','select']),target:name,value:name}),
- z.strictObject({op:z.literal('search'),value:name})
+ z.strictObject({op:z.enum(['insert','select']),target:name.optional(),elementId:name.optional(),group:name.optional(),value:name}).refine(v=>!!(v.target||v.elementId),{message:'target or elementId required'}),
+ z.strictObject({op:z.literal('search'),value:name}),
+ z.strictObject({op:z.literal('press_key'),key:allowedKey}),
+ z.strictObject({op:z.literal('wait_condition'),condition:waitCondition,target:name.optional(),timeoutMs:z.number().int().min(100).max(12000).optional()})
 ])
 export const plan=z.array(step).min(1).max(8)
 export type Step=z.infer<typeof step>
 export type ControlKind='search_input'|'search_trigger'|'profile'|'play'
-export type Control={id:string,name:string,role:string,link?:string,kind?:ControlKind}
+export type ControlLayer='dialog'|'menu'|'popover'
+export type ControlState={
+ focused?:boolean
+ selected?:boolean
+ expanded?:boolean
+ checked?:boolean
+ disabled?:boolean
+ value?:string
+}
+export type Control={
+ id:string
+ name:string
+ role:string
+ link?:string
+ kind?:ControlKind
+ description?:string
+ group?:string
+ landmark?:string
+ layer?:ControlLayer
+ state?:ControlState
+ isNew?:boolean
+}
+export type LandmarkSummary={role:string,label:string,count:number}
+export type ViewportInfo={width:number,height:number,scrollX:number,scrollY:number,pageWidth:number,pageHeight:number}
+export type WorldStateSummary={
+ observationId:string
+ tabId?:number
+ windowId?:number
+ frameId:number
+ documentId?:string
+ generation?:number
+ url:string
+ title:string
+ readyState:string
+ loading:boolean
+ dialogs:number
+ dialogText?:string
+ activeLayer?:string
+ viewport?:ViewportInfo
+ landmarks?:LandmarkSummary[]
+ activeProfile?:string
+ deltaCount:number
+ stateHash:string
+ timestamp:number
+}
 export type Heading={level:number,text:string}
 export type TabSummary={id:number,title:string,origin:string,active:boolean}
 export type FrameSnapshot={captureID:string,width:number,height:number,hash:string,image:string}
@@ -69,6 +119,16 @@ export type Evidence={
  playback?:PlaybackState,
  activeProfile?:string,
  frame?:FrameSnapshot,
+ world?:WorldStateSummary,
+ observationId?:string,
+ documentId?:string,
+ generation?:number,
+ landmarks?:LandmarkSummary[],
+ viewport?:ViewportInfo,
+ dialogText?:string,
+ inspected?:Record<string,unknown>,
+ changed?:boolean,
+ outcomeSummary?:string,
  alreadyCompleted?:boolean,
  tabId?:number,
  readyMs:number,

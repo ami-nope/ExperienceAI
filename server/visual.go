@@ -792,9 +792,9 @@ func (b *bridge) runVisualTask(task *visualTask) {
 		return
 	}
 
-	classified := classifyTask(task.snapshot().Objective, b.visualAICfg)
-	if classified.Kind == taskKindComplexBrowser && classified.ExecutionMode != "visual_only" {
-		b.runBrowserNativeTask(ctx, task, classified)
+	classified := classifyTaskWithContext(task.snapshot().Objective, b.visualAICfg, b.getBrowserServiceContext(task.deviceID))
+	if (classified.Kind == taskKindComplexBrowser || task.snapshot().TaskKind == string(taskKindComplexBrowser)) && classified.ExecutionMode != "visual_only" {
+		b.runBrowserAgentEntry(ctx, task, classified)
 		return
 	}
 	b.runHybridVisualTask(ctx, task)

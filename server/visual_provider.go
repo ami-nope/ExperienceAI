@@ -30,6 +30,8 @@ var visualModelNamePattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,128}$`)
 
 type visualAIConfig struct {
 	lunaEnabled, decisionsEnabled, escalationEnabled             bool
+	browserAgentV2Enabled                                        bool
+	browserAgentMaxDuration                                      time.Duration
 	lunaModel, decisionsModel, escalationModel                   string
 	observationFPS                                               int
 	decisionThreshold, usdINR, lunaInput, lunaOutput, lunaCached float64
@@ -64,6 +66,8 @@ type dashboardConfig struct {
 
 func defaultVisualAIConfig() visualAIConfig {
 	return visualAIConfig{
+		browserAgentV2Enabled: true,
+		browserAgentMaxDuration: 175 * time.Second,
 		lunaModel: "openai/gpt-6-luna", decisionsModel: "openai/gpt-6-luna-decisions", escalationModel: defaultVisualAIModel,
 		observationFPS: 1, decisionThreshold: .85, usdINR: 97.46, lunaInput: 9.746, lunaOutput: 48.73, lunaCached: 9.746,
 		azureBaseURL:            defaultAzureAIBaseURL,
@@ -228,6 +232,14 @@ func loadVisualAIConfig(aiTimeout time.Duration) (visualAIConfig, error) {
 			return cfg, err
 		}
 	}
+	if cfg.browserAgentV2Enabled, err = envBool("BROWSER_AGENT_V2_ENABLED", true); err != nil {
+		return visualAIConfig{}, err
+	}
+	agentSecs, err := envBoundedInt("BROWSER_AGENT_MAX_DURATION_SECONDS", 175, 30, 180)
+	if err != nil {
+		return visualAIConfig{}, err
+	}
+	cfg.browserAgentMaxDuration = time.Duration(agentSecs) * time.Second
 	cfg.taskTimeout = time.Duration(taskSecs) * time.Second
 	extSecs, err := envBoundedInt("VISUAL_EXTENDED_TASK_TIMEOUT_SECONDS", int(maxVisualTaskTimeout.Seconds()), 300, int(maxVisualTaskTimeout.Seconds()))
 	if err != nil {

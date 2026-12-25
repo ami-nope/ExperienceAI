@@ -1,4 +1,4 @@
-import {clean,danger,sensitive,site,step,BrowserActionError,type Evidence,type Control,type ControlKind,type Heading,type PlaybackState} from '../browser/schema.ts'
+import {clean,danger,sensitive,site,step,BrowserActionError,type Evidence,type Control,type ControlKind,type ControlLayer,type ControlState,type Heading,type LandmarkSummary,type ViewportInfo,type WorldStateSummary,type PlaybackState} from '../browser/schema.ts'
 import {glow} from '../animations/overlay'
 const world=globalThis as typeof globalThis & {expInstalled?:boolean}
 const privateZone='[hidden],[inert],[aria-hidden=true],textarea,[contenteditable],input:not([type=search]):not([type=text]):not([type=button]):not([type=submit]),[autocomplete^=cc-],[autocomplete*=password],form:has(input[type=password],input[autocomplete^=cc-])'
@@ -6,7 +6,7 @@ const selector='a[href],button,input,select,summary,video,audio,[role=button],[r
 const searchTriggerRe=/\bsearch\b|search[-_ ]?(tab|btn|button|icon|launcher|toggle|trigger)|magnifying/i
 const searchInputRe=/\b(search|find|query|titles?|genres?|filter)\b/i
 const interactiveUiaRe=/(?:button|launcher|toggle|input|link|profile|search|play|tab|card|item|option|menu)/i
-const genericProfileRe=/^(manage profiles|add profile|account|profile|who's watching\??|switch profiles?|sign out|log out|help center|transfer profile)$/i
+const genericProfileRe=/^(manage profiles|add profile|account|account menu|profile|profile menu|user menu|settings menu|who's watching\??|switch profiles?|sign out|log out|help center|transfer profile)$/i
 const maxRoots=32
 const maxRootDepth=4
 const maxScanNodesPerRoot=2500
@@ -164,32 +164,179 @@ function candidates(){
   return !raw.some(other=>other!==el&&el.contains(other)&&name(other).toLowerCase()===elName)
  })
 }
-function buildControls():Control[]{
+function detectLayer(e:Element):ControlLayer|undefined{
+ if(e.closest('dialog:modal,[aria-modal="true"],[role=dialog],[role=alertdialog]'))return 'dialog'
+ if(e.closest('[role=menu],[role=menubar],[role=listbox]'))return 'menu'
+ try{if(e.closest('[popover]:popover-open,[data-popover]'))return 'popover'}catch{}
+ return undefined
+}
+function detectLandmark(e:Element):string|undefined{
+ const node=e.closest('nav,main,header,aside,footer,form,[role=navigation],[role=main],[role=banner],[role=complementary],[role=contentinfo],[role=search],[role=dialog],[role=menu]')
+ if(!node)return undefined
+ const r=node.getAttribute('role')
+ if(r)return r
+ return ({NAV:'navigation',MAIN:'main',HEADER:'banner',ASIDE:'complementary',FOOTER:'contentinfo',FORM:'form'} as Record<string,string>)[node.tagName]
+}
+function detectGroup(e:Element):string|undefined{
+ let cur:Element|null=e.parentElement
+ let depth=0
+ while(cur&&cur!==document.body&&depth++<8){
+  if(cur.matches('section,article,form,fieldset,tr,[role=group],[role=region],[role=row],[role=listitem],[role=dialog],[role=menu]')){
+   const aria=cur.getAttribute('aria-label')
+   if(aria){const g=clean(aria,60);if(g)return g}
+   const heading=cur.querySelector(':scope > legend,:scope > h1,:scope > h2,:scope > h3,:scope > h4,:scope > [role=heading],:scope > th[scope=row],:scope > [role=rowheader]')
+   if(heading&&visible(heading)){
+    const g=clean((heading as HTMLElement).innerText||heading.textContent||'',60)
+    if(g)return g
+   }
+  }
+  cur=cur.parentElement
+ }
+ return undefined
+}
+function activeModalRoot():Document|Element{
+ let root:Document|Element=document
+ for(const el of queryAllDeep<HTMLElement>('dialog:modal,[aria-modal="true"]:is(dialog,[role=dialog],[role=alertdialog])',20)){
+  if(!visible(el))continue
+  if(root instanceof Document||root.contains(el))root=el
+ }
+ return root
+}
+function extractDialogText(el:Element):string|undefined{
+ if(!(el instanceof HTMLElement))return undefined
+ const parts:string[]=[]
+ const label=el.getAttribute('aria-label')
+ if(label)parts.push(clean(label,80))
+ const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT)
+ let node:Node|null,seen=0,rem=200
+ while((node=walker.nextNode())&&seen++<120&&rem>0){
+  const pe=node.parentElement
+  if(!pe||pe.closest('input[type=password],script,style,[hidden],[aria-hidden=true]')||!visible(pe))continue
+  const t=clean(node.textContent||'',Math.min(rem,80))
+  if(t&&!parts.includes(t)){parts.push(t);rem-=t.length+1}
+ }
+ const joined=parts.filter(Boolean).join(' ')
+ return joined||undefined
+}
+function readControlState(e:HTMLElement):ControlState|undefined{
+ const st:ControlState={}
+ let any=false
+ if(document.activeElement===e){st.focused=true;any=true}
+ const sel=e.getAttribute('aria-selected')
+ if(sel==='true'||sel==='false'){st.selected=sel==='true';any=true}
+ const exp=e.getAttribute('aria-expanded')
+ if(exp==='true'||exp==='false'){st.expanded=exp==='true';any=true}
+ if(e instanceof HTMLInputElement&&(e.type==='checkbox'||e.type==='radio')){st.checked=e.checked;any=true}
+ const chk=e.getAttribute('aria-checked')
+ if(chk==='true'||chk==='false'){st.checked=chk==='true';any=true}
+ if(e.matches(':disabled,[aria-disabled=true]')){st.disabled=true;any=true}
+ if(e instanceof HTMLInputElement&&['text','search'].includes(e.type)&&e.value&&!sensitive.test(e.value)){
+  st.value=clean(e.value,60);any=true
+ }else if(e instanceof HTMLSelectElement&&e.selectedOptions[0]){
+  const v=clean(e.selectedOptions[0].text||e.value,60)
+  if(v){st.value=v;any=true}
+ }
+ return any?st:undefined
+}
+function readDescription(e:HTMLElement):string|undefined{
+ const root=e.getRootNode() as Document|ShadowRoot
+ const byId=(id:string)=>(root&&'getElementById' in root?root.getElementById(id):null)||document.getElementById(id)
+ const desc=e.getAttribute('aria-describedby')?.split(/\s+/).map(id=>(byId(id) as HTMLElement|null)?.innerText).filter(Boolean).join(' ')
+ const raw=clean(desc||e.title||'',100)
+ if(!raw||raw.toLowerCase()===name(e).toLowerCase())return undefined
+ return raw
+}
+function collectLandmarks():LandmarkSummary[]{
+ const out:LandmarkSummary[]=[]
+ const sel='nav,main,header,aside,footer,form,[role=navigation],[role=main],[role=banner],[role=complementary],[role=contentinfo],[role=search],[role=dialog],[role=menu]'
+ for(const el of queryAllDeep<HTMLElement>(sel,40)){
+  if(!visible(el))continue
+  const roleName=el.getAttribute('role')||({NAV:'navigation',MAIN:'main',HEADER:'banner',ASIDE:'complementary',FOOTER:'contentinfo',FORM:'form'} as Record<string,string>)[el.tagName]||el.localName
+  let label=clean(el.getAttribute('aria-label')||'',40)
+  if(!label){
+   const h=el.querySelector('h1,h2,h3,[role=heading]')
+   if(h&&visible(h))label=clean((h as HTMLElement).innerText||h.textContent||'',40)
+  }
+  const count=el.querySelectorAll('a[href],button,input,select,[role=button],[role=link]').length
+  out.push({role:roleName,label,count})
+  if(out.length>=16)break
+ }
+ return out
+}
+function readViewport():ViewportInfo{
+ return {
+  width:innerWidth,
+  height:innerHeight,
+  scrollX:Math.round(scrollX),
+  scrollY:Math.round(scrollY),
+  pageWidth:Math.round(document.documentElement.scrollWidth),
+  pageHeight:Math.round(document.documentElement.scrollHeight)
+ }
+}
+function hashSummary(s:string):string{
+ let h=2166136261
+ for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}
+ return (h>>>0).toString(16).padStart(8,'0')
+}
+function isOccluded(e:HTMLElement):boolean{
+ const r=e.getBoundingClientRect()
+ const cx=r.x+r.width/2,cy=r.y+r.height/2
+ if(r.width<3||r.height<3||cx<0||cy<0||cx>=innerWidth||cy>=innerHeight)return false
+ const root=e.getRootNode() as Document|ShadowRoot
+ if(typeof root.elementFromPoint!=='function')return false
+ const hit=root.elementFromPoint(cx,cy)
+ if(!hit)return false
+ if(e.contains(hit)||hit.contains(e))return false
+ if(hit.tagName==='LABEL'&&(hit as HTMLLabelElement).control===e)return false
+ return true
+}
+function buildControls():{controls:Control[],deltaCount:number}{
  refs.clear()
+ const modal=activeModalRoot()
  const all=candidates()
  const rank=(e:HTMLElement):number=>{
+  const layer=detectLayer(e)
+  if(modal instanceof Element&&modal.contains(e))return 0
+  if(layer==='dialog')return 0
+  if(layer==='menu'||layer==='popover')return 1
   const k=controlKind(e)
-  if(k==='search_input')return 0
-  if(k==='search_trigger')return 1
-  if(k==='play')return 2
-  if(k==='profile')return 3
-  if(e.tagName==='INPUT'||e.tagName==='SELECT'||e.getAttribute('role')==='searchbox')return 4
-  if(e.tagName==='BUTTON'||e.getAttribute('role')==='button'||e.getAttribute('role')==='tab')return 5
-  return 6
+  if(k==='search_input')return 2
+  if(k==='search_trigger')return 3
+  if(k==='play')return 4
+  if(k==='profile')return 5
+  if(e.tagName==='INPUT'||e.tagName==='SELECT'||e.getAttribute('role')==='searchbox')return 6
+  if(e.tagName==='BUTTON'||e.getAttribute('role')==='button'||e.getAttribute('role')==='tab')return 7
+  return 8
  }
  const sorted=all.map((e,i)=>({e,r:rank(e),i})).sort((a,b)=>a.r-b.r||a.i-b.i).map(x=>x.e)
+ const nextKeys=new Set<string>()
  const controls:Control[]=[]
+ let deltaCount=0
  for(const e of sorted){
   const id=crypto.randomUUID(),n=name(e),r=role(e),k=controlKind(e)
+  const layer=detectLayer(e),landmark=detectLandmark(e),group=detectGroup(e)
+  const desc=readDescription(e),st=readControlState(e)
+  const key=[r,n.toLowerCase(),group||'',layer||''].join('|')
+  nextKeys.add(key)
+  const isNew=previousControlUrl===location.href&&previousControlKeys.size>0&&!previousControlKeys.has(key)
+  if(isNew)deltaCount++
   refs.set(id,{e,name:n,role:r,url:location.href,href:e.getAttribute('href')})
   controls.push({
    id,name:n,role:r,
    ...(k?{kind:k}:{}),
+   ...(desc?{description:desc}:{}),
+   ...(group?{group}:{}),
+   ...(landmark?{landmark}:{}),
+   ...(layer?{layer}:{}),
+   ...(st?{state:st}:{}),
+   ...(isNew?{isNew:true}:{}),
    link:e instanceof HTMLAnchorElement&&site(e.href)===site(location.href)&&!e.search&&!e.hash?e.href:undefined
   })
   if(controls.length>=64)break
  }
- return controls
+ previousControlUrl=location.href
+ previousControlKeys=nextKeys
+ return {controls,deltaCount}
 }
 function normalizeProfileLabel(raw:string):string|undefined{
  let s=clean(raw,64)
@@ -246,10 +393,15 @@ function readFromRoot(root:Document|ShadowRoot,q:string,limit:number){
  if(!body)return ''
  const lines:string[]=[]
  const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT)
+ const shown=new Map<Element,boolean>()
  let node:Node|null,remaining=limit,count=0
  while((node=walker.nextNode())&&remaining>0&&count++<5000){
-  const e=node.parentElement
-  if(!e||!node.textContent?.trim()||e.closest('script,style,noscript,form,input,select,textarea,[contenteditable],[role=textbox],details:not([open])')||!e.closest(q)||!visible(e))continue
+  let e=node.parentElement
+  if(!e||!node.textContent?.trim()||e.closest('script,style,noscript,form,input,select,textarea,[contenteditable],[role=textbox],details:not([open])')||!e.closest(q))continue
+  // Unwrap display:contents so text shown via its boxed ancestor is kept, while opacity:0 hidden banners are dropped.
+  while(e.parentElement&&getComputedStyle(e).display==='contents')e=e.parentElement
+  if(!shown.has(e))shown.set(e,e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))
+  if(!shown.get(e))continue
   const text=clean(node.textContent,Math.min(remaining,480))
   if(text){lines.push(text);remaining-=text.length+1}
  }
@@ -443,22 +595,92 @@ function wait(check:()=>boolean,signal:AbortSignal,timeoutMs=10000){
 
 let controller:AbortController|undefined,latest='',settle:(()=>void)|undefined
 const refs=new Map<string,{e:HTMLElement,name:string,role:string,url:string,href:string|null}>()
+let domVersion=0,lastMutationAt=performance.now()
+let previousControlUrl='',previousControlKeys=new Set<string>()
+let lastObs:{id:string,url:string,domVersion:number}|undefined
+const styleDebouncer=new WeakMap<Element,number>()
+const keyMap:Record<string,{code:string,vk:number}>={
+ Enter:{code:'Enter',vk:13},Escape:{code:'Escape',vk:27},Tab:{code:'Tab',vk:9},
+ ArrowDown:{code:'ArrowDown',vk:40},ArrowUp:{code:'ArrowUp',vk:38},
+ ArrowLeft:{code:'ArrowLeft',vk:37},ArrowRight:{code:'ArrowRight',vk:39},
+ Space:{code:'Space',vk:32},PageDown:{code:'PageDown',vk:34},
+ PageUp:{code:'PageUp',vk:33},Home:{code:'Home',vk:36},End:{code:'End',vk:35}
+}
 
 async function run(m:any,signal:AbortSignal){
  const a=step.parse(m.action),start=performance.now()
  const valid=()=>{signal.throwIfAborted();if(!m.origin||site(location.href)!==m.origin||window!==top)throw new BrowserActionError('permission_denied','Page authorization changed')}
  valid()
- const find=(target:string)=>candidates().filter(e=>name(e).toLowerCase()===target.toLowerCase())
+ const mutatingOps=new Set(['click','expand','focus','hover','insert','select','search','press_key','play','pause','scroll'])
+ if(m.observationId&&mutatingOps.has(a.op)&&lastObs&&m.observationId!==lastObs.id){
+  throw new BrowserActionError('stale_observation','Observation ID is stale; reobserve before acting.')
+ }
+ const find=(target:string,group?:string)=>{
+  const needle=target.toLowerCase()
+  const gNeedle=group?.toLowerCase().trim()
+  return candidates().filter(e=>{
+   if(name(e).toLowerCase()!==needle)return false
+   if(gNeedle){
+    const eg=(detectGroup(e)||'').toLowerCase()
+    if(!eg||(!eg.includes(gNeedle)&&!gNeedle.includes(eg)))return false
+   }
+   return true
+  })
+ }
  const maxWait=typeof m.waitMs==='number'&&m.waitMs>0?Math.min(m.waitMs,15000):10000
- await wait(()=>!!document.body&&!busy()&&(a.op!=='wait'||find(a.target).length>0||candidates().some(e=>name(e).toLowerCase().includes(a.target.toLowerCase()))),signal,maxWait)
+ if(a.op==='wait_condition'){
+  const wMs=a.timeoutMs??Math.min(maxWait,8000)
+  const beforeUrl=location.href
+  const beforeDlg=queryAllDeep('dialog:modal,[aria-modal="true"],[role=dialog]',20).filter(visible).length
+  const targetStr=(a.target||'').toLowerCase()
+  if(a.condition==='settled'){
+   await wait(()=>!!document.body&&!busy()&&(performance.now()-lastMutationAt>=120),signal,wMs)
+  }else if(a.condition==='url_changed'){
+   await wait(()=>location.href!==beforeUrl&&!busy(),signal,wMs)
+  }else if(a.condition==='text_appears'){
+   await wait(()=>!busy()&&read('body',4000).toLowerCase().includes(targetStr),signal,wMs)
+  }else if(a.condition==='control_appears'){
+   await wait(()=>!busy()&&candidates().some(e=>name(e).toLowerCase().includes(targetStr)),signal,wMs)
+  }else if(a.condition==='dialog_closed'){
+   await wait(()=>queryAllDeep('dialog:modal,[aria-modal="true"],[role=dialog]',20).filter(visible).length<beforeDlg,signal,wMs)
+  }
+ }else{
+  await wait(()=>!!document.body&&!busy()&&(a.op!=='wait'||find(a.target).length>0||candidates().some(e=>name(e).toLowerCase().includes(a.target.toLowerCase()))),signal,maxWait)
+ }
  valid()
  const ready=performance.now()
  let target:HTMLElement|undefined
- if(m.id){
-  const ref=refs.get(m.id)
-  if(!ref||!visible(ref.e)||!ref.e.matches(selector)||ref.e.matches(':disabled,[aria-disabled=true]')||ref.name!==name(ref.e)||ref.role!==role(ref.e)||ref.url!==location.href||ref.href!==ref.e.getAttribute('href'))throw new BrowserActionError('action_verification_failed','Stale control. Observe again.')
+ const resolvedId=m.id||('elementId'in a?a.elementId:undefined)
+ if(resolvedId){
+  const ref=refs.get(resolvedId)
+  if(!ref||!visible(ref.e)||!ref.e.matches(selector)||ref.e.matches(':disabled,[aria-disabled=true]')||ref.name!==name(ref.e)||ref.role!==role(ref.e)||ref.url!==location.href||ref.href!==ref.e.getAttribute('href')){
+   throw new BrowserActionError('stale_observation','Observed control is stale; reobserve before acting.')
+  }
   target=ref.e
+  if(mutatingOps.has(a.op)&&a.op!=='focus'&&isOccluded(target)){
+   const modal=activeModalRoot()
+   if(modal instanceof Element&&!modal.contains(target)){
+    throw new BrowserActionError('action_verification_failed','Target control is covered by an open modal dialog. Handle or close the dialog first.')
+   }
+  }
   if(target instanceof HTMLAnchorElement&&(!site(target.href)||target.hasAttribute('download')||target.target&&target.target!=='_self'||site(target.href)!==m.origin))throw new BrowserActionError('permission_denied','Open this link manually or use an authorized navigation.')
+ }else if('target'in a&&a.target&&['click','expand','focus','hover','inspect','insert','select'].includes(a.op)){
+  const grp='group'in a?a.group:undefined
+  let matches=find(a.target,grp)
+  if(!matches.length){
+   const needle=a.target.toLowerCase()
+   const gNeedle=grp?.toLowerCase().trim()
+   matches=candidates().filter(e=>{
+    if(!name(e).toLowerCase().includes(needle))return false
+    if(gNeedle){
+     const eg=(detectGroup(e)||'').toLowerCase()
+     if(!eg||(!eg.includes(gNeedle)&&!gNeedle.includes(eg)))return false
+    }
+    return true
+   })
+  }
+  if(!matches.length)throw new BrowserActionError('dom_element_not_found','Control "'+a.target+'" was not found'+(grp?' in group "'+grp+'"':'')+'.')
+  target=matches[0]
  }
  const hide=m.overlay?glow('EXPaiBr · '+a.op,target):()=>{}
  settle=hide
@@ -467,6 +689,8 @@ async function run(m:any,signal:AbortSignal){
   let post:(()=>boolean)|undefined
   let playback:PlaybackState|undefined
   let alreadyCompleted=false
+  let inspected:Record<string,unknown>|undefined
+  let outcomeSummary:string|undefined
   let el=target as HTMLElement
   if(a.op==='search'&&!el){
    // MutationObserver-driven search discovery: wait for either an editable search input
@@ -501,22 +725,47 @@ async function run(m:any,signal:AbortSignal){
    if(!searchInput)throw new BrowserActionError('dom_element_not_found','No editable search input became visible.')
    el=searchInput
   }
-  if(['click','focus','insert','search','select','expand','play','pause'].includes(a.op)&&!el)throw new BrowserActionError('dom_element_not_found','Observe a target first')
-  if(el){
-   if(danger.test(name(el))&&!m.approved)throw new BrowserActionError('permission_denied','Local confirmation required')
-   if(a.op==='click'||a.op==='expand'){
+  if(['click','focus','hover','inspect','insert','search','select','expand','play','pause'].includes(a.op)&&!el)throw new BrowserActionError('dom_element_not_found','Observe a target first')
+  if(a.op==='inspect'&&el){
+   const r=el.getBoundingClientRect()
+   inspected={
+    name:name(el),
+    role:role(el),
+    kind:controlKind(el),
+    description:readDescription(el),
+    group:detectGroup(el),
+    landmark:detectLandmark(el),
+    layer:detectLayer(el),
+    state:readControlState(el),
+    bounds:{x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height)},
+    nearbyText:clean((el.parentElement?.innerText||'').slice(0,200),200)
+   }
+   outcomeSummary='Inspected '+name(el)
+  }else if(el){
+   if(a.op!=='hover'&&a.op!=='focus'&&danger.test(name(el))&&!m.approved)throw new BrowserActionError('permission_denied','Local confirmation required')
+   if(a.op==='hover'){
+    el.scrollIntoView({behavior:'instant',block:'center'})
+    const beforeVer=domVersion
+    for(const type of ['pointerover','pointerenter','mouseover','mouseenter']){
+     el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true}))
+    }
+    try{await wait(()=>domVersion!==beforeVer,signal,800)}catch{}
+    outcomeSummary='Hovered '+name(el)
+   }else if(a.op==='click'||a.op==='expand'){
     const href=location.href,expanded=el.getAttribute('aria-expanded'),pressed=el.getAttribute('aria-pressed'),dialog=el.closest('dialog,[role=dialog]'),details=el.closest('details'),label=name(el),origRole=role(el)
     if(a.op==='expand'&&(expanded!=='false'&&(!details||details.open)))throw new BrowserActionError('action_verification_failed','No collapsed control')
     const old=read('[role=status],[role=alert],main h1')
     const hadInput=!!findSearchInput()
-    const hadMenu=queryAllDeep('[role=menu],[role=listbox]',20).some(visible)
+    const hadMenuCount=queryAllDeep('[role=menu],[role=listbox]',20).filter(visible).length
     const hadPlaying=queryAllDeep<HTMLMediaElement>('video,audio',10).some(m=>!m.paused&&!m.ended)
+    const beforeVer=domVersion
     el.click()
     post=()=>a.op==='expand'?el.getAttribute('aria-expanded')==='true'||!!details?.open:
-     href!==location.href||!!dialog&&!visible(dialog)||expanded!==el.getAttribute('aria-expanded')||pressed!==el.getAttribute('aria-pressed')||!!details?.open||old!==read('[role=status],[role=alert],main h1')||!el.isConnected||(!visible(el)&&!find(label).some(c=>role(c)===origRole))||(!hadInput&&!!findSearchInput())||(!hadMenu&&queryAllDeep('[role=menu],[role=listbox]',20).some(visible))||(!hadPlaying&&queryAllDeep<HTMLMediaElement>('video,audio',10).some(m=>!m.paused&&!m.ended))||el.getAttribute('aria-expanded')==='true'||(document.activeElement instanceof HTMLInputElement&&['text','search'].includes(document.activeElement.type)&&visible(document.activeElement))
+     href!==location.href||!!dialog&&!visible(dialog)||expanded!==el.getAttribute('aria-expanded')||pressed!==el.getAttribute('aria-pressed')||!!details?.open||old!==read('[role=status],[role=alert],main h1')||!el.isConnected||name(el)!==label||(!visible(el)&&!find(label).some(c=>role(c)===origRole))||(!hadInput&&!!findSearchInput())||queryAllDeep('[role=menu],[role=listbox]',20).filter(visible).length>hadMenuCount||(!hadPlaying&&queryAllDeep<HTMLMediaElement>('video,audio',10).some(m=>!m.paused&&!m.ended))||el.getAttribute('aria-expanded')==='true'||(document.activeElement instanceof HTMLInputElement&&['text','search'].includes(document.activeElement.type)&&visible(document.activeElement))||(domVersion!==beforeVer&&!!el.closest('[role=menu],[role=dialog],dialog'))
+    outcomeSummary='Activated '+label
    }else if(a.op==='focus'||a.op==='insert'||a.op==='search'){
     if(!(el instanceof HTMLInputElement)||!['text','search',''].includes(el.type)||el.readOnly)throw new BrowserActionError('unsupported_operation','Only plain text and search fields are supported')
-    if(a.op==='focus'){el.focus();post=()=>document.activeElement===el}
+    if(a.op==='focus'){el.focus();post=()=>document.activeElement===el;outcomeSummary='Focused '+name(el)}
     else{
      if(!('value' in a))throw new BrowserActionError('unsupported_operation','Missing input')
      const results='[role=list], [role=grid], [role=listbox], [role=status], [data-results], [data-uia*="search" i], .results, article, main',before=read(results)
@@ -544,17 +793,35 @@ async function run(m:any,signal:AbortSignal){
        }
        return queryAllDeep<HTMLAnchorElement>('a[href]',200).some(link=>visible(link)&&tokens.length>0&&tokens.every(t=>name(link).toLowerCase().includes(t)))
       }
-     }else post=()=>el.isConnected&&el.value===a.value
+      outcomeSummary='Searched for '+a.value
+     }else{
+      post=()=>el.isConnected&&el.value===a.value
+      outcomeSummary='Entered text into '+name(el)
+     }
     }
    }else if(a.op==='select'&&el instanceof HTMLSelectElement){
     const needle=a.value.toLowerCase()
     const option=Array.from(el.options).find(o=>!o.disabled&&(o.text===a.value||o.text.toLowerCase()===needle||o.value===a.value))
     if(!option)throw new BrowserActionError('dom_element_not_found','Option unavailable')
     el.value=option.value;el.dispatchEvent(new Event('change',{bubbles:true}));post=()=>el.isConnected&&el.selectedOptions[0]===option
+    outcomeSummary='Selected '+option.text
    }else if((a.op==='play'||a.op==='pause')&&el instanceof HTMLMediaElement){
     if(a.op==='play')void el.play().catch(()=>{});else el.pause()
     post=()=>el.paused===(a.op==='pause')
    }else throw new BrowserActionError('unsupported_operation','Incompatible control')
+  }else if(a.op==='press_key'){
+   const meta=keyMap[a.key]
+   const targetEl=(document.activeElement instanceof HTMLElement?document.activeElement:document.body)
+   const keyStr=a.key==='Space'?' ':a.key
+   const beforeVer=domVersion
+   targetEl.dispatchEvent(new KeyboardEvent('keydown',{key:keyStr,code:meta.code,keyCode:meta.vk,which:meta.vk,bubbles:true,cancelable:true}))
+   if(a.key==='Escape'){
+    const modal=activeModalRoot()
+    if(modal instanceof HTMLDialogElement&&modal.open)modal.close()
+   }
+   targetEl.dispatchEvent(new KeyboardEvent('keyup',{key:keyStr,code:meta.code,keyCode:meta.vk,which:meta.vk,bubbles:true}))
+   try{await wait(()=>domVersion!==beforeVer,signal,350)}catch{}
+   outcomeSummary='Pressed '+a.key
   }else if(a.op==='scroll'){
    const y=scrollY
    window.scrollTo({top:a.value==='top'?0:a.value==='bottom'?document.documentElement.scrollHeight:y+(a.value==='up'?-1:1)*innerHeight*.8,behavior:'instant'})
@@ -598,15 +865,22 @@ async function run(m:any,signal:AbortSignal){
   }
   valid()
   const checked=performance.now()
-  const controls=buildControls()
+  const {controls,deltaCount}=buildControls()
   const activeProfile=detectActiveProfile()
+  const landmarks=collectLandmarks()
+  const viewport=readViewport()
+  const modalRoot=activeModalRoot()
+  const dialogText=modalRoot instanceof Element?extractDialogText(modalRoot):undefined
+  const activeLayer=modalRoot instanceof Element?'dialog':(controls.find(c=>c.layer)?.layer)
   let headings:Heading[]|undefined
   let sectionText:string|undefined
   let text=''
   const pageTitle=clean(document.title)
-  if(a.op==='status'){
-   headings=extractHeadings(8)
-   text=pageTitle
+  if(a.op==='status'||a.op==='observe'){
+   headings=extractHeadings(12)
+   text=a.op==='observe'?read(modalRoot instanceof Element?'dialog,[role=dialog],main,body':'main,body',1800):pageTitle
+  }else if(a.op==='inspect'){
+   text=JSON.stringify(inspected||{})
   }else if(a.op==='title'){
    text=pageTitle
   }else if(a.op==='headings'){
@@ -620,23 +894,55 @@ async function run(m:any,signal:AbortSignal){
    text=playback?.playing
     ?`Playing (${playback.currentTime}s${playback.duration?' / '+playback.duration+'s':''}, readyState=${playback.readyState})`
     :`Not playing (paused=${playback?.paused??true}, readyState=${playback?.readyState??0})`
+  }else if(a.op==='hover'||a.op==='press_key'||a.op==='wait_condition'){
+   headings=extractHeadings(6)
+   text=outcomeSummary||pageTitle
   }else{
    const q=({article:document.querySelector('article')?'article':'main',paragraphs:'p',tables:'th,td',read:'body'} as Record<string,string>)[a.op]
    text=q?read(q):a.op==='links'?queryAllDeep<HTMLAnchorElement>('a[href]',200).filter(l=>visible(l)&&site(l.href)).slice(0,20).map(l=>clean(l.textContent||'')+' '+site(l.href)+l.pathname.replace(/[\w-]{24,}/g,'…').slice(0,100)).join('\n'):''
    if((q||a.op==='links')&&!text)throw new BrowserActionError('dom_element_not_found','No matching visible content')
   }
+  const observationId=crypto.randomUUID()
+  const safeUrl=location.origin+location.pathname.slice(0,160)
+  const dialogsCount=queryAllDeep('dialog[open],[role=dialog],[aria-modal=true]',50).filter(visible).length
+  const stateHash=hashSummary([safeUrl,pageTitle,dialogsCount,dialogText||'',activeProfile||'',controls.map(c=>c.role+':'+c.name+':'+(c.state?.expanded??'')).join('|')].join('\n'))
+  lastObs={id:observationId,url:location.href,domVersion}
+  const worldState:WorldStateSummary={
+   observationId,
+   frameId:0,
+   url:safeUrl,
+   title:pageTitle,
+   readyState:document.readyState,
+   loading:busy(),
+   dialogs:dialogsCount,
+   dialogText,
+   activeLayer,
+   viewport,
+   landmarks,
+   activeProfile,
+   deltaCount,
+   stateHash,
+   timestamp:Date.now()
+  }
   const result:Evidence={
    controls,
    text,
    title:pageTitle,
-   url:location.origin+location.pathname.slice(0,160),
+   url:safeUrl,
    headings,
    sectionText,
    playback,
    activeProfile,
+   world:worldState,
+   observationId,
+   landmarks,
+   viewport,
+   dialogText,
+   inspected,
+   outcomeSummary,
    alreadyCompleted:alreadyCompleted||undefined,
-   loading:busy(),
-   dialogs:queryAllDeep('dialog[open],[role=dialog],[aria-modal=true]',50).filter(visible).length,
+   loading:worldState.loading,
+   dialogs:dialogsCount,
    readyMs:ready-start,
    queryMs:performance.now()-checked,
    actionMs:acted-began,
@@ -647,9 +953,25 @@ async function run(m:any,signal:AbortSignal){
 }
 if(!world.expInstalled){
  world.expInstalled=true
+ // Noise-filtered DOM mutation probe (ignores no-op attribute rewrites and debounces 200ms style animations).
+ new MutationObserver(records=>{
+  const now=performance.now()
+  let real=false
+  for(const r of records){
+   if(r.attributeName&&r.target instanceof Element&&r.oldValue===r.target.getAttributeNS(r.attributeNamespace,r.attributeName))continue
+   if(r.attributeName!=='style'){real=true}
+   else if(r.target instanceof Element&&now-(styleDebouncer.get(r.target)??-1e9)>200){real=true}
+   if(r.attributeName==='style'&&r.target instanceof Element)styleDebouncer.set(r.target,now)
+  }
+  if(real){domVersion++;lastMutationAt=now}
+ }).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeOldValue:true,characterData:true})
  window.addEventListener('pageshow',e=>{
   if(e.persisted){
    refs.clear()
+   lastObs=undefined
+   previousControlKeys.clear()
+   previousControlUrl=''
+   domVersion++
    window.dispatchEvent(new Event('exp-route'))
   }
  })

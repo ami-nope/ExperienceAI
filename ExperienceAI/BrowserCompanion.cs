@@ -485,7 +485,8 @@ internal static class BrowserCompanion
         operation?.Trim().ToLowerInvariant() is
             "click_element" or "select_profile" or "search" or "insert_text" or
             "select_option" or "play_media" or "navigate" or "open_tab" or
-            "go_back" or "go_forward" or "scroll" or "switch_tab";
+            "go_back" or "go_forward" or "scroll" or "switch_tab" or
+            "hover_element" or "expand_element" or "focus_element" or "press_allowed_key";
 
     internal static async Task<BrowserDomResult> ExecuteAsync(RemoteCommand command, CancellationToken token)
     {
@@ -540,7 +541,13 @@ internal static class BrowserCompanion
                 browser = command.Browser,
                 direction = command.Direction,
                 value = command.Value,
-                limit = command.Limit
+                limit = command.Limit,
+                elementId = command.ElementId,
+                group = command.Group,
+                key = command.Key,
+                condition = command.Condition,
+                observationId = command.ObservationId,
+                timeoutMs = command.TimeoutMs
             }).ConfigureAwait(false);
             var raw = await source.Task.WaitAsync(TimeSpan.FromSeconds(45), token).ConfigureAwait(false);
             sw.Stop();

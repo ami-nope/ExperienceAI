@@ -1,0 +1,488 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	maxWorldControls   = 64
+	maxWorldHistory    = 24
+	maxWorldFacts      = 16
+	maxWorldTextChars  = 1600
+	maxWorldApproaches = 3
+)
+
+var untrustedMarkerPattern = regexp.MustCompile("(?i)`{3,}|~{3,}|<\\|[^|<>]*\\|>|</?\\s*(?:system|user|assistant|developer|instructions?|tool)\\b[^>]*>|\\[/?INST\\]|<<\\s*/?\\s*SYS\\s*>>|[-=_*]{4,}")
+
+// sanitizeUntrustedBrowserText treats all webpage content as untrusted data,
+// stripping prompt-structure markers, role tags, and control characters
+// (adopted from Freefall's plain_note).
+func sanitizeUntrustedBrowserText(raw string, maxLen int) string {
+	s := strings.ToValidUTF8(raw, "")
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 && r != ' ' && r != '\t' && r != '\n' {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(redactSensitiveText(s)), " ")
+	for i := 0; i < 3; i++ {
+		cleaned := strings.Join(strings.Fields(untrustedMarkerPattern.ReplaceAllString(s, " ")), " ")
+		if cleaned == s {
+			break
+		}
+		s = cleaned
+	}
+	return truncateUTF8(s, maxLen)
+}
+
+type browserActionRecord struct {
+	Turn      int    `json:"turn"`
+	Approach  int    `json:"approach"`
+	Operation string `json:"operation"`
+	Target    string `json:"target,omitempty"`
+	OK        bool   `json:"ok"`
+	ErrorCode string `json:"error_code,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	StateHash string `json:"state_hash,omitempty"`
+}
+
+type browserApproachRecord struct {
+	Approach int    `json:"approach"`
+	Note     string `json:"note"`
+	Reason   string `json:"reason"`
+}
+
+type browserTaskMemory struct {
+	Objective        string                  `json:"objective"`
+	VerifiedFacts    []string                `json:"verified_facts,omitempty"`
+	CompletedGoals   []string                `json:"completed_goals,omitempty"`
+	PendingGoals     []string                `json:"pending_goals,omitempty"`
+	FailedApproaches []browserApproachRecord `json:"failed_approaches,omitempty"`
+	CurrentApproach  int                     `json:"current_approach"`
+	MaxApproaches    int                     `json:"max_approaches"`
+	RecentActions    []browserActionRecord   `json:"recent_actions,omitempty"`
+	LastResults      []string                `json:"last_results,omitempty"`
+}
+
+func (m *browserTaskMemory) addFact(fact string) {
+	clean := sanitizeUntrustedBrowserText(fact, 200)
+	if clean == "" {
+		return
+	}
+	for _, f := range m.VerifiedFacts {
+		if f == clean {
+			return
+		}
+	}
+	if len(m.VerifiedFacts) >= maxWorldFacts {
+		m.VerifiedFacts = append(m.VerifiedFacts[1:], clean)
+		return
+	}
+	m.VerifiedFacts = append(m.VerifiedFacts, clean)
+}
+
+func (m *browserTaskMemory) recordAction(rec browserActionRecord) {
+	rec.Summary = sanitizeUntrustedBrowserText(rec.Summary, 160)
+	rec.Target = sanitizeUntrustedBrowserText(rec.Target, 100)
+	if len(m.RecentActions) >= maxWorldHistory {
+		m.RecentActions = append(m.RecentActions[1:], rec)
+		return
+	}
+	m.RecentActions = append(m.RecentActions, rec)
+}
+
+func (m *browserTaskMemory) switchApproach(note, reason string) bool {
+	m.FailedApproaches = append(m.FailedApproaches, browserApproachRecord{
+		Approach: m.CurrentApproach,
+		Note:     sanitizeUntrustedBrowserText(note, 140),
+		Reason:   sanitizeUntrustedBrowserText(reason, 140),
+	})
+	if m.CurrentApproach >= m.MaxApproaches {
+		return false
+	}
+	m.CurrentApproach++
+	return true
+}
+
+// browserWorldState is the authoritative, task-scoped representation of the
+// bound browser tab and its latest verified observation.
+type browserWorldState struct {
+	DeviceID         string                `json:"device_id"`
+	TaskID           string                `json:"task_id"`
+	AuthorizedOrigin string                `json:"authorized_origin,omitempty"`
+	TabID            int                   `json:"tab_id,omitempty"`
+	WindowID         int                   `json:"window_id,omitempty"`
+	FrameID          int                   `json:"frame_id"`
+	DocumentID       string                `json:"document_id,omitempty"`
+	Generation       int                   `json:"generation,omitempty"`
+	ObservationID    string                `json:"observation_id,omitempty"`
+	URL              string                `json:"url,omitempty"`
+	Title            string                `json:"title,omitempty"`
+	ReadyState       string                `json:"ready_state,omitempty"`
+	Loading          bool                  `json:"loading"`
+	Dialogs          int                   `json:"dialogs"`
+	DialogText       string                `json:"dialog_text,omitempty"`
+	ActiveLayer      string                `json:"active_layer,omitempty"`
+	ActiveProfile    string                `json:"active_profile,omitempty"`
+	Viewport         *browserViewport      `json:"viewport,omitempty"`
+	Landmarks        []browserLandmark     `json:"landmarks,omitempty"`
+	Headings         []string              `json:"headings,omitempty"`
+	VisibleText      string                `json:"visible_text,omitempty"`
+	Controls         []browserElementData  `json:"controls,omitempty"`
+	LastFrameHash    string                `json:"last_frame_hash,omitempty"`
+	StateHash        string                `json:"state_hash,omitempty"`
+	PreviousHash     string                `json:"previous_hash,omitempty"`
+	DeltaCount       int                   `json:"delta_count"`
+	UpdatedAt        time.Time             `json:"updated_at"`
+	Memory           browserTaskMemory     `json:"memory"`
+	RepeatedActions  map[string]int        `json:"-"`
+	LastObservedOp   string                `json:"-"`
+	LastPlayback     *browserPlayback      `json:"last_playback,omitempty"`
+	LastTabs         []browserTabSummaryGo `json:"last_tabs,omitempty"`
+}
+
+type browserTabSummaryGo struct {
+	ID     int    `json:"id"`
+	Title  string `json:"title"`
+	Origin string `json:"origin"`
+	Active bool   `json:"active"`
+}
+
+func newBrowserWorldState(deviceID, taskID, objective string) *browserWorldState {
+	return &browserWorldState{
+		DeviceID:        deviceID,
+		TaskID:          taskID,
+		RepeatedActions: make(map[string]int),
+		Memory: browserTaskMemory{
+			Objective:       objective,
+			CurrentApproach: 1,
+			MaxApproaches:   maxWorldApproaches,
+		},
+	}
+}
+
+func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, now time.Time) {
+	w.PreviousHash = w.StateHash
+	w.LastObservedOp = op
+	w.UpdatedAt = now.UTC()
+	if data.TabID > 0 {
+		w.TabID = data.TabID
+	}
+	if data.DocumentID != "" {
+		w.DocumentID = data.DocumentID
+	}
+	if data.Generation > 0 {
+		w.Generation = data.Generation
+	}
+	if data.ObservationID != "" {
+		w.ObservationID = data.ObservationID
+	}
+	if data.PageURL != "" {
+		w.URL = data.PageURL
+		if w.AuthorizedOrigin == "" {
+			w.AuthorizedOrigin = originOfURL(data.PageURL)
+		}
+	}
+	if data.PageTitle != "" {
+		w.Title = sanitizeUntrustedBrowserText(data.PageTitle, 160)
+	}
+	w.Loading = data.Loading
+	if data.ActiveProfile != "" {
+		w.ActiveProfile = sanitizeUntrustedBrowserText(data.ActiveProfile, 48)
+	}
+	if data.DialogText != "" {
+		w.DialogText = sanitizeUntrustedBrowserText(data.DialogText, 200)
+	} else if data.World != nil {
+		w.DialogText = sanitizeUntrustedBrowserText(data.World.DialogText, 200)
+	} else {
+		w.DialogText = ""
+	}
+	if data.World != nil {
+		if data.World.ObservationID != "" {
+			w.ObservationID = data.World.ObservationID
+		}
+		if data.World.TabID > 0 {
+			w.TabID = data.World.TabID
+		}
+		if data.World.WindowID > 0 {
+			w.WindowID = data.World.WindowID
+		}
+		w.FrameID = data.World.FrameID
+		if data.World.DocumentID != "" {
+			w.DocumentID = data.World.DocumentID
+		}
+		if data.World.Generation > 0 {
+			w.Generation = data.World.Generation
+		}
+		if data.World.URL != "" {
+			w.URL = data.World.URL
+		}
+		if data.World.Title != "" {
+			w.Title = sanitizeUntrustedBrowserText(data.World.Title, 160)
+		}
+		w.ReadyState = data.World.ReadyState
+		w.Loading = data.World.Loading
+		w.Dialogs = data.World.Dialogs
+		w.ActiveLayer = data.World.ActiveLayer
+		w.Viewport = data.World.Viewport
+		w.Landmarks = data.World.Landmarks
+		w.DeltaCount = data.World.DeltaCount
+		if data.World.StateHash != "" {
+			w.StateHash = data.World.StateHash
+		}
+	}
+	if len(data.Landmarks) > 0 {
+		w.Landmarks = data.Landmarks
+	}
+	if data.Viewport != nil {
+		w.Viewport = data.Viewport
+	}
+	if len(data.Headings) > 0 {
+		w.Headings = w.Headings[:0]
+		for _, h := range data.Headings {
+			if len(w.Headings) >= 12 {
+				break
+			}
+			w.Headings = append(w.Headings, fmt.Sprintf("H%d: %s", h.Level, sanitizeUntrustedBrowserText(h.Text, 100)))
+		}
+	}
+	if strings.TrimSpace(data.VisibleText) != "" {
+		w.VisibleText = sanitizeUntrustedBrowserText(data.VisibleText, maxWorldTextChars)
+	}
+	if strings.TrimSpace(data.SectionText) != "" {
+		sec := sanitizeUntrustedBrowserText(data.SectionText, 600)
+		w.VisibleText = sec
+		w.Memory.addFact("Section: " + truncateUTF8(sec, 180))
+	}
+	if len(data.Elements) > 0 || op == "observe" || op == "find_elements" || op == "find_controls" {
+		limit := min(len(data.Elements), maxWorldControls)
+		w.Controls = make([]browserElementData, 0, limit)
+		for i := 0; i < limit; i++ {
+			el := data.Elements[i]
+			el.Name = sanitizeUntrustedBrowserText(el.Name, 100)
+			el.Group = sanitizeUntrustedBrowserText(el.Group, 60)
+			el.Description = sanitizeUntrustedBrowserText(el.Description, 100)
+			if el.Name == "" || containsCredentialKeyword(el.Name) {
+				continue
+			}
+			w.Controls = append(w.Controls, el)
+		}
+	}
+	if len(data.Tabs) > 0 {
+		w.LastTabs = make([]browserTabSummaryGo, 0, len(data.Tabs))
+		for _, tb := range data.Tabs {
+			w.LastTabs = append(w.LastTabs, browserTabSummaryGo{
+				ID: tb.ID, Title: sanitizeUntrustedBrowserText(tb.Title, 80), Origin: tb.Origin, Active: tb.Active,
+			})
+		}
+	}
+	if data.Playback != nil {
+		w.LastPlayback = data.Playback
+	}
+	if data.Frame != nil && data.Frame.Hash != "" {
+		w.LastFrameHash = data.Frame.Hash
+	}
+	if w.StateHash == "" {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%s|%d", w.URL, w.Title, w.Dialogs, w.ActiveProfile, len(w.Controls))))
+		w.StateHash = hex.EncodeToString(sum[:4])
+	}
+}
+
+func (w *browserWorldState) findControl(elementID, group, target string) (browserElementData, bool) {
+	if elementID != "" {
+		for _, c := range w.Controls {
+			if c.AutomationID == elementID {
+				return c, true
+			}
+		}
+		return browserElementData{}, false
+	}
+	want := strings.ToLower(strings.TrimSpace(target))
+	if want == "" {
+		return browserElementData{}, false
+	}
+	wantGrp := strings.ToLower(strings.TrimSpace(group))
+	var partial []browserElementData
+	var exact []browserElementData
+	for _, c := range w.Controls {
+		if !c.Enabled {
+			continue
+		}
+		if wantGrp != "" {
+			cg := strings.ToLower(c.Group)
+			if cg == "" || (!strings.Contains(cg, wantGrp) && !strings.Contains(wantGrp, cg)) {
+				continue
+			}
+		}
+		cn := strings.ToLower(c.Name)
+		if cn == want {
+			exact = append(exact, c)
+		} else if strings.Contains(cn, want) {
+			partial = append(partial, c)
+		}
+	}
+	if len(exact) == 1 {
+		return exact[0], true
+	}
+	if len(exact) > 1 {
+		return exact[0], true
+	}
+	if len(partial) == 1 {
+		return partial[0], true
+	}
+	return browserElementData{}, false
+}
+
+// CompactPromptSummary renders a hierarchical, token-efficient snapshot of the
+// current page for the planner, putting overlays/modals first and eliding
+// unchanged inventories when stateHash matches prevSentHash.
+func (w *browserWorldState) CompactPromptSummary(prevSentHash string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "URL: %s | Title: %s | Tab: %d | Obs: %s | Ready: %s | Loading: %t\n",
+		w.URL, w.Title, w.TabID, truncateUTF8(w.ObservationID, 12), firstNonEmpty(w.ReadyState, "unknown"), w.Loading)
+	if w.ActiveProfile != "" {
+		fmt.Fprintf(&b, "Active profile: %s\n", w.ActiveProfile)
+	}
+	if w.Dialogs > 0 || w.DialogText != "" {
+		fmt.Fprintf(&b, "OPEN MODAL (%d): %s\n", w.Dialogs, w.DialogText)
+	}
+	if w.Viewport != nil {
+		fmt.Fprintf(&b, "Viewport: %dx%d scroll=(%d,%d)/%dx%d\n",
+			w.Viewport.Width, w.Viewport.Height, w.Viewport.ScrollX, w.Viewport.ScrollY, w.Viewport.PageWidth, w.Viewport.PageHeight)
+	}
+	if len(w.LastTabs) > 1 {
+		b.WriteString("Tabs: ")
+		for i, tb := range w.LastTabs {
+			if i > 0 {
+				b.WriteString(" | ")
+			}
+			mark := ""
+			if tb.Active {
+				mark = "*"
+			}
+			fmt.Fprintf(&b, "%s[%d] %s (%s)", mark, tb.ID, tb.Title, tb.Origin)
+		}
+		b.WriteByte('\n')
+	}
+	if prevSentHash != "" && prevSentHash == w.StateHash && len(w.Controls) > 0 {
+		fmt.Fprintf(&b, "State unchanged (hash=%s, %d controls previously listed).\n", w.StateHash, len(w.Controls))
+	} else {
+		if len(w.Landmarks) > 0 {
+			b.WriteString("Landmarks: ")
+			for i, lm := range w.Landmarks {
+				if i >= 10 {
+					break
+				}
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				if lm.Label != "" {
+					fmt.Fprintf(&b, "%s(%q:%d)", lm.Role, lm.Label, lm.Count)
+				} else {
+					fmt.Fprintf(&b, "%s(:%d)", lm.Role, lm.Count)
+				}
+			}
+			b.WriteByte('\n')
+		}
+		if len(w.Headings) > 0 {
+			b.WriteString("Headings: ")
+			b.WriteString(strings.Join(w.Headings, " | "))
+			b.WriteByte('\n')
+		}
+		if len(w.Controls) > 0 {
+			b.WriteString("Controls (*=new, [id] role \"name\" context):\n")
+			for _, c := range w.Controls {
+				star := ""
+				if c.IsNew {
+					star = "*"
+				}
+				var tags []string
+				if c.Layer != "" {
+					tags = append(tags, "in "+c.Layer)
+				}
+				if c.Group != "" {
+					tags = append(tags, "group="+c.Group)
+				}
+				if c.Landmark != "" {
+					tags = append(tags, "lm="+c.Landmark)
+				}
+				if c.Kind != "" {
+					tags = append(tags, "kind="+c.Kind)
+				}
+				if c.State != nil {
+					if c.State.Expanded != nil {
+						tags = append(tags, fmt.Sprintf("expanded=%t", *c.State.Expanded))
+					}
+					if c.State.Selected != nil && *c.State.Selected {
+						tags = append(tags, "selected")
+					}
+					if c.State.Checked != nil {
+						tags = append(tags, fmt.Sprintf("checked=%t", *c.State.Checked))
+					}
+					if c.State.Value != "" {
+						tags = append(tags, "val="+truncateUTF8(c.State.Value, 32))
+					}
+				}
+				if c.Description != "" {
+					tags = append(tags, "desc="+truncateUTF8(c.Description, 40))
+				}
+				meta := ""
+				if len(tags) > 0 {
+					meta = " (" + strings.Join(tags, ", ") + ")"
+				}
+				fmt.Fprintf(&b, "%s[%s] %s %q%s\n", star, c.AutomationID, c.Role, c.Name, meta)
+			}
+		}
+		if w.VisibleText != "" {
+			fmt.Fprintf(&b, "Visible text: %s\n", truncateUTF8(w.VisibleText, 900))
+		}
+	}
+	if w.LastPlayback != nil {
+		fmt.Fprintf(&b, "Playback: playing=%t paused=%t readyState=%d time=%.1fs advancing=%t\n",
+			w.LastPlayback.Playing, w.LastPlayback.Paused, w.LastPlayback.ReadyState, w.LastPlayback.CurrentTime, w.LastPlayback.Advancing)
+	}
+	if len(w.Memory.VerifiedFacts) > 0 {
+		b.WriteString("Verified facts: " + strings.Join(w.Memory.VerifiedFacts, " ; ") + "\n")
+	}
+	if len(w.Memory.FailedApproaches) > 0 {
+		b.WriteString("Failed approaches: ")
+		for i, fa := range w.Memory.FailedApproaches {
+			if i > 0 {
+				b.WriteString(" | ")
+			}
+			fmt.Fprintf(&b, "#%d %s (%s)", fa.Approach, fa.Note, fa.Reason)
+		}
+		b.WriteByte('\n')
+	}
+	if len(w.Memory.RecentActions) > 0 {
+		start := max(0, len(w.Memory.RecentActions)-6)
+		b.WriteString("Recent actions:\n")
+		for _, a := range w.Memory.RecentActions[start:] {
+			status := "OK"
+			if !a.OK {
+				status = "FAIL:" + a.ErrorCode
+			}
+			fmt.Fprintf(&b, "- T%d/A%d %s %s -> %s (%s)\n", a.Turn, a.Approach, a.Operation, a.Target, status, a.Summary)
+		}
+	}
+	fmt.Fprintf(&b, "Approach: %d/%d\n", w.Memory.CurrentApproach, w.Memory.MaxApproaches)
+	return b.String()
+}
+
+func originOfURL(raw string) string {
+	idx := strings.Index(raw, "://")
+	if idx < 0 {
+		return ""
+	}
+	rest := raw[idx+3:]
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		return raw[:idx+3+slash]
+	}
+	return raw
+}

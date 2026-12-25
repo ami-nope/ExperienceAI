@@ -247,6 +247,9 @@ type command struct {
 	Shortcut            string `json:"shortcut,omitempty"`
 	Refresh             bool   `json:"refresh,omitempty"`
 	Limit               int    `json:"limit,omitempty"`
+	Group               string `json:"group,omitempty"`
+	Condition           string `json:"condition,omitempty"`
+	TimeoutMs           int    `json:"timeout_ms,omitempty"`
 	AllowLegacyFallback bool   `json:"allow_legacy_fallback,omitempty"`
 
 	// Only the bridge may derive this selector from the current UIA observation.
@@ -975,7 +978,9 @@ func validCommand(requested command) bool {
 			"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text",
 			"read_article", "read_title", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab",
 			"scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links",
-			"check_playback", "play_media", "capture_tab") {
+			"check_playback", "play_media", "capture_tab",
+			"observe", "find_controls", "inspect_element", "read_content", "read_section",
+			"hover_element", "expand_element", "focus_element", "press_allowed_key", "wait_for_condition") {
 			return false
 		}
 		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "firefox") {
@@ -984,21 +989,32 @@ func validCommand(requested command) bool {
 		if requested.Limit < 0 || requested.Limit > 50 {
 			return false
 		}
+		if requested.TimeoutMs < 0 || requested.TimeoutMs > 12000 {
+			return false
+		}
 		switch op {
 		case "navigate", "open_tab":
 			return safeHTTPURL(requested.URL)
 		case "search":
 			return strings.TrimSpace(requested.Query) != "" && len(requested.Query) <= 512 && !containsCredentialKeyword(requested.Query)
-		case "click_element", "select_profile", "find_section":
+		case "click_element", "select_profile", "find_section", "read_section", "hover_element", "expand_element", "focus_element", "inspect_element":
+			if strings.TrimSpace(requested.ElementID) != "" {
+				return len(requested.ElementID) <= 160 && !containsCredentialKeyword(requested.ElementID)
+			}
 			label := strings.TrimSpace(requested.Target)
 			if label == "" {
 				label = strings.TrimSpace(requested.ElementName)
 			}
 			return label != "" && len(label) <= 160 && !containsCredentialKeyword(label)
+		case "press_allowed_key":
+			return oneOf(requested.Key, "Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Space", "PageDown", "PageUp", "Home", "End")
+		case "wait_for_condition":
+			return oneOf(requested.Condition, "", "settled", "url_changed", "text_appears", "control_appears", "dialog_closed")
 		case "play_media":
 			label := strings.TrimSpace(firstNonEmpty(requested.Target, requested.ElementName))
 			return label == "" || (len(label) <= 160 && !containsCredentialKeyword(label))
 		case "select_option", "insert_text":
+			hasElemID := strings.TrimSpace(requested.ElementID) != ""
 			label := strings.TrimSpace(requested.Target)
 			if label == "" {
 				label = strings.TrimSpace(requested.ElementName)
@@ -1007,8 +1023,8 @@ func validCommand(requested command) bool {
 			if val == "" {
 				val = strings.TrimSpace(requested.Query)
 			}
-			return label != "" && len(label) <= 160 && val != "" && len(val) <= 512 &&
-				!containsCredentialKeyword(label) && !containsCredentialKeyword(val)
+			return (hasElemID || (label != "" && len(label) <= 160 && !containsCredentialKeyword(label))) &&
+				val != "" && len(val) <= 512 && !containsCredentialKeyword(val)
 		case "scroll":
 			dir := strings.ToLower(strings.TrimSpace(firstNonEmpty(requested.Direction, firstNonEmpty(requested.Target, requested.Query))))
 			return oneOf(dir, "", "up", "down", "top", "bottom")

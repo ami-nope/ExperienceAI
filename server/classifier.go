@@ -52,6 +52,9 @@ var (
 	contextSearchPattern        = regexp.MustCompile(`(?i)^\s*(?:please\s+)?search(?:\s+for)?\s+(.+?)\s*[.!?]*\s*$`)
 	contextProfilePattern       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:select|pick|choose|switch\s+to)\s+(?:my\s+|the\s+)?(?:profile\s+)?["']?([A-Za-z0-9_-]{2,24})["']?(?:\s+profile)?\s*[.!?]*\s*$`)
 	browserClickPattern         = regexp.MustCompile(`(?i)\bclick\s+(?:the\s+)?["']?([A-Za-z0-9][A-Za-z0-9 _-]{0,60})["']?(?:\s+(?:button|link|and|then)\b|[,.!?]|$)`)
+	unfamiliarBrowserPattern    = regexp.MustCompile(`(?i)\b(?:https?://[^\s]+|(?:on|in)\s+(?:the\s+|this\s+)?(?:current\s+)?(?:website|web\s*page|page|site|browser)\b.*(?:find|read|open|click|check|get|select|search|expand|navigate|fill|submit|metric|count|price|status|account|profile|menu|tab)|in\s+(?:chrome|edge|brave)\b.*(?:find|read|open|click|check|get|select|search|expand|navigate|fill|submit))`)
+	browserFollowUpPattern      = regexp.MustCompile(`(?i)\b(?:that\s+(?:article|page|section|result|show|video|tab)|this\s+(?:profile|article|page|tab|result)|the\s+(?:first|second|third|next|previous|last)\s+(?:result|link|item|option|heading|section))\b`)
+	explicitURLPattern          = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	browserSectionPattern = regexp.MustCompile(`(?i)\b(?:find|locate|go\s+to|jump\s+to|read|open)\s+(?:the\s+)?([A-Za-z0-9](?:[A-Za-z0-9_-]|\s+(?:the\s+)?){0,32}?)\s+section\b`)
 	multiStepGuiPattern   = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+)?[a-z0-9 _.-]+\s+and\s+(?:click|press|select|choose|fill|navigate|find|read|check|verify|enter|submit|type)\b`)
 	extendedTaskPattern   = regexp.MustCompile(`(?i)\b(extended|thorough|long[- ]running|keep trying|complete workflow|multi[- ]step)\b`)
@@ -437,6 +440,22 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 		}
 	}
 
+	// 2e. Conversational browser follow-up when active browser context exists (before generic app launch!).
+	if browserCtx.SiteURL != "" && browserFollowUpPattern.MatchString(trimmed) && !strings.Contains(lowerTrimmed, "spotify") {
+		targetURL := browserCtx.SiteURL
+		if m := explicitURLPattern.FindString(trimmed); m != "" && safeHTTPURL(m) {
+			targetURL = m
+		}
+		return taskClassification{
+			Kind:               taskKindComplexBrowser,
+			Deadline:           visualDeadline,
+			TargetSite:         targetURL,
+			SearchQuery:        extractSearchQuery(trimmed),
+			TargetSection:      extractTargetSection(trimmed),
+			CompletionCriteria: "Verify the requested follow-up browser outcome using observed evidence.",
+		}
+	}
+
 	// 3. Single deterministic native commands & routines (0 AI calls, 0 Terra credits).
 	if call, matched, cacheable := deterministicNativeIntentWithCache(trimmed); matched {
 		if call.Name == "run_routine" {
@@ -502,7 +521,23 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 		}
 	}
 
-	// 5. Visual Autopilot / multi-step desktop GUI objective (workflow memory -> native/UIA -> Terra).
+	// 5. Unfamiliar website or conversational browser follow-up (unified browser agent, no hardcoded site list needed).
+	if unfamiliarBrowserPattern.MatchString(trimmed) || (browserCtx.SiteURL != "" && browserFollowUpPattern.MatchString(trimmed)) {
+		targetURL := browserCtx.SiteURL
+		if m := explicitURLPattern.FindString(trimmed); m != "" && safeHTTPURL(m) {
+			targetURL = m
+		}
+		return taskClassification{
+			Kind:               taskKindComplexBrowser,
+			Deadline:           visualDeadline,
+			TargetSite:         targetURL,
+			SearchQuery:        extractSearchQuery(trimmed),
+			TargetSection:      extractTargetSection(trimmed),
+			CompletionCriteria: "Verify the requested browser outcome using observed evidence.",
+		}
+	}
+
+	// 6. Visual Autopilot / multi-step desktop GUI objective (workflow memory -> native/UIA -> Terra).
 	if visualOrchestrationPattern.MatchString(trimmed) || multiStepGuiPattern.MatchString(trimmed) || mixedIntent.MatchString(trimmed) && actionVerb.MatchString(trimmed) {
 		app, _ := inferVisualTargetApp(trimmed)
 		return taskClassification{
