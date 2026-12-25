@@ -64,9 +64,18 @@ type logRecord struct {
 	DomExecutionMS     int64                      `json:"dom_execution_ms,omitempty"`
 	PageWaitMS         int64                      `json:"page_wait_ms,omitempty"`
 	VerificationMS     int64                      `json:"verification_ms,omitempty"`
-	InferenceRequests  *int                       `json:"inference_requests,omitempty"`
-	FallbackReason     string                     `json:"fallback_reason,omitempty"`
-	VisualInference    *visualInferenceDiagnostic `json:"visual_inference,omitempty"`
+	InferenceRequests   *int                       `json:"inference_requests,omitempty"`
+	FallbackReason      string                     `json:"fallback_reason,omitempty"`
+	DocumentID          string                     `json:"document_id,omitempty"`
+	ReadinessState      string                     `json:"readiness_state,omitempty"`
+	ReadinessBlocker    string                     `json:"readiness_blocker,omitempty"`
+	ObservationOK       *bool                      `json:"observation_ok,omitempty"`
+	ObservationComplete *bool                      `json:"observation_complete,omitempty"`
+	HTTPStatus          int                        `json:"http_status,omitempty"`
+	CompletionStatus    string                     `json:"completion_status,omitempty"`
+	ParseOutcome        string                     `json:"parse_outcome,omitempty"`
+	PlannerAttempts     int                        `json:"planner_attempts,omitempty"`
+	VisualInference     *visualInferenceDiagnostic `json:"visual_inference,omitempty"`
 }
 
 type jsonLineLogger struct {

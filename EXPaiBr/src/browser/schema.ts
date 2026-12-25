@@ -16,11 +16,15 @@ export type BrowserErrorCode=
  |'permission_denied'
  |'dom_element_not_found'
  |'page_loading'
+ |'document_unavailable'
+ |'region_loading'
  |'action_verification_failed'
  |'transport_timeout'
  |'action_outcome_unknown'
  |'sensitive_field_blocked'
  |'stale_observation'
+
+export type ReadinessState='ready'|'document_loading'|'region_loading'|'document_unavailable'
 
 export class BrowserActionError extends Error{
  code:BrowserErrorCode
@@ -86,6 +90,10 @@ export type WorldStateSummary={
  title:string
  readyState:string
  loading:boolean
+ loadingIndicators?:string[]
+ readinessState?:ReadinessState
+ readinessBlocker?:string
+ observationComplete?:boolean
  dialogs:number
  dialogText?:string
  activeLayer?:string
@@ -137,6 +145,10 @@ export type Evidence={
  verifyMs:number,
  transitionMs?:number,
  loading:boolean,
+ loadingIndicators?:string[],
+ readinessState?:ReadinessState,
+ readinessBlocker?:string,
+ observationComplete?:boolean,
  dialogs:number
 }
 export const phases=['Idle','Queued','Thinking','Observing','Executing','Waiting for page','Waiting for user','Recovering','Paused','Completed','Partially completed','Failed','Cancelled','Budget exhausted'] as const

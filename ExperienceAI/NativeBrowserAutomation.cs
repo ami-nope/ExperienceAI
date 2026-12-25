@@ -74,7 +74,11 @@ internal sealed record BrowserDomResult(
     JsonElement? Inspected = null,
     bool? Changed = null,
     string? OutcomeSummary = null,
-    bool AlreadyCompleted = false);
+    bool AlreadyCompleted = false,
+    string? ReadinessState = null,
+    string? ReadinessBlocker = null,
+    IReadOnlyList<string>? LoadingIndicators = null,
+    bool? ObservationComplete = null);
 
 internal interface IBrowserAutomationBackend
 {
@@ -556,6 +560,10 @@ internal sealed class NativeBrowserAutomationCapability(
             already_completed = res.AlreadyCompleted,
             timings = res.Timings,
             loading = res.Loading,
+            readiness_state = res.ReadinessState,
+            readiness_blocker = res.ReadinessBlocker,
+            loading_indicators = res.LoadingIndicators,
+            observation_complete = res.ObservationComplete,
             elements = res.Elements
         }, WebJson);
 

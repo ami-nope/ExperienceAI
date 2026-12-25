@@ -61,9 +61,13 @@ type browserWorldSnapshot struct {
 	Generation    int               `json:"generation,omitempty"`
 	URL           string            `json:"url,omitempty"`
 	Title         string            `json:"title,omitempty"`
-	ReadyState    string            `json:"readyState,omitempty"`
-	Loading       bool              `json:"loading"`
-	Dialogs       int               `json:"dialogs"`
+	ReadyState          string            `json:"readyState,omitempty"`
+	Loading             bool              `json:"loading"`
+	LoadingIndicators   []string          `json:"loadingIndicators,omitempty"`
+	ReadinessState      string            `json:"readinessState,omitempty"`
+	ReadinessBlocker    string            `json:"readinessBlocker,omitempty"`
+	ObservationComplete *bool             `json:"observationComplete,omitempty"`
+	Dialogs             int               `json:"dialogs"`
 	DialogText    string            `json:"dialogText,omitempty"`
 	ActiveLayer   string            `json:"activeLayer,omitempty"`
 	Viewport      *browserViewport  `json:"viewport,omitempty"`
@@ -115,10 +119,14 @@ type browserReplyData struct {
 	PageTitle          string                `json:"page_title"`
 	PageURL            string                `json:"page_url"`
 	NavigationStatus   string                `json:"navigation_status"`
-	VisibleText        string                `json:"visible_text"`
-	SectionText        string                `json:"section_text"`
-	Loading            bool                  `json:"loading"`
-	Playback           *browserPlayback      `json:"playback"`
+	VisibleText         string                `json:"visible_text"`
+	SectionText         string                `json:"section_text"`
+	Loading             bool                  `json:"loading"`
+	LoadingIndicators   []string              `json:"loading_indicators"`
+	ReadinessState      string                `json:"readiness_state"`
+	ReadinessBlocker    string                `json:"readiness_blocker"`
+	ObservationComplete *bool                 `json:"observation_complete"`
+	Playback            *browserPlayback      `json:"playback"`
 	Headings           []struct {
 		Level int    `json:"level"`
 		Text  string `json:"text"`
@@ -194,31 +202,55 @@ func (b *bridge) logBrowserOperation(
 	if terminationReason == "" && !ok {
 		terminationReason = outcome
 	}
+	var obsOK *bool
+	if operation == "observe" || operation == "find_elements" || operation == "find_controls" || operation == "read_content" || operation == "read_title" || operation == "read_headings" || operation == "read_article" {
+		v := ok
+		obsOK = &v
+	}
+	readinessState := data.ReadinessState
+	readinessBlocker := data.ReadinessBlocker
+	obsComplete := data.ObservationComplete
+	if data.World != nil {
+		if readinessState == "" {
+			readinessState = data.World.ReadinessState
+		}
+		if readinessBlocker == "" {
+			readinessBlocker = data.World.ReadinessBlocker
+		}
+		if obsComplete == nil {
+			obsComplete = data.World.ObservationComplete
+		}
+	}
 	_ = b.logger.write(logRecord{
-		Level:              "info",
-		Event:              "browser_operation",
-		Command:            "browser_dom_action",
-		Operation:          operation,
-		DeviceID:           deviceID,
-		TaskID:             taskID,
-		RequestID:          firstNonEmpty(requestID, reply.ID),
-		OK:                 &ok,
-		Message:            truncateUTF8(redactSensitiveText(reply.Message), 240),
-		Provider:           provider,
-		ExecutionBackend:   backend,
-		RouteReason:        routeReason,
-		ExtensionConnected: extConn,
-		BrowserAuthorized:  authOK,
-		TabID:              data.TabID,
-		TransportMS:        data.TransportMS,
-		DomExecutionMS:     data.DomExecutionMS,
-		PageWaitMS:         data.PageWaitMS,
-		VerificationMS:     data.VerificationMS,
-		InferenceRequests:  &inferenceRequests,
-		TotalTokens:        totalTokens,
-		FallbackReason:     data.FallbackReason,
-		Outcome:            outcome,
-		TerminationReason:  terminationReason,
+		Level:               "info",
+		Event:               "browser_operation",
+		Command:             "browser_dom_action",
+		Operation:           operation,
+		DeviceID:            deviceID,
+		TaskID:              taskID,
+		RequestID:           firstNonEmpty(requestID, reply.ID),
+		OK:                  &ok,
+		Message:             truncateUTF8(redactSensitiveText(reply.Message), 240),
+		Provider:            provider,
+		ExecutionBackend:    backend,
+		RouteReason:         routeReason,
+		ExtensionConnected:  extConn,
+		BrowserAuthorized:   authOK,
+		TabID:               data.TabID,
+		DocumentID:          data.DocumentID,
+		ReadinessState:      readinessState,
+		ReadinessBlocker:    readinessBlocker,
+		ObservationOK:       obsOK,
+		ObservationComplete: obsComplete,
+		TransportMS:         data.TransportMS,
+		DomExecutionMS:      data.DomExecutionMS,
+		PageWaitMS:          data.PageWaitMS,
+		VerificationMS:      data.VerificationMS,
+		InferenceRequests:   &inferenceRequests,
+		TotalTokens:         totalTokens,
+		FallbackReason:      data.FallbackReason,
+		Outcome:             outcome,
+		TerminationReason:   terminationReason,
 	})
 }
 

@@ -35,6 +35,8 @@ export function isNavChannelClosure(err:unknown):boolean{
  return /back\/forward cache|message channel closed|message port closed|port closed|receiving end does not exist|frame .* was removed/i.test(msg)
 }
 
+const readOnlyDomOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback'])
+
 export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false,waitMs?:number,observationId?:string):Promise<Evidence>{
  const tab=p.tab,t=await check(p,tab)
  signal.throwIfAborted()
@@ -43,7 +45,26 @@ export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,i
  const stop=()=>void chrome.tabs.sendMessage(tab,{kind:'stop',run}).catch(()=>{})
  signal.addEventListener('abort',stop)
  try{
-  const res=await chrome.tabs.sendMessage(tab,{kind:'dom',origin:site(t.url),run,id,action,approved,overlay:p.overlay,waitMs,observationId},{frameId:0})
+  const sendDom=()=>chrome.tabs.sendMessage(tab,{kind:'dom',origin:site(t.url),run,id,action,approved,overlay:p.overlay,waitMs,observationId},{frameId:0})
+  let res:any
+  try{
+   res=await sendDom()
+  }catch(err){
+   signal.throwIfAborted()
+   if(!readOnlyDomOps.has(action.op)||!isNavChannelClosure(err))throw err
+   // One bounded local reconnect for read-only observation after transient navigation/channel closure.
+   await check(p,tab)
+   await new Promise(r=>setTimeout(r,150))
+   signal.throwIfAborted()
+   await chrome.scripting.executeScript({target:{tabId:tab},files:['content.js']})
+   try{
+    res=await sendDom()
+   }catch(retryErr){
+    signal.throwIfAborted()
+    if(isNavChannelClosure(retryErr))throw new BrowserActionError('document_unavailable','Document replaced or unavailable during read-only observation.')
+    throw retryErr
+   }
+  }
   signal.throwIfAborted()
   if(!res?.data){
    if(res?.errorCode)throw new BrowserActionError(res.errorCode as BrowserErrorCode,res?.error||'No page evidence')
@@ -293,16 +314,19 @@ export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unk
  const started=Date.now()
  return new Promise<number>((resolve,reject)=>{
   let settled=false
+  let domLoadedTimer:ReturnType<typeof setTimeout>|undefined
   const finish=(error?:string)=>{
    if(settled)return
    settled=true
    clearTimeout(timer)
+   if(domLoadedTimer)clearTimeout(domLoadedTimer)
    chrome.tabs.onUpdated.removeListener(updated)
    chrome.webNavigation.onCommitted.removeListener(committed)
+   chrome.webNavigation.onDOMContentLoaded.removeListener(domLoaded)
    chrome.webNavigation.onCompleted.removeListener(done)
    chrome.webNavigation.onHistoryStateUpdated.removeListener(historyUpdated)
    signal.removeEventListener('abort',stop)
-   if(error)reject(Error(error))
+   if(error)reject(new BrowserActionError(error==='Browser refused navigation'?'action_verification_failed':'page_loading',error))
    else resolve(Date.now()-started)
   }
   const stop=()=>finish('Navigation stopped')
@@ -334,6 +358,13 @@ export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unk
     if(d.transitionQualifiers?.includes('forward_back')||previousUrl)finish()
    }
   }
+  const domLoaded=(d:{tabId:number,frameId:number,url:string})=>{
+   // Once DOMContentLoaded matches the destination, give onCompleted a brief 350ms grace
+   // so slow third-party scripts/subresources do not starve navigation into a 15s timeout.
+   if(d.tabId===tab&&!d.frameId&&!failIfNonWeb(d.url)&&matches(d.url)&&!domLoadedTimer){
+    domLoadedTimer=setTimeout(()=>finish(),350)
+   }
+  }
   const done=(d:{tabId:number,frameId:number,url:string})=>{
    if(d.tabId===tab&&!d.frameId&&!failIfNonWeb(d.url)&&matches(d.url))finish()
   }
@@ -342,6 +373,7 @@ export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unk
   }
   chrome.tabs.onUpdated.addListener(updated)
   chrome.webNavigation.onCommitted.addListener(committed)
+  chrome.webNavigation.onDOMContentLoaded.addListener(domLoaded)
   chrome.webNavigation.onCompleted.addListener(done)
   chrome.webNavigation.onHistoryStateUpdated.addListener(historyUpdated)
   signal.addEventListener('abort',stop)

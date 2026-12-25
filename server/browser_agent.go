@@ -100,6 +100,159 @@ func (b *bridge) hasAnyBrowserPlanner() bool {
 	return b.ai != nil && strings.TrimSpace(b.ai.apiKey) != ""
 }
 
+type browserPlannerError struct {
+	Kind       string
+	Provider   string
+	HTTPStatus int
+	Detail     string
+}
+
+func (e *browserPlannerError) Error() string {
+	if e.HTTPStatus > 0 {
+		return fmt.Sprintf("%s (%s HTTP %d): %s", e.Kind, e.Provider, e.HTTPStatus, e.Detail)
+	}
+	return fmt.Sprintf("%s (%s): %s", e.Kind, e.Provider, e.Detail)
+}
+
+func browserAgentPlanResponsesSchema() map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             []string{"thought", "approach_note", "actions", "finish", "ask_user"},
+		"properties": map[string]any{
+			"thought":       map[string]any{"type": "string"},
+			"approach_note": map[string]any{"type": "string"},
+			"ask_user":      map[string]any{"type": "string"},
+			"actions": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"op"},
+					"properties": map[string]any{
+						"op":         map[string]any{"type": "string"},
+						"element_id": map[string]any{"type": "string"},
+						"group":      map[string]any{"type": "string"},
+						"target":     map[string]any{"type": "string"},
+						"query":      map[string]any{"type": "string"},
+						"text":       map[string]any{"type": "string"},
+						"url":        map[string]any{"type": "string"},
+						"direction":  map[string]any{"type": "string"},
+						"key":        map[string]any{"type": "string"},
+						"condition":  map[string]any{"type": "string"},
+						"value":      map[string]any{"type": "integer"},
+						"limit":      map[string]any{"type": "integer"},
+						"timeout_ms": map[string]any{"type": "integer"},
+					},
+				},
+			},
+			"finish": map[string]any{
+				"anyOf": []any{
+					map[string]any{"type": "null"},
+					map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"required":             []string{"result", "evidence", "verified"},
+						"properties": map[string]any{
+							"result":   map[string]any{"type": "string"},
+							"evidence": map[string]any{"type": "string"},
+							"verified": map[string]any{"type": "boolean"},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func browserAgentPlanGeminiSchema() map[string]any {
+	return map[string]any{
+		"type": "OBJECT",
+		"properties": map[string]any{
+			"thought":       map[string]any{"type": "STRING"},
+			"approach_note": map[string]any{"type": "STRING"},
+			"ask_user":      map[string]any{"type": "STRING"},
+			"actions": map[string]any{
+				"type": "ARRAY",
+				"items": map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"op":         map[string]any{"type": "STRING"},
+						"element_id": map[string]any{"type": "STRING"},
+						"group":      map[string]any{"type": "STRING"},
+						"target":     map[string]any{"type": "STRING"},
+						"query":      map[string]any{"type": "STRING"},
+						"text":       map[string]any{"type": "STRING"},
+						"url":        map[string]any{"type": "STRING"},
+						"direction":  map[string]any{"type": "STRING"},
+						"key":        map[string]any{"type": "STRING"},
+						"condition":  map[string]any{"type": "STRING"},
+						"value":      map[string]any{"type": "INTEGER"},
+						"limit":      map[string]any{"type": "INTEGER"},
+						"timeout_ms": map[string]any{"type": "INTEGER"},
+					},
+					"required": []string{"op"},
+				},
+			},
+			"finish": map[string]any{
+				"type":     "OBJECT",
+				"nullable": true,
+				"properties": map[string]any{
+					"result":   map[string]any{"type": "STRING"},
+					"evidence": map[string]any{"type": "STRING"},
+					"verified": map[string]any{"type": "BOOLEAN"},
+				},
+				"required": []string{"result", "evidence", "verified"},
+			},
+		},
+	}
+}
+
+func plannerOutputAllowance(budget *visualTokenBudget, estimate int) int {
+	desired := 1200
+	remaining := budget.maxTotalTokens - budget.totalUsed - estimate
+	if remaining < desired {
+		desired = remaining
+	}
+	if desired < 256 {
+		desired = 256
+	}
+	return desired
+}
+
+func (b *bridge) logBrowserPlannerAttempt(
+	task *visualTask,
+	provider, model string,
+	httpStatus int,
+	completionStatus, parseOutcome, fallbackReason string,
+	attempt, totalTokens int,
+	latencyMS int64,
+	terminationReason string,
+) {
+	if b.logger == nil {
+		return
+	}
+	status := task.snapshot()
+	ok := parseOutcome == "ok" && terminationReason == ""
+	_ = b.logger.write(logRecord{
+		Level:             "info",
+		Event:             "browser_planner_attempt",
+		DeviceID:          task.deviceID,
+		TaskID:            status.TaskID,
+		OK:                &ok,
+		Provider:          provider,
+		Model:             model,
+		HTTPStatus:        httpStatus,
+		CompletionStatus:  completionStatus,
+		ParseOutcome:      parseOutcome,
+		PlannerAttempts:   attempt,
+		FallbackReason:    fallbackReason,
+		TotalTokens:       totalTokens,
+		LatencyMS:         latencyMS,
+		TerminationReason: terminationReason,
+	})
+}
+
 func (b *bridge) planBrowserTurn(
 	ctx context.Context,
 	task *visualTask,
@@ -109,6 +262,12 @@ func (b *bridge) planBrowserTurn(
 	prevSentHash string,
 	visualHint string,
 ) (browserAgentPlan, string, error) {
+	if !world.HasUsableObservation {
+		return browserAgentPlan{}, "", &browserPlannerError{
+			Kind:   "document_unavailable",
+			Detail: "refusing to invoke planner without usable browser observation",
+		}
+	}
 	summary := world.CompactPromptSummary(prevSentHash)
 	userText := "Objective: " + world.Memory.Objective + "\n\n" + summary
 	if visualHint != "" {
@@ -116,74 +275,129 @@ func (b *bridge) planBrowserTurn(
 	}
 	systemPrompt := browserAgentSystemPrompt()
 
-	// Prefer Luna Responses when configured; fall back to Gemini when Luna is unavailable.
+	var providers []string
 	if b.visualAICfg.lunaEnabled && b.visualAICfg.terraEnabled() {
-		cfg := b.visualAICfg
-		cfg.azureEnabled = false
-		cfg.storeResponses = false
-		cfg.model = cfg.lunaModel
-		status := task.snapshot()
-		if b.costLedger != nil {
-			if err := b.costLedger.CanSpendVisual(status.EstimatedCostINR); err != nil {
-				return browserAgentPlan{}, "luna", err
-			}
-		}
-		input := []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": userText}}}}
-		deny := map[string]bool{}
-		for _, v := range terraVisualFunctionTools() {
-			deny[v.(map[string]any)["name"].(string)] = true
-		}
-		estimate := estimateTextTokens(systemPrompt + userText)
-		if err := budget.reserve(estimate, 512); err != nil {
-			return browserAgentPlan{}, "luna", err
-		}
-		task.setProvider("luna", time.Now())
-		started := time.Now()
-		res, _, err := newTerraClient(cfg).doCreateResponse(ctx, systemPrompt, input, "", 512, false, 0, 0, deny)
-		u := res.Usage
-		price := cfg.inferencePrice("luna", u)
-		if res.HeaderCost != nil {
-			price = *res.HeaderCost
-		}
-		task.addCostINR(price, time.Now())
-		rec := usageRecord{
-			TaskID: status.TaskID, Provider: "luna", Model: cfg.lunaModel, Event: "browser_agent_plan",
-			RequestID: res.RequestID, LatencyMS: time.Since(started).Milliseconds(),
-			InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
-			CachedInputTokens: u.CachedInputTokens, ReasoningTokens: u.ReasoningTokens,
-			CostINR: price, Outcome: "ok",
-		}
-		if err != nil {
-			rec.Outcome = "failed"
-		}
-		if b.costLedger != nil {
-			b.costLedger.RecordUsage(rec)
-		}
-		budget.reconcile(estimate, tokenUsage{PromptTokens: u.InputTokens, CandidateTokens: u.OutputTokens, TotalTokens: u.TotalTokens})
-		totalUsage.PromptTokens += u.InputTokens
-		totalUsage.CandidateTokens += u.OutputTokens
-		totalUsage.TotalTokens += u.TotalTokens
-		totalUsage.ThoughtsTokens += u.ReasoningTokens
-		if err != nil {
-			return browserAgentPlan{}, "luna", err
-		}
-		plan, parseErr := parseBrowserAgentPlan(res.Text)
-		if parseErr != nil {
-			return browserAgentPlan{}, "luna", parseErr
-		}
-		return plan, "luna", nil
+		providers = append(providers, "luna")
+	}
+	if b.ai != nil && strings.TrimSpace(b.ai.apiKey) != "" {
+		providers = append(providers, "gemini")
+	}
+	if len(providers) == 0 {
+		return browserAgentPlan{}, "", &browserPlannerError{Kind: "provider_unavailable", Detail: "no browser planner configured"}
 	}
 
-	if b.ai != nil && strings.TrimSpace(b.ai.apiKey) != "" {
+	var lastErr *browserPlannerError
+	fallbackReason := ""
+	for idx, prov := range providers {
+		if idx >= 2 {
+			break
+		}
+		attempt := idx + 1
 		estimate := estimateTextTokens(systemPrompt + userText)
-		if err := budget.reserve(estimate, 512); err != nil {
-			return browserAgentPlan{}, "gemini", err
+		outLimit := plannerOutputAllowance(budget, estimate)
+
+		if prov == "luna" {
+			cfg := b.visualAICfg
+			cfg.azureEnabled = false
+			cfg.storeResponses = false
+			cfg.model = cfg.lunaModel
+			status := task.snapshot()
+			if b.costLedger != nil {
+				if err := b.costLedger.CanSpendVisual(status.EstimatedCostINR); err != nil {
+					lastErr = &browserPlannerError{Kind: "budget_exhausted", Provider: "luna", Detail: err.Error()}
+					fallbackReason = "luna_budget_exhausted"
+					b.logBrowserPlannerAttempt(task, "luna", cfg.lunaModel, 0, "skipped", "skipped", fallbackReason, attempt, 0, 0, "budget_exhausted")
+					continue
+				}
+			}
+			if err := budget.reserve(estimate, outLimit); err != nil {
+				return browserAgentPlan{}, "luna", &browserPlannerError{Kind: "budget_exhausted", Provider: "luna", Detail: err.Error()}
+			}
+			input := []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": userText}}}}
+			task.setProvider("luna", time.Now())
+			started := time.Now()
+			res, httpStatus, err := newTerraClient(cfg).createStructuredResponse(ctx, systemPrompt, input, outLimit, "browser_agent_plan", browserAgentPlanResponsesSchema())
+			latencyMS := time.Since(started).Milliseconds()
+			if httpStatus == 0 {
+				httpStatus = res.HTTPStatus
+			}
+			u := res.Usage
+			price := cfg.inferencePrice("luna", u)
+			if res.HeaderCost != nil {
+				price = *res.HeaderCost
+			}
+			task.addCostINR(price, time.Now())
+			rec := usageRecord{
+				TaskID: status.TaskID, Provider: "luna", Model: cfg.lunaModel, Event: "browser_agent_plan",
+				RequestID: res.RequestID, LatencyMS: latencyMS,
+				InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+				CachedInputTokens: u.CachedInputTokens, ReasoningTokens: u.ReasoningTokens,
+				CostINR: price, Outcome: "ok",
+			}
+			if err != nil {
+				rec.Outcome = "failed"
+			}
+			if b.costLedger != nil {
+				b.costLedger.RecordUsage(rec)
+			}
+			budget.reconcile(estimate, tokenUsage{PromptTokens: u.InputTokens, CandidateTokens: u.OutputTokens, TotalTokens: u.TotalTokens})
+			totalUsage.PromptTokens += u.InputTokens
+			totalUsage.CandidateTokens += u.OutputTokens
+			totalUsage.TotalTokens += u.TotalTokens
+			totalUsage.ThoughtsTokens += u.ReasoningTokens
+			if err != nil {
+				kind := "provider_transport_error"
+				if errors.Is(err, context.Canceled) {
+					return browserAgentPlan{}, "luna", err
+				}
+				if errors.Is(err, errVisualCreditsExhausted) {
+					kind = "budget_exhausted"
+				} else if httpStatus >= 400 {
+					kind = "provider_http_error"
+				}
+				lastErr = &browserPlannerError{Kind: kind, Provider: "luna", HTTPStatus: httpStatus, Detail: truncateUTF8(redactSensitiveText(err.Error()), 200)}
+				fallbackReason = kind
+				b.logBrowserPlannerAttempt(task, "luna", cfg.lunaModel, httpStatus, res.Status, "request_failed", fallbackReason, attempt, u.TotalTokens, latencyMS, kind)
+				continue
+			}
+			plan, parseOutcome, parseErr := parseBrowserAgentPlanStrict(res.Text, res.Status, res.IncompleteReason)
+			if parseErr != nil {
+				kind := "planner_malformed"
+				if parseOutcome == "truncated" {
+					kind = "planner_truncated"
+				}
+				lastErr = &browserPlannerError{Kind: kind, Provider: "luna", HTTPStatus: httpStatus, Detail: parseErr.Error()}
+				fallbackReason = parseOutcome
+				b.logBrowserPlannerAttempt(task, "luna", cfg.lunaModel, httpStatus, firstNonEmpty(res.Status, "completed"), parseOutcome, fallbackReason, attempt, u.TotalTokens, latencyMS, kind)
+				continue
+			}
+			b.logBrowserPlannerAttempt(task, "luna", cfg.lunaModel, httpStatus, firstNonEmpty(res.Status, "completed"), "ok", fallbackReason, attempt, u.TotalTokens, latencyMS, "")
+			return plan, "luna", nil
+		}
+
+		// Gemini structured JSON planner (primary when Luna is unset, or real fallback after Luna failure).
+		if err := budget.reserve(estimate, outLimit); err != nil {
+			if lastErr != nil {
+				return browserAgentPlan{}, "gemini", lastErr
+			}
+			return browserAgentPlan{}, "gemini", &browserPlannerError{Kind: "budget_exhausted", Provider: "gemini", Detail: err.Error()}
 		}
 		task.setProvider("gemini", time.Now())
 		started := time.Now()
-		res, model, err := b.ai.generateToolFree(ctx, b.ai.model, []geminiContent{textContent("user", userText)}, systemPrompt, 512, 0)
+		res, model, httpStatus, err := b.ai.generateStructuredJSON(ctx, b.ai.model, []geminiContent{textContent("user", userText)}, systemPrompt, outLimit, 0, browserAgentPlanGeminiSchema())
+		latencyMS := time.Since(started).Milliseconds()
 		if err != nil {
-			return browserAgentPlan{}, "gemini", err
+			if errors.Is(err, context.Canceled) {
+				return browserAgentPlan{}, "gemini", err
+			}
+			kind := "provider_transport_error"
+			if httpStatus >= 400 {
+				kind = "provider_http_error"
+			}
+			lastErr = &browserPlannerError{Kind: kind, Provider: "gemini", HTTPStatus: httpStatus, Detail: truncateUTF8(redactSensitiveText(err.Error()), 200)}
+			fallbackReason = kind
+			b.logBrowserPlannerAttempt(task, "gemini", model, httpStatus, "failed", "request_failed", fallbackReason, attempt, 0, latencyMS, kind)
+			continue
 		}
 		u := res.UsageMetadata
 		tu := tokenUsage{PromptTokens: u.PromptTokenCount, CandidateTokens: u.CandidatesTokenCount, TotalTokens: u.TotalTokenCount, ThoughtsTokens: u.ThoughtsTokenCount}
@@ -195,23 +409,53 @@ func (b *bridge) planBrowserTurn(
 		if b.costLedger != nil && tu.TotalTokens > 0 {
 			b.costLedger.RecordUsage(usageRecord{
 				TaskID: task.snapshot().TaskID, Provider: "gemini", Model: model, Event: "browser_agent_plan",
-				LatencyMS: time.Since(started).Milliseconds(), InputTokens: tu.PromptTokens,
+				LatencyMS: latencyMS, InputTokens: tu.PromptTokens,
 				OutputTokens: tu.CandidateTokens, ReasoningTokens: tu.ThoughtsTokens, Outcome: "ok",
 			})
 		}
 		if len(res.Candidates) == 0 {
-			return browserAgentPlan{}, "gemini", errMissingEvidence
+			lastErr = &browserPlannerError{Kind: "planner_malformed", Provider: "gemini", HTTPStatus: httpStatus, Detail: "empty candidates"}
+			fallbackReason = "empty_candidates"
+			b.logBrowserPlannerAttempt(task, "gemini", model, httpStatus, "empty", "malformed_json", fallbackReason, attempt, tu.TotalTokens, latencyMS, "planner_malformed")
+			continue
 		}
-		plan, parseErr := parseBrowserAgentPlan(visibleText(res.Candidates[0].Content))
+		finishReason := strings.TrimSpace(res.Candidates[0].FinishReason)
+		rawText := visibleText(res.Candidates[0].Content)
+		completionStatus := "completed"
+		incompleteReason := ""
+		if strings.EqualFold(finishReason, "MAX_TOKENS") {
+			completionStatus = "incomplete"
+			incompleteReason = "max_output_tokens"
+		}
+		plan, parseOutcome, parseErr := parseBrowserAgentPlanStrict(rawText, completionStatus, incompleteReason)
 		if parseErr != nil {
-			return browserAgentPlan{}, "gemini", parseErr
+			kind := "planner_malformed"
+			if parseOutcome == "truncated" {
+				kind = "planner_truncated"
+			}
+			lastErr = &browserPlannerError{Kind: kind, Provider: "gemini", HTTPStatus: httpStatus, Detail: parseErr.Error()}
+			fallbackReason = parseOutcome
+			b.logBrowserPlannerAttempt(task, "gemini", model, httpStatus, completionStatus, parseOutcome, fallbackReason, attempt, tu.TotalTokens, latencyMS, kind)
+			continue
 		}
+		b.logBrowserPlannerAttempt(task, "gemini", model, httpStatus, completionStatus, "ok", fallbackReason, attempt, tu.TotalTokens, latencyMS, "")
 		return plan, "gemini", nil
 	}
-	return browserAgentPlan{}, "", errMissingEvidence
+	if lastErr != nil {
+		return browserAgentPlan{}, lastErr.Provider, lastErr
+	}
+	return browserAgentPlan{}, "", &browserPlannerError{Kind: "provider_unavailable", Detail: "all planner providers failed"}
 }
 
 func parseBrowserAgentPlan(raw string) (browserAgentPlan, error) {
+	p, _, err := parseBrowserAgentPlanStrict(raw, "completed", "")
+	return p, err
+}
+
+func parseBrowserAgentPlanStrict(raw, completionStatus, incompleteReason string) (browserAgentPlan, string, error) {
+	if strings.EqualFold(completionStatus, "incomplete") || strings.EqualFold(incompleteReason, "max_output_tokens") {
+		return browserAgentPlan{}, "truncated", errors.New("planner response truncated at output token limit")
+	}
 	trimmed := strings.TrimSpace(raw)
 	if strings.HasPrefix(trimmed, "```") {
 		if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 {
@@ -222,16 +466,37 @@ func parseBrowserAgentPlan(raw string) (browserAgentPlan, error) {
 		}
 		trimmed = strings.TrimSpace(trimmed)
 	}
+	if trimmed == "" {
+		return browserAgentPlan{}, "malformed_json", errors.New("planner returned empty response")
+	}
 	start := strings.IndexByte(trimmed, '{')
 	end := strings.LastIndexByte(trimmed, '}')
+	if start >= 0 && end < 0 {
+		return browserAgentPlan{}, "truncated", errors.New("planner JSON output appears truncated (missing closing brace)")
+	}
 	if start < 0 || end <= start {
-		return browserAgentPlan{}, errors.New("planner returned non-JSON response")
+		return browserAgentPlan{}, "malformed_json", errors.New("planner returned non-JSON response")
 	}
 	var p browserAgentPlan
 	if err := json.Unmarshal([]byte(trimmed[start:end+1]), &p); err != nil {
-		return browserAgentPlan{}, errors.New("planner returned invalid JSON plan")
+		// Distinguish cut-off JSON from arbitrary syntax corruption.
+		depth := 0
+		for _, ch := range trimmed[start:] {
+			if ch == '{' {
+				depth++
+			} else if ch == '}' {
+				depth--
+			}
+		}
+		if depth > 0 {
+			return browserAgentPlan{}, "truncated", errors.New("planner JSON output truncated mid-object")
+		}
+		return browserAgentPlan{}, "malformed_json", errors.New("planner returned invalid JSON plan")
 	}
-	return p, nil
+	if len(p.Actions) == 0 && p.Finish == nil && strings.TrimSpace(p.AskUser) == "" {
+		return browserAgentPlan{}, "schema_invalid", errors.New("planner JSON omitted actions, finish, and ask_user")
+	}
+	return p, "ok", nil
 }
 
 func (b *bridge) validateAndBuildBrowserCommand(action browserAgentAction, world *browserWorldState, objective string) (command, string, error) {
@@ -549,6 +814,34 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					world.Memory.addFact("Opened " + firstNonEmpty(navData.PageTitle, c.TargetSite))
 					setMilestone(cp, "site_opened", "verified", c.TargetSite)
 					cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:navigate")
+				} else {
+					navCode := "transport_error"
+					navMsg := "navigation failed"
+					if navErr != nil {
+						navMsg = navErr.Error()
+					} else {
+						navCode = firstNonEmpty(navReply.ErrorCode, "page_loading")
+						navMsg = navReply.Message
+					}
+					world.Memory.recordAction(browserActionRecord{
+						Turn: 0, Approach: world.Memory.CurrentApproach, Operation: "navigate", Target: c.TargetSite,
+						OK: false, ErrorCode: navCode, Summary: navMsg, StateHash: world.StateHash,
+					})
+					// Reconcile destination tab instead of discarding evidence when readiness failed after navigation.
+					recTabs, recTabsData, _, recErr := execStep(command{Operation: "list_tabs"}, "reconcile_after_navigate_list", "none")
+					if recErr == nil && recTabs.OK {
+						for _, tb := range recTabsData.Tabs {
+							if originHostMatches(tb.Origin, c.TargetSite) {
+								if !tb.Active {
+									_, _, _, _ = execStep(command{Operation: "switch_tab", Value: tb.ID}, "reconcile_after_navigate_switch", "none")
+								}
+								world.TabID = tb.ID
+								world.Memory.addFact("Reconciled destination tab for " + c.TargetSite)
+								setMilestone(cp, "site_opened", "verified", c.TargetSite)
+								break
+							}
+						}
+					}
 				}
 			}
 		}
@@ -574,19 +867,93 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	}
 
 	// Initial authoritative observation so the planner sees real hierarchical DOM state.
-	obsReply, _, obsAttempted, obsErr := execStep(command{Operation: "observe"}, "agent_initial_observe", "none")
+	// NEVER invoke the AI planner with empty/stale state if both observe and fallback fail.
+	lastObsCode := ""
+	lastObsMsg := ""
+	obsReply, obsData, obsAttempted, obsErr := execStep(command{Operation: "observe"}, "agent_initial_observe", "none")
 	if obsErr != nil {
 		state, reason := classifyStepError(agentCtx, obsErr, obsAttempted, len(cp.CompletedSteps) > 0)
 		finishPartialOrFail(state, obsErr.Error(), reason)
 		return
 	}
 	if !obsReply.OK {
-		if obsReply.ErrorCode == "extension_disconnected" || obsReply.ErrorCode == "browser_authorization_missing" || obsReply.ErrorCode == "permission_denied" {
-			finishPartialOrFail("failed", obsReply.Message, obsReply.ErrorCode)
+		lastObsCode = firstNonEmpty(obsReply.ErrorCode, "document_unavailable")
+		lastObsMsg = firstNonEmpty(obsReply.Message, "Initial observation failed.")
+		world.Memory.recordAction(browserActionRecord{
+			Turn: 0, Approach: world.Memory.CurrentApproach, Operation: "observe",
+			OK: false, ErrorCode: lastObsCode, Summary: lastObsMsg, StateHash: world.StateHash,
+		})
+		if lastObsCode == "extension_disconnected" || lastObsCode == "browser_authorization_missing" || lastObsCode == "permission_denied" {
+			finishPartialOrFail("failed", lastObsMsg, lastObsCode)
 			return
 		}
-		// Still continue with find_elements if observe wasn't supported by an older fixture.
-		_, _, _, _ = execStep(command{Operation: "find_elements"}, "agent_fallback_find_elements", "none")
+		feReply, feData, _, feErr := execStep(command{Operation: "find_elements"}, "agent_fallback_find_elements", "none")
+		if feErr != nil || !feReply.OK {
+			if feErr != nil {
+				lastObsCode = "transport_error"
+				lastObsMsg = feErr.Error()
+			} else {
+				lastObsCode = firstNonEmpty(feReply.ErrorCode, lastObsCode)
+				lastObsMsg = firstNonEmpty(feReply.Message, lastObsMsg)
+			}
+			world.Memory.recordAction(browserActionRecord{
+				Turn: 0, Approach: world.Memory.CurrentApproach, Operation: "find_elements",
+				OK: false, ErrorCode: lastObsCode, Summary: lastObsMsg, StateHash: world.StateHash,
+			})
+		} else if feData.ReadinessBlocker != "" {
+			lastObsCode = feData.ReadinessBlocker
+		}
+	} else if obsData.ReadinessBlocker != "" && !world.HasUsableObservation {
+		lastObsCode = obsData.ReadinessBlocker
+	}
+
+	// One bounded local reconnection/reconciliation before giving up — still ZERO AI calls.
+	if !world.HasUsableObservation {
+		reTabs, reTabsData, _, reErr := execStep(command{Operation: "list_tabs"}, "agent_reconnect_list_tabs", "none")
+		if reErr == nil && reTabs.OK {
+			targetTabID := 0
+			for _, tb := range reTabsData.Tabs {
+				if world.TabID > 0 && tb.ID == world.TabID {
+					targetTabID = tb.ID
+					break
+				}
+				if c.TargetSite != "" && originHostMatches(tb.Origin, c.TargetSite) {
+					targetTabID = tb.ID
+				}
+			}
+			if targetTabID == 0 {
+				for _, tb := range reTabsData.Tabs {
+					if tb.Active {
+						targetTabID = tb.ID
+						break
+					}
+				}
+			}
+			if targetTabID > 0 {
+				_, _, _, _ = execStep(command{Operation: "switch_tab", Value: targetTabID}, "agent_reconnect_switch_tab", "none")
+			}
+		}
+		recObsReply, recObsData, _, recObsErr := execStep(command{Operation: "observe"}, "agent_reconnect_observe", "none")
+		if recObsErr != nil {
+			lastObsCode = "transport_error"
+			lastObsMsg = recObsErr.Error()
+		} else if !recObsReply.OK {
+			lastObsCode = firstNonEmpty(recObsReply.ErrorCode, lastObsCode)
+			lastObsMsg = firstNonEmpty(recObsReply.Message, lastObsMsg)
+		} else if recObsData.ReadinessBlocker != "" && !world.HasUsableObservation {
+			lastObsCode = recObsData.ReadinessBlocker
+		}
+	}
+
+	if !world.HasUsableObservation {
+		blocker := firstNonEmpty(lastObsCode, firstNonEmpty(world.ReadinessBlocker, "document_unavailable"))
+		msg := firstNonEmpty(lastObsMsg, "Could not obtain usable browser observation after fallback and reconnect.")
+		state := "failed"
+		if len(cp.CompletedSteps) > 0 || len(world.Memory.VerifiedFacts) > 0 {
+			state = "partially_completed"
+		}
+		finishPartialOrFail(state, msg, blocker)
+		return
 	}
 
 	prevSentHash := ""
@@ -611,6 +978,23 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			return
 		}
 
+		if !world.HasUsableObservation {
+			obsR, _, _, obsE := execStep(command{Operation: "observe"}, "agent_guard_reobserve", "none")
+			if obsE != nil || !obsR.OK || !world.HasUsableObservation {
+				blocker := "document_unavailable"
+				msg := "Browser observation became unavailable before planning."
+				if obsE != nil {
+					blocker = "transport_error"
+					msg = obsE.Error()
+				} else if !obsR.OK {
+					blocker = firstNonEmpty(obsR.ErrorCode, blocker)
+					msg = firstNonEmpty(obsR.Message, msg)
+				}
+				finishPartialOrFail("partially_completed", msg, blocker)
+				return
+			}
+		}
+
 		inferenceRequests++
 		planTurn, usedProv, planErr := b.planBrowserTurn(agentCtx, task, world, &budget, &totalUsage, prevSentHash, lastFrameHint)
 		prevSentHash = world.StateHash
@@ -620,15 +1004,24 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				finishPartialOrFail("cancelled", "Browser task cancelled during planning.", "cancelled")
 				return
 			}
+			var pErr *browserPlannerError
+			if errors.As(planErr, &pErr) && pErr.Kind == "budget_exhausted" {
+				finishPartialOrFail("partially_completed", pErr.Error(), "budget_exhausted")
+				return
+			}
 			if errors.Is(planErr, errVisualCreditsExhausted) || errors.Is(planErr, errVisualBudgetExhausted) ||
 				errors.Is(planErr, errVisualInputTokenBudget) || errors.Is(planErr, errVisualTotalTokenBudget) ||
 				errors.Is(planErr, errVisualModelRequestBudget) {
 				finishPartialOrFail("partially_completed", planErr.Error(), "budget_exhausted")
 				return
 			}
-			// Transient planner error: switch approach and retry once per approach instead of suspending immediately.
+			termKind := "provider_unavailable"
+			if pErr != nil && pErr.Kind != "" {
+				termKind = pErr.Kind
+			}
+			// Bounded retry across approaches instead of failing silently.
 			if !world.Memory.switchApproach(currentApproachNote, planErr.Error()) {
-				finishPartialOrFail("failed", "Planner failed across all approaches: "+planErr.Error(), "provider_unavailable")
+				finishPartialOrFail("failed", "Planner failed across all approaches: "+planErr.Error(), termKind)
 				return
 			}
 			continue

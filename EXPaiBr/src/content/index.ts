@@ -1,4 +1,4 @@
-import {clean,danger,sensitive,site,step,BrowserActionError,type Evidence,type Control,type ControlKind,type ControlLayer,type ControlState,type Heading,type LandmarkSummary,type ViewportInfo,type WorldStateSummary,type PlaybackState} from '../browser/schema.ts'
+import {clean,danger,sensitive,site,step,BrowserActionError,type Evidence,type Control,type ControlKind,type ControlLayer,type ControlState,type Heading,type LandmarkSummary,type ViewportInfo,type WorldStateSummary,type PlaybackState,type ReadinessState} from '../browser/schema.ts'
 import {glow} from '../animations/overlay'
 const world=globalThis as typeof globalThis & {expInstalled?:boolean}
 const privateZone='[hidden],[inert],[aria-hidden=true],textarea,[contenteditable],input:not([type=search]):not([type=text]):not([type=button]):not([type=submit]),[autocomplete^=cc-],[autocomplete*=password],form:has(input[type=password],input[autocomplete^=cc-])'
@@ -379,14 +379,37 @@ function isProfileChooserActive():boolean{
  }
  return false
 }
-function busy(){
- if(document.readyState==='loading')return true
+const readOnlyOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback'])
+const regionContainerSel='dialog,[role=dialog],form,section,article,main,[role=region],[role=list],[role=grid]'
+function indicatorLabel(el:Element):string{
+ const roleAttr=el.getAttribute('role')
+ const tag=el.localName
+ if(el.getAttribute('aria-busy')==='true')return 'aria-busy:'+tag
+ if(roleAttr==='progressbar')return 'progressbar'
+ if(el.getAttribute('data-loading')==='true')return 'data-loading:'+tag
+ if(el.classList?.contains('loading'))return 'loading:'+tag
+ if((el.getAttribute('class')||'').toLowerCase().includes('spinner'))return 'spinner'
+ return 'busy:'+tag
+}
+function inspectLoading():{docLoading:boolean,indicators:string[],readinessState:ReadinessState}{
+ const docLoading=document.readyState==='loading'
+ const indicators:string[]=[]
  const busySel='[aria-busy=true],[role=progressbar],.loading,[data-loading=true],[class*="spinner"]'
+ const seen=new Set<string>()
  const light=document.querySelectorAll(busySel)
- for(let i=0;i<light.length;i++){
-  if(visible(light[i]))return true
+ for(let i=0;i<light.length&&indicators.length<6;i++){
+  if(!visible(light[i]))continue
+  const label=indicatorLabel(light[i])
+  if(!seen.has(label)){seen.add(label);indicators.push(label)}
  }
- return false
+ const readinessState:ReadinessState=docLoading?'document_loading':indicators.length>0?'region_loading':'ready'
+ return {docLoading,indicators,readinessState}
+}
+function isRegionBusy(el:Element):boolean{
+ if(el.getAttribute('aria-busy')==='true'||el.getAttribute('data-loading')==='true')return true
+ const region=el.closest(regionContainerSel)
+ if(!region)return false
+ return region.getAttribute('aria-busy')==='true'||region.getAttribute('data-loading')==='true'
 }
 function readFromRoot(root:Document|ShadowRoot,q:string,limit:number){
  const body=root instanceof Document?root.body:root
@@ -571,13 +594,13 @@ async function verifyPlayback(signal:AbortSignal,waitMs=1600):Promise<PlaybackSt
  return mediaSnapshot(mediaEl,advancing)
 }
 
-function wait(check:()=>boolean,signal:AbortSignal,timeoutMs=10000){
+function wait(check:()=>boolean,signal:AbortSignal,timeoutMs=10000,errorCode:import('../browser/schema.ts').BrowserErrorCode='action_verification_failed',errorMessage='Action postcondition was not satisfied.',pollMs=100){
  return new Promise<void>((resolve,reject)=>{
   let done=false,scheduled=false
   const finish=(error?:Error)=>{
    if(done)return
    done=true
-   observer.disconnect();clearTimeout(timer);signal.removeEventListener('abort',cancel)
+   observer.disconnect();clearTimeout(timer);clearInterval(poller);signal.removeEventListener('abort',cancel)
    for(const t of events)window.removeEventListener(t,tick,true)
    error?reject(error):resolve()
   }
@@ -585,7 +608,8 @@ function wait(check:()=>boolean,signal:AbortSignal,timeoutMs=10000){
   const evaluate=()=>{scheduled=false;if(done)return;if(signal.aborted)cancel();else if(check())finish()}
   const tick=()=>{if(done||scheduled)return;scheduled=true;queueMicrotask(evaluate)}
   const events=['DOMContentLoaded','load','popstate','hashchange','transitionend','scroll','toggle','playing','pause','timeupdate','exp-route']
-  const timer=setTimeout(()=>finish(new BrowserActionError('action_verification_failed','No verified page change. Check the tab or retry.')),timeoutMs)
+  const timer=setTimeout(()=>finish(new BrowserActionError(errorCode,errorMessage)),timeoutMs)
+  const poller=setInterval(tick,Math.max(40,Math.min(pollMs,250)))
   const observer=new MutationObserver(tick)
   observer.observe(document.documentElement,{attributes:true,childList:true,characterData:true,subtree:true})
   for(const t of events)window.addEventListener(t,tick,true)
@@ -628,24 +652,32 @@ async function run(m:any,signal:AbortSignal){
   })
  }
  const maxWait=typeof m.waitMs==='number'&&m.waitMs>0?Math.min(m.waitMs,15000):10000
+ const isReadOnly=readOnlyOps.has(a.op)
+ let readinessBlocker:string|undefined
  if(a.op==='wait_condition'){
   const wMs=a.timeoutMs??Math.min(maxWait,8000)
   const beforeUrl=location.href
   const beforeDlg=queryAllDeep('dialog:modal,[aria-modal="true"],[role=dialog]',20).filter(visible).length
   const targetStr=(a.target||'').toLowerCase()
   if(a.condition==='settled'){
-   await wait(()=>!!document.body&&!busy()&&(performance.now()-lastMutationAt>=120),signal,wMs)
+   await wait(()=>!!document.body&&(performance.now()-lastMutationAt>=120),signal,wMs,'page_loading','Page did not settle before timeout.')
   }else if(a.condition==='url_changed'){
-   await wait(()=>location.href!==beforeUrl&&!busy(),signal,wMs)
+   await wait(()=>location.href!==beforeUrl,signal,wMs,'page_loading','URL did not change before timeout.')
   }else if(a.condition==='text_appears'){
-   await wait(()=>!busy()&&read('body',4000).toLowerCase().includes(targetStr),signal,wMs)
+   await wait(()=>read('body',4000).toLowerCase().includes(targetStr),signal,wMs,'page_loading','Expected text did not appear before timeout.')
   }else if(a.condition==='control_appears'){
-   await wait(()=>!busy()&&candidates().some(e=>name(e).toLowerCase().includes(targetStr)),signal,wMs)
+   await wait(()=>candidates().some(e=>name(e).toLowerCase().includes(targetStr)),signal,wMs,'dom_element_not_found','Target control "'+targetStr+'" did not appear before timeout.')
   }else if(a.condition==='dialog_closed'){
-   await wait(()=>queryAllDeep('dialog:modal,[aria-modal="true"],[role=dialog]',20).filter(visible).length<beforeDlg,signal,wMs)
+   await wait(()=>queryAllDeep('dialog:modal,[aria-modal="true"],[role=dialog]',20).filter(visible).length<beforeDlg,signal,wMs,'page_loading','Dialog did not close before timeout.')
   }
  }else{
-  await wait(()=>!!document.body&&!busy()&&(a.op!=='wait'||find(a.target).length>0||candidates().some(e=>name(e).toLowerCase().includes(a.target.toLowerCase()))),signal,maxWait)
+  // Non-blocking perception: wait only for document.body — never block on global spinners/progressbars.
+  await wait(()=>!!document.body,signal,Math.min(maxWait,2000),'document_unavailable','Document body is unavailable.')
+  if(a.op==='wait'){
+   const needle=a.target.toLowerCase()
+   const matchAny=()=>find(a.target).length>0||candidates().some(e=>name(e).toLowerCase().includes(needle))
+   await wait(matchAny,signal,maxWait,'dom_element_not_found','Target control "'+a.target+'" is unavailable.')
+  }
  }
  valid()
  const ready=performance.now()
@@ -657,6 +689,9 @@ async function run(m:any,signal:AbortSignal){
    throw new BrowserActionError('stale_observation','Observed control is stale; reobserve before acting.')
   }
   target=ref.e
+  if(mutatingOps.has(a.op)&&isRegionBusy(target)){
+   await wait(()=>!isRegionBusy(target!),signal,Math.min(maxWait,2000),'region_loading','Target region is still loading.')
+  }
   if(mutatingOps.has(a.op)&&a.op!=='focus'&&isOccluded(target)){
    const modal=activeModalRoot()
    if(modal instanceof Element&&!modal.contains(target)){
@@ -666,21 +701,38 @@ async function run(m:any,signal:AbortSignal){
   if(target instanceof HTMLAnchorElement&&(!site(target.href)||target.hasAttribute('download')||target.target&&target.target!=='_self'||site(target.href)!==m.origin))throw new BrowserActionError('permission_denied','Open this link manually or use an authorized navigation.')
  }else if('target'in a&&a.target&&['click','expand','focus','hover','inspect','insert','select'].includes(a.op)){
   const grp='group'in a?a.group:undefined
-  let matches=find(a.target,grp)
-  if(!matches.length){
-   const needle=a.target.toLowerCase()
-   const gNeedle=grp?.toLowerCase().trim()
-   matches=candidates().filter(e=>{
-    if(!name(e).toLowerCase().includes(needle))return false
-    if(gNeedle){
-     const eg=(detectGroup(e)||'').toLowerCase()
-     if(!eg||(!eg.includes(gNeedle)&&!gNeedle.includes(eg)))return false
-    }
-    return true
-   })
+  const resolveTarget=()=>{
+   let matches=find(a.target!,grp)
+   if(!matches.length){
+    const needle=a.target!.toLowerCase()
+    const gNeedle=grp?.toLowerCase().trim()
+    matches=candidates().filter(e=>{
+     if(!name(e).toLowerCase().includes(needle))return false
+     if(gNeedle){
+      const eg=(detectGroup(e)||'').toLowerCase()
+      if(!eg||(!eg.includes(gNeedle)&&!gNeedle.includes(eg)))return false
+     }
+     return true
+    })
+   }
+   return matches
+  }
+  let matches=resolveTarget()
+  if(!matches.length&&!isReadOnly){
+   try{
+    await wait(()=>resolveTarget().length>0,signal,Math.min(maxWait,3500),'dom_element_not_found','Control "'+a.target+'" was not found'+(grp?' in group "'+grp+'"':'')+'.')
+    matches=resolveTarget()
+   }catch(e){
+    signal.throwIfAborted()
+    if(e instanceof BrowserActionError)throw e
+    throw new BrowserActionError('dom_element_not_found','Control "'+a.target+'" was not found'+(grp?' in group "'+grp+'"':'')+'.')
+   }
   }
   if(!matches.length)throw new BrowserActionError('dom_element_not_found','Control "'+a.target+'" was not found'+(grp?' in group "'+grp+'"':'')+'.')
   target=matches[0]
+  if(!isReadOnly&&isRegionBusy(target)){
+   await wait(()=>!isRegionBusy(target!),signal,Math.min(maxWait,2000),'region_loading','Target region for "'+a.target+'" is still loading.')
+  }
  }
  const hide=m.overlay?glow('EXPaiBr · '+a.op,target):()=>{}
  settle=hide
@@ -784,14 +836,16 @@ async function run(m:any,signal:AbortSignal){
        el.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',bubbles:true}))
       }
       const tokens=a.value.toLowerCase().split(/\s+/).filter(t=>t.length>=2)
+      const searchRegionBusy=()=>el.closest('[aria-busy="true"],[data-loading="true"]')!==null||document.body?.getAttribute('aria-busy')==='true'
       post=()=>{
-       if(location.href!==beforeHref)return true
        const text=read(results,4000)
        if(text!==before){
         const lower=text.toLowerCase()
         if(lower.includes(a.value.toLowerCase())||(tokens.length>0&&tokens.every(t=>lower.includes(t))))return true
        }
-       return queryAllDeep<HTMLAnchorElement>('a[href]',200).some(link=>visible(link)&&tokens.length>0&&tokens.every(t=>name(link).toLowerCase().includes(t)))
+       if(queryAllDeep<HTMLAnchorElement>('a[href]',200).some(link=>visible(link)&&tokens.length>0&&tokens.every(t=>name(link).toLowerCase().includes(t))))return true
+       if(location.href!==beforeHref&&!searchRegionBusy())return true
+       return false
       }
       outcomeSummary='Searched for '+a.value
      }else{
@@ -859,9 +913,8 @@ async function run(m:any,signal:AbortSignal){
   }
   const acted=performance.now()
   if(post){
-   await wait(()=>!busy()&&post!(),signal)
+   await wait(()=>post!(),signal,Math.min(maxWait,8000),'action_verification_failed','Action postcondition was not satisfied for '+a.op+'.')
    await new Promise(r=>setTimeout(r,60))
-   if(busy())await wait(()=>!busy(),signal,4000)
   }
   valid()
   const checked=performance.now()
@@ -902,6 +955,10 @@ async function run(m:any,signal:AbortSignal){
    text=q?read(q):a.op==='links'?queryAllDeep<HTMLAnchorElement>('a[href]',200).filter(l=>visible(l)&&site(l.href)).slice(0,20).map(l=>clean(l.textContent||'')+' '+site(l.href)+l.pathname.replace(/[\w-]{24,}/g,'…').slice(0,100)).join('\n'):''
    if((q||a.op==='links')&&!text)throw new BrowserActionError('dom_element_not_found','No matching visible content')
   }
+  const loadInfo=inspectLoading()
+  if(!readinessBlocker&&loadInfo.docLoading)readinessBlocker='document_loading'
+  if(!readinessBlocker&&loadInfo.indicators.length>0)readinessBlocker=loadInfo.indicators[0]
+  const observationComplete=document.readyState==='complete'&&!loadInfo.docLoading
   const observationId=crypto.randomUUID()
   const safeUrl=location.origin+location.pathname.slice(0,160)
   const dialogsCount=queryAllDeep('dialog[open],[role=dialog],[aria-modal=true]',50).filter(visible).length
@@ -913,7 +970,11 @@ async function run(m:any,signal:AbortSignal){
    url:safeUrl,
    title:pageTitle,
    readyState:document.readyState,
-   loading:busy(),
+   loading:loadInfo.docLoading,
+   loadingIndicators:loadInfo.indicators.length?loadInfo.indicators:undefined,
+   readinessState:loadInfo.readinessState,
+   readinessBlocker,
+   observationComplete,
    dialogs:dialogsCount,
    dialogText,
    activeLayer,
@@ -941,7 +1002,11 @@ async function run(m:any,signal:AbortSignal){
    inspected,
    outcomeSummary,
    alreadyCompleted:alreadyCompleted||undefined,
-   loading:worldState.loading,
+   loading:loadInfo.docLoading,
+   loadingIndicators:loadInfo.indicators.length?loadInfo.indicators:undefined,
+   readinessState:loadInfo.readinessState,
+   readinessBlocker,
+   observationComplete,
    dialogs:dialogsCount,
    readyMs:ready-start,
    queryMs:performance.now()-checked,

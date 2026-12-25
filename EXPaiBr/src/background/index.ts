@@ -2,7 +2,7 @@ import {z} from 'zod'
 import {arm,check,list,hasBroadPermission,resolveTargetTab,active,describeTabStatus,findAuthorizedTabByTarget} from '../permissions/access'
 import {clean,defaults,plan,site,allowed,danger,BrowserActionError,type Step,type Phase,type Control,type Evidence} from '../browser/schema.ts'
 import {ask,send,connect,ping,probeCapabilities,type Request} from '../bridge/native'
-import {dom,transition,dispatchNavigationSafe,frame,digest} from '../browser/observe'
+import {dom,transition,dispatchNavigationSafe,snapshotDocument,frame,digest} from '../browser/observe'
 import {parse,enforce} from '../intelligence/plan'
 import {initial} from './state'
 import {Workflow} from '../intelligence/workflows'
@@ -130,9 +130,26 @@ async function capture(signal:AbortSignal,vision=false){
  }
 }
 
+async function attachDocumentIdentity(ev:Evidence,tabId:number,gen:number){
+ ev.tabId=tabId
+ try{
+  const snap=await snapshotDocument(tabId,gen)
+  if(snap.documentId)ev.documentId=snap.documentId
+  ev.generation=gen
+  if(ev.world){
+   ev.world.tabId=tabId
+   if(snap.windowId)ev.world.windowId=snap.windowId
+   if(snap.documentId)ev.world.documentId=snap.documentId
+   ev.world.generation=gen
+  }
+ }catch{}
+ return ev
+}
+
 async function observe(a:Step,signal:AbortSignal,id?:string,approved=false,waitMs?:number){
  const evidence=await dom(p,a,run,signal,id,approved,waitMs)
  await boundary(signal)
+ if(p.tab)await attachDocumentIdentity(evidence,p.tab,generation)
  s.observed=evidence;s.title=evidence.title
  if(evidence.text)s.result=evidence.text
  return evidence
@@ -219,26 +236,48 @@ async function execute(a:Step,signal:AbortSignal){
    navigating=created.id!
   }
   phase('Waiting for page')
-  const transitionMs=await transition(navigating,signal,async()=>{
-   if('url'in a)return chrome.tabs.update(navigating,{url:a.url})
-   if(a.op==='reload')return chrome.tabs.reload(tab)
-   // Use history.back()/forward() on authorized pages so Chromium's History Manipulation
-   // Intervention does not skip script-initiated workflow entries (e.g. search -> article).
-   // Falls back to chrome.tabs.goBack/goForward if script injection is unavailable.
-   const dir:'back'|'forward'=a.op==='back'?'back':'forward'
-   try{
-    return await chrome.scripting.executeScript({target:{tabId:tab},func:(d:'back'|'forward')=>{d==='back'?history.back():history.forward()},args:[dir]})
-   }catch{
-    return dir==='back'?chrome.tabs.goBack(tab):chrome.tabs.goForward(tab)
+  let transitionMs=0
+  let navBlocker:string|undefined
+  const navStart=Date.now()
+  try{
+   transitionMs=await transition(navigating,signal,async()=>{
+    if('url'in a)return chrome.tabs.update(navigating,{url:a.url})
+    if(a.op==='reload')return chrome.tabs.reload(tab)
+    // Use history.back()/forward() on authorized pages so Chromium's History Manipulation
+    // Intervention does not skip script-initiated workflow entries (e.g. search -> article).
+    // Falls back to chrome.tabs.goBack/goForward if script injection is unavailable.
+    const dir:'back'|'forward'=a.op==='back'?'back':'forward'
+    try{
+     return await chrome.scripting.executeScript({target:{tabId:tab},func:(d:'back'|'forward')=>{d==='back'?history.back():history.forward()},args:[dir]})
+    }catch{
+     return dir==='back'?chrome.tabs.goBack(tab):chrome.tabs.goForward(tab)
+    }
+   },'url' in a?a.url:undefined,(a.op==='back'||a.op==='forward'||(a.op==='navigate'&&t.url!==a.url))?t.url:undefined)
+  }catch(navErr){
+   signal.throwIfAborted()
+   const errMsg=(navErr as Error)?.message||''
+   if(/Browser refused navigation|History navigation left authorized/i.test(errMsg))throw navErr
+   // Reconcile the destination tab instead of discarding evidence when readiness times out.
+   const destCheck=await check(p,navigating).catch(()=>undefined)
+   const destOrigin=destCheck?.url?site(destCheck.url):''
+   const reachedWeb=!!destOrigin&&((!('url'in a))||destOrigin===site(a.url)||destCheck?.url!==t.url)
+   if(!reachedWeb){
+    throw new BrowserActionError('page_loading',errMsg||'Page load not verified. Check the requested route.')
    }
-  },'url' in a?a.url:undefined,(a.op==='back'||a.op==='forward'||(a.op==='navigate'&&t.url!==a.url))?t.url:undefined)
+   transitionMs=Date.now()-navStart
+   navBlocker='navigation_readiness_timeout'
+  }
   const dest=await check(p,navigating)
   if(['back','forward'].includes(a.op)&&t.url===dest.url)throw new BrowserActionError('action_verification_failed','History navigation did not change the URL')
   signal.throwIfAborted()
   p.tab=navigating;p.origin=site(dest.url);save()
   const ev=await observe({op:'status'},signal)
   ev.transitionMs=transitionMs
-  ev.tabId=navigating
+  await attachDocumentIdentity(ev,navigating,generation)
+  if(navBlocker&&dest.status==='loading'){
+   ev.readinessBlocker=navBlocker
+   if(ev.world)ev.world.readinessBlocker=navBlocker
+  }
   s.result=ev.title+' · '+ev.url
   return
  }else if(a.op==='snapshot'){
@@ -606,6 +645,10 @@ async function start(text:string,m?:Request,remaining?:Step[]){
   alreadyCompleted:ev?.alreadyCompleted,
   timings,
   loading:ev?.loading??false,
+  loadingIndicators:ev?.loadingIndicators,
+  readinessState:ev?.readinessState,
+  readinessBlocker:ev?.readinessBlocker,
+  observationComplete:ev?.observationComplete,
   elements:ev?.controls.map(c=>({
    name:c.name,role:c.role,automationId:c.id,enabled:!c.state?.disabled,
    group:c.group,landmark:c.landmark,layer:c.layer,description:c.description,kind:c.kind,isNew:c.isNew,state:c.state

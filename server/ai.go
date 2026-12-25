@@ -459,8 +459,10 @@ type geminiRequest struct {
 		} `json:"functionCallingConfig"`
 	} `json:"toolConfig,omitempty"`
 	GenerationConfig struct {
-		Temperature     float64 `json:"temperature"`
-		MaxOutputTokens int     `json:"maxOutputTokens"`
+		Temperature      float64        `json:"temperature"`
+		MaxOutputTokens  int            `json:"maxOutputTokens"`
+		ResponseMIMEType string         `json:"responseMimeType,omitempty"`
+		ResponseSchema   map[string]any `json:"responseSchema,omitempty"`
 	} `json:"generationConfig"`
 }
 
@@ -590,6 +592,94 @@ func (c *geminiClient) generateToolFree(
 		ctx, model, contents, false, instruction, nil, maxOutputTokens, temperature, nil, nil,
 	)
 	return result, usedModel, err
+}
+
+func (c *geminiClient) generateStructuredJSON(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	instruction string,
+	maxOutputTokens int,
+	temperature float64,
+	schema map[string]any,
+) (geminiResponse, string, int, error) {
+	res, status, err := c.generateOnceStructured(ctx, model, contents, instruction, maxOutputTokens, temperature, "application/json", schema)
+	if err != nil && status == http.StatusBadRequest && len(schema) > 0 {
+		res2, status2, err2 := c.generateOnceStructured(ctx, model, contents, instruction, maxOutputTokens, temperature, "application/json", nil)
+		return res2, model, status2, err2
+	}
+	return res, model, status, err
+}
+
+func (c *geminiClient) generateOnceStructured(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	instructionText string,
+	maxOutputTokens int,
+	temperature float64,
+	mimeType string,
+	schema map[string]any,
+) (geminiResponse, int, error) {
+	instruction := textContent("", instructionText)
+	requestBody := geminiRequest{Contents: contents, SystemInstruction: &instruction}
+	if temperature <= 0 {
+		temperature = defaultGeminiTemperature
+	}
+	requestBody.GenerationConfig.Temperature = temperature
+	requestBody.GenerationConfig.MaxOutputTokens = maxOutputTokens
+	if requestBody.GenerationConfig.MaxOutputTokens < 1 {
+		requestBody.GenerationConfig.MaxOutputTokens = defaultAIConfig().maxOutputTokens
+	}
+	requestBody.GenerationConfig.ResponseMIMEType = mimeType
+	requestBody.GenerationConfig.ResponseSchema = schema
+	body, err := json.Marshal(requestBody)
+	if err != nil {
+		return geminiResponse{}, 0, fmt.Errorf("encode Gemini request: %w", err)
+	}
+	if len(body) > maxGeminiRequestBytes {
+		return geminiResponse{}, 0, errors.New("Gemini request exceeded the size limit")
+	}
+	target := c.endpoint + "/models/" + url.PathEscape(model) + ":generateContent"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return geminiResponse{}, 0, fmt.Errorf("create Gemini request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("x-goog-api-key", c.apiKey)
+
+	response, err := c.httpClient.Do(request)
+	if err != nil {
+		return geminiResponse{}, 0, fmt.Errorf("Gemini API request failed: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxAIResponseBytes))
+		return geminiResponse{}, response.StatusCode, &providerError{
+			status:     response.StatusCode,
+			retryAfter: parseRetryAfter(response.Header.Get("Retry-After"), time.Now()),
+			cause:      fmt.Errorf("Gemini API returned HTTP %d", response.StatusCode),
+		}
+	}
+	limited := io.LimitReader(response.Body, maxAIResponseBytes+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return geminiResponse{}, response.StatusCode, &providerResponseError{
+			status: response.StatusCode, cause: fmt.Errorf("read Gemini response: %w", err),
+		}
+	}
+	if len(data) > maxAIResponseBytes {
+		return geminiResponse{}, response.StatusCode, &providerResponseError{
+			status: response.StatusCode, cause: errors.New("Gemini response exceeded the size limit"),
+		}
+	}
+	var decoded geminiResponse
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return geminiResponse{}, response.StatusCode, &providerResponseError{
+			status: response.StatusCode, cause: fmt.Errorf("decode Gemini response: %w", err),
+		}
+	}
+	return decoded, response.StatusCode, nil
 }
 
 func (c *geminiClient) generateTextForTyping(ctx context.Context, prompt string, detailed bool) (string, string, int64, error) {

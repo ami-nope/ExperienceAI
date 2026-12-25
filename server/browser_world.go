@@ -124,9 +124,14 @@ type browserWorldState struct {
 	ObservationID    string                `json:"observation_id,omitempty"`
 	URL              string                `json:"url,omitempty"`
 	Title            string                `json:"title,omitempty"`
-	ReadyState       string                `json:"ready_state,omitempty"`
-	Loading          bool                  `json:"loading"`
-	Dialogs          int                   `json:"dialogs"`
+	ReadyState           string                `json:"ready_state,omitempty"`
+	Loading              bool                  `json:"loading"`
+	LoadingIndicators    []string              `json:"loading_indicators,omitempty"`
+	ReadinessState       string                `json:"readiness_state,omitempty"`
+	ReadinessBlocker     string                `json:"readiness_blocker,omitempty"`
+	ObservationComplete  *bool                 `json:"observation_complete,omitempty"`
+	HasUsableObservation bool                  `json:"has_usable_observation"`
+	Dialogs              int                   `json:"dialogs"`
 	DialogText       string                `json:"dialog_text,omitempty"`
 	ActiveLayer      string                `json:"active_layer,omitempty"`
 	ActiveProfile    string                `json:"active_profile,omitempty"`
@@ -194,6 +199,19 @@ func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, no
 		w.Title = sanitizeUntrustedBrowserText(data.PageTitle, 160)
 	}
 	w.Loading = data.Loading
+	if len(data.LoadingIndicators) > 0 {
+		w.LoadingIndicators = append([]string(nil), data.LoadingIndicators...)
+	} else {
+		w.LoadingIndicators = nil
+	}
+	if data.ReadinessState != "" {
+		w.ReadinessState = data.ReadinessState
+	}
+	w.ReadinessBlocker = data.ReadinessBlocker
+	if data.ObservationComplete != nil {
+		v := *data.ObservationComplete
+		w.ObservationComplete = &v
+	}
 	if data.ActiveProfile != "" {
 		w.ActiveProfile = sanitizeUntrustedBrowserText(data.ActiveProfile, 48)
 	}
@@ -229,6 +247,19 @@ func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, no
 		}
 		w.ReadyState = data.World.ReadyState
 		w.Loading = data.World.Loading
+		if len(data.World.LoadingIndicators) > 0 {
+			w.LoadingIndicators = append([]string(nil), data.World.LoadingIndicators...)
+		}
+		if data.World.ReadinessState != "" {
+			w.ReadinessState = data.World.ReadinessState
+		}
+		if data.World.ReadinessBlocker != "" {
+			w.ReadinessBlocker = data.World.ReadinessBlocker
+		}
+		if data.World.ObservationComplete != nil {
+			v := *data.World.ObservationComplete
+			w.ObservationComplete = &v
+		}
 		w.Dialogs = data.World.Dialogs
 		w.ActiveLayer = data.World.ActiveLayer
 		w.Viewport = data.World.Viewport
@@ -293,6 +324,8 @@ func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, no
 		sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%s|%d", w.URL, w.Title, w.Dialogs, w.ActiveProfile, len(w.Controls))))
 		w.StateHash = hex.EncodeToString(sum[:4])
 	}
+	w.HasUsableObservation = (w.ObservationID != "" || w.URL != "") &&
+		(w.Title != "" || len(w.Controls) > 0 || len(w.Headings) > 0 || strings.TrimSpace(w.VisibleText) != "")
 }
 
 func (w *browserWorldState) findControl(elementID, group, target string) (browserElementData, bool) {
@@ -349,6 +382,14 @@ func (w *browserWorldState) CompactPromptSummary(prevSentHash string) string {
 		w.URL, w.Title, w.TabID, truncateUTF8(w.ObservationID, 12), firstNonEmpty(w.ReadyState, "unknown"), w.Loading)
 	if w.ActiveProfile != "" {
 		fmt.Fprintf(&b, "Active profile: %s\n", w.ActiveProfile)
+	}
+	if w.ReadinessState != "" && w.ReadinessState != "ready" || w.ReadinessBlocker != "" || len(w.LoadingIndicators) > 0 {
+		completeStr := "unknown"
+		if w.ObservationComplete != nil {
+			completeStr = fmt.Sprintf("%t", *w.ObservationComplete)
+		}
+		fmt.Fprintf(&b, "Readiness: %s (complete=%s, blocker=%s, indicators=%s)\n",
+			firstNonEmpty(w.ReadinessState, "unknown"), completeStr, firstNonEmpty(w.ReadinessBlocker, "none"), strings.Join(w.LoadingIndicators, ","))
 	}
 	if w.SiteContext != "" {
 		fmt.Fprintf(&b, "Site context: %s\n", w.SiteContext)

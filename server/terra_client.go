@@ -41,15 +41,18 @@ type terraUsage struct {
 }
 
 type terraResponseResult struct {
-	ResponseID   string
-	RequestID    string
-	Text         string
-	Calls        []terraToolCall
-	OutputItems  []json.RawMessage
-	Usage        terraUsage
-	HeaderCost   *float64
-	UsedFallback bool
-	RetryCount   int
+	ResponseID       string
+	RequestID        string
+	Status           string
+	IncompleteReason string
+	HTTPStatus       int
+	Text             string
+	Calls            []terraToolCall
+	OutputItems      []json.RawMessage
+	Usage            terraUsage
+	HeaderCost       *float64
+	UsedFallback     bool
+	RetryCount       int
 }
 
 type terraBalance struct {
@@ -91,16 +94,28 @@ func (c *terraClient) supportsComputerTool() bool {
 	return c.computerToolSupported.Load()
 }
 
+type terraTextConfig struct {
+	Format *terraTextFormat `json:"format,omitempty"`
+}
+
+type terraTextFormat struct {
+	Type   string         `json:"type"`
+	Name   string         `json:"name,omitempty"`
+	Strict bool           `json:"strict,omitempty"`
+	Schema map[string]any `json:"schema,omitempty"`
+}
+
 type terraResponsesRequest struct {
-	Model              string          `json:"model"`
-	Instructions       string          `json:"instructions,omitempty"`
-	Input              []any           `json:"input"`
-	Tools              []any           `json:"tools,omitempty"`
-	Reasoning          *terraReasoning `json:"reasoning,omitempty"`
-	MaxOutputTokens    int             `json:"max_output_tokens,omitempty"`
-	Stream             bool            `json:"stream"`
-	Store              bool            `json:"store"`
-	PreviousResponseID string          `json:"previous_response_id,omitempty"`
+	Model              string           `json:"model"`
+	Instructions       string           `json:"instructions,omitempty"`
+	Input              []any            `json:"input"`
+	Tools              []any            `json:"tools,omitempty"`
+	Text               *terraTextConfig `json:"text,omitempty"`
+	Reasoning          *terraReasoning  `json:"reasoning,omitempty"`
+	MaxOutputTokens    int              `json:"max_output_tokens,omitempty"`
+	Stream             bool             `json:"stream"`
+	Store              bool             `json:"store"`
+	PreviousResponseID string           `json:"previous_response_id,omitempty"`
 }
 
 type terraReasoning struct {
@@ -152,6 +167,62 @@ func (c *terraClient) doCreateResponse(
 	displayHeight int,
 	toolDenylist ...map[string]bool,
 ) (terraResponseResult, int, error) {
+	return c.doCreateResponseWithFormat(ctx, instructions, input, previousResponseID, maxOutputTokens, useComputerTool, displayWidth, displayHeight, nil, toolDenylist...)
+}
+
+func (c *terraClient) createStructuredResponse(
+	ctx context.Context,
+	instructions string,
+	input []any,
+	maxOutputTokens int,
+	schemaName string,
+	schema map[string]any,
+) (terraResponseResult, int, error) {
+	deny := map[string]bool{}
+	for _, v := range terraVisualFunctionTools() {
+		deny[v.(map[string]any)["name"].(string)] = true
+	}
+	textCfg := &terraTextConfig{
+		Format: &terraTextFormat{
+			Type:   "json_schema",
+			Name:   schemaName,
+			Strict: true,
+			Schema: schema,
+		},
+	}
+	res, status, err := c.doCreateResponseWithFormat(ctx, instructions, input, "", maxOutputTokens, false, 0, 0, textCfg, deny)
+	if err != nil && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "schema") || strings.Contains(lower, "format") || strings.Contains(lower, "text") {
+			// Fall back once to json_object if strict json_schema is unsupported by the gateway.
+			jsonObjCfg := &terraTextConfig{Format: &terraTextFormat{Type: "json_object"}}
+			res2, status2, err2 := c.doCreateResponseWithFormat(ctx, instructions, input, "", maxOutputTokens, false, 0, 0, jsonObjCfg, deny)
+			res2.UsedFallback = true
+			res2.RetryCount = 1
+			if err2 != nil && (status2 == http.StatusBadRequest || status2 == http.StatusUnprocessableEntity) {
+				res3, status3, err3 := c.doCreateResponseWithFormat(ctx, instructions, input, "", maxOutputTokens, false, 0, 0, nil, deny)
+				res3.UsedFallback = true
+				res3.RetryCount = 2
+				return res3, status3, err3
+			}
+			return res2, status2, err2
+		}
+	}
+	return res, status, err
+}
+
+func (c *terraClient) doCreateResponseWithFormat(
+	ctx context.Context,
+	instructions string,
+	input []any,
+	previousResponseID string,
+	maxOutputTokens int,
+	useComputerTool bool,
+	displayWidth int,
+	displayHeight int,
+	textConfig *terraTextConfig,
+	toolDenylist ...map[string]bool,
+) (terraResponseResult, int, error) {
 	if displayWidth <= 0 {
 		displayWidth = 1280
 	}
@@ -187,6 +258,7 @@ func (c *terraClient) doCreateResponse(
 		Instructions:    instructions,
 		Input:           input,
 		Tools:           tools,
+		Text:            textConfig,
 		MaxOutputTokens: maxOutputTokens,
 		Stream:          true,
 		Store:           store,
@@ -279,6 +351,7 @@ func (c *terraClient) doCreateResponse(
 	}
 	result.RequestID = requestID
 	result.HeaderCost = headerCost
+	result.HTTPStatus = resp.StatusCode
 	if err != nil {
 		var providerErr *providerError
 		if errors.As(err, &providerErr) && providerErr.status == 0 {
@@ -317,7 +390,11 @@ func parseTerraSSE(reader io.Reader) (terraResponseResult, error) {
 			Type     string `json:"type"`
 			Delta    string `json:"delta"`
 			Response *struct {
-				ID     string            `json:"id"`
+				ID                string            `json:"id"`
+				Status            string            `json:"status"`
+				IncompleteDetails *struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
 				Output []json.RawMessage `json:"output"`
 				Usage  *terraRawUsage    `json:"usage"`
 			} `json:"response"`
@@ -361,10 +438,20 @@ func parseTerraSSE(reader io.Reader) (terraResponseResult, error) {
 					result.Calls = append(result.Calls, call)
 				}
 			}
-		case "response.completed":
+		case "response.completed", "response.incomplete":
 			if ev.Response != nil {
 				if ev.Response.ID != "" {
 					result.ResponseID = ev.Response.ID
+				}
+				if ev.Response.Status != "" {
+					result.Status = ev.Response.Status
+				} else if kind == "response.incomplete" {
+					result.Status = "incomplete"
+				} else if result.Status == "" {
+					result.Status = "completed"
+				}
+				if ev.Response.IncompleteDetails != nil && ev.Response.IncompleteDetails.Reason != "" {
+					result.IncompleteReason = ev.Response.IncompleteDetails.Reason
 				}
 				if ev.Response.Usage != nil {
 					result.Usage = ev.Response.Usage.normalize()
@@ -424,14 +511,21 @@ func (u *terraRawUsage) normalize() terraUsage {
 
 func parseTerraJSONResponse(body []byte) (terraResponseResult, error) {
 	var parsed struct {
-		ID     string            `json:"id"`
+		ID                string `json:"id"`
+		Status            string `json:"status"`
+		IncompleteDetails *struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
 		Output []json.RawMessage `json:"output"`
 		Usage  *terraRawUsage    `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return terraResponseResult{}, fmt.Errorf("malformed terra response: %w", err)
 	}
-	result := terraResponseResult{ResponseID: parsed.ID}
+	result := terraResponseResult{ResponseID: parsed.ID, Status: parsed.Status}
+	if parsed.IncompleteDetails != nil {
+		result.IncompleteReason = parsed.IncompleteDetails.Reason
+	}
 	if parsed.Usage != nil {
 		result.Usage = parsed.Usage.normalize()
 	}
