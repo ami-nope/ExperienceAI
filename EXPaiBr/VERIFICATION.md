@@ -1,6 +1,14 @@
 # EXPaiBr Verification Report
 
-Date: 2026-12-24
+## Browser efficiency checks on 2026-12-25
+
+The exact command `open netflix and select any profile and search for breakin bad and play in 2x` completed in 1,512 ms in one headless Chromium 161.0.8219.4 run with zero AI requests. Playwright intercepted the service origin in an offline disposable profile and served the controlled StreamLab fixture. The test used a silent recorded clip, delayed profile and search rendering, the literal query, a corrected title on the result card, and real media time advancement at 2×. This is a local measurement. Live Netflix latency, account access, DRM behavior, paid model usage and rupee savings remain unmeasured.
+
+The Go executor test exercised seven browser operations with no inference, or six with an active profile. Additional cases cover wrong rates, stalled playback, denied profile access, mismatched queries, stale results and missing titles. A mock Decisions endpoint tests ambiguity separately. Windows dispatch tests cover 2× and reject invalid speeds.
+
+The Windows Release app and native host built successfully, with 120 .NET tests passing. All 213 Go tests, race detection, vet, and Linux and Windows server builds passed. Five extension unit tests passed. Run `npm run build`, `npm test`, then `node tests/dynamic.mjs` from this folder to reproduce the media checks after installing Playwright Chromium.
+
+## Earlier verification on 2026-12-24
 
 This document strictly distinguishes **automated mock tests**, **real local Chromium + native messaging host tests**, and **unverified live VPS / signed-in Netflix / iPhone Siri checks**.
 

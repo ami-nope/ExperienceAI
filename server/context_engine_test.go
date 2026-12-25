@@ -669,7 +669,7 @@ func TestNetflixProfileSearchClickBreakingBadPlay2xWithDecisions(t *testing.T) {
 				Elements: []browserElementData{
 					{Name: "AMIYA - Profiles", Role: "button", AutomationID: "e1", Kind: "profile", Region: "chrome", Enabled: true},
 					{Name: "Breaking Bad", Role: "link", AutomationID: "e2", Region: "main", Enabled: true},
-					{Name: "El Camino: A Breaking Bad Movie", Role: "link", AutomationID: "e3", Region: "main", Enabled: true},
+					{Name: "Breaking Bad", Role: "button", AutomationID: "e3", Region: "main", Enabled: true},
 				},
 			})}, true, nil
 		case "click_element":

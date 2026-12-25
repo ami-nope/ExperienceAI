@@ -136,7 +136,7 @@ function controlKind(e:HTMLElement):ControlKind|undefined{
  if(isSearchTrigger(e))return 'search_trigger'
  const n=name(e).toLowerCase()
  const uia=(e.getAttribute('data-uia')||'').toLowerCase()
- if(uia.includes('profile')||/\bprofile\b/.test(n))return 'profile'
+ if(uia.includes('profile')||/\bprofile\b/.test(n)||e.closest('.profile-link,.profile-icon,.profiles-gate-container .profile,[data-profile-name]'))return 'profile'
  if(/^(play|resume|watch|watch now)$/.test(n)||/\bplay[-_ ]?(?:button|btn)\b/.test(uia))return 'play'
  return undefined
 }
@@ -1000,6 +1000,8 @@ async function verifyPlayback(signal:AbortSignal,waitMs=1600):Promise<PlaybackSt
   signal.addEventListener('abort',onAbort)
   onUpdate()
  })
+ signal.throwIfAborted()
+ if(!mediaEl.isConnected||readBestMedia()!==mediaEl)throw new BrowserActionError('action_verification_failed','Player changed during verification.')
  return mediaSnapshot(mediaEl,advancing)
 }
 
@@ -1075,7 +1077,7 @@ async function run(m:any,signal:AbortSignal){
   }else if(a.condition==='text_appears'){
    await wait(()=>read('body',4000).toLowerCase().includes(targetStr),signal,wMs,'page_loading','Expected text did not appear before timeout.')
   }else if(a.condition==='control_appears'){
-   await wait(()=>candidates().some(e=>name(e).toLowerCase().includes(targetStr)),signal,wMs,'dom_element_not_found','Target control "'+targetStr+'" did not appear before timeout.')
+   await wait(()=>candidates().some(e=>name(e).toLowerCase().includes(targetStr)||titleScore(targetStr,name(e))>0),signal,wMs,'dom_element_not_found','Target control "'+targetStr+'" did not appear before timeout.')
   }else if(a.condition==='dialog_closed'){
    await wait(()=>queryAllDeep('dialog:modal,[aria-modal="true"],[role=dialog]',20).filter(visible).length<beforeDlg,signal,wMs,'page_loading','Dialog did not close before timeout.')
   }
@@ -1326,14 +1328,17 @@ async function run(m:any,signal:AbortSignal){
     media=readBestMedia()
    }
    if(!media)throw new BrowserActionError('dom_element_not_found','No video/audio element found to set playback speed.')
+   signal.throwIfAborted()
+   const wasPlaying=!media.paused&&!media.ended
    media.playbackRate=targetRate
-   if(Math.abs(media.playbackRate-targetRate)>=0.05)throw new BrowserActionError('action_verification_failed','Playback speed change was not applied by the player.')
-   playback=mediaSnapshot(media,!media.paused&&!media.ended&&media.readyState>=2)
+   playback=wasPlaying?await verifyPlayback(signal,900):mediaSnapshot(media)
+   if(media!==readBestMedia()||Math.abs(media.playbackRate-targetRate)>.005||wasPlaying&&!playback.advancing)throw new BrowserActionError('action_verification_failed','Player did not sustain the requested speed.')
    outcomeSummary='Set playback speed to '+playback.playbackRate+'x'
   }else if(a.op==='check_playback'){
    playback=await verifyPlayback(signal,600)
   }else if(a.op==='play_media'){
-   const existing=await verifyPlayback(signal,450)
+   const current=readBestMedia()
+   const existing=current&&!current.paused?await verifyPlayback(signal,450):mediaSnapshot(current)
    if(existing.playing){
     playback=existing
     alreadyCompleted=true
@@ -1346,7 +1351,7 @@ async function run(m:any,signal:AbortSignal){
     const playBtn=candidates().find(c=>{
      const r=role(c),n=name(c).toLowerCase()
      if(!/button|link/.test(r))return false
-     if(desired)return n===desired||n.includes(desired)
+     if(desired)return n===desired||desired==='play'&&/^(resume|watch now|play episode|continue playing)$/.test(n)
      return /^(play|resume|watch|watch now)$/.test(n)||/\b(play|resume)\b/.test(n)
     })
     if(playBtn&&(!media||media.paused)){
@@ -1555,3 +1560,4 @@ if(!world.expInstalled){
   return true
  })
 }
+import {titleScore} from '../intelligence/media'

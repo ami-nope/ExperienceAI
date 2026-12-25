@@ -52,6 +52,7 @@ export const step=z.union([
  z.strictObject({op:z.enum(['click','expand','focus','hover','inspect']),target:name.optional(),elementId:name.optional(),group:name.optional()}).refine(v=>!!(v.target||v.elementId),{message:'target or elementId required'}),
  z.strictObject({op:z.enum(['play','pause','wait','section','select_profile']),target:name}),
  z.strictObject({op:z.literal('play_media'),target:name.optional()}),
+ z.strictObject({op:z.literal('open_result'),target:name}),
  z.strictObject({op:z.literal('set_playback_rate'),rate:z.number().min(0.25).max(4)}),
  z.strictObject({op:z.enum(['insert','select']),target:name.optional(),elementId:name.optional(),group:name.optional(),value:name}).refine(v=>!!(v.target||v.elementId),{message:'target or elementId required'}),
  z.strictObject({op:z.literal('search'),value:name}),

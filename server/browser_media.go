@@ -1,0 +1,210 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"regexp"
+	"strings"
+)
+
+var restrictedMediaAction = regexp.MustCompile(`(?i)\b(?:read.only|stop before|(?:never|don['’]?t|do not|without|no)\s+(?:click|press|select|search|submit|play|watch|change|interact))`)
+var mediaChrome = regexp.MustCompile(`(?i)\b(?:profiles?|account|settings|manage|kids|locked|pin|add|delete|payment|buy|rent|subscribe|trailer|preview)\b`)
+
+// Compare whole labels only. A dropped final g (e.g. "runnin" vs "running")
+// is allowed on a multi-word title with all other words intact. Never rewrite
+// the user's search or accept a substring inside a different movie title.
+func mediaLabel(s string) string { return strings.Join(strings.Fields(strings.ToLower(s)), " ") }
+func mediaMatch(query, label string) int {
+	q, l := mediaLabel(query), mediaLabel(label)
+	if q == "" {
+		return 0
+	}
+	if q == l {
+		return 2
+	}
+	a, b := strings.Fields(q), strings.Fields(l)
+	if len(a) < 2 || len(a) != len(b) {
+		return 0
+	}
+	changes := 0
+	for i, w := range a {
+		if w == b[i] {
+			continue
+		}
+		if !strings.HasSuffix(w, "in") || len(w) < 4 || w+"g" != b[i] {
+			return 0
+		}
+		changes++
+	}
+	if changes == 1 {
+		return 1
+	}
+	return 0
+}
+func mediaCandidates(q string, controls []browserElementData) []browserElementData {
+	best := 0
+	var matches []browserElementData
+	for _, el := range controls {
+		if !el.Enabled || el.AutomationID == "" || el.Region == "chrome" || el.Kind == "profile" || strings.HasPrefix(el.Kind, "search") || el.Role == "textbox" || el.Role == "searchbox" || mediaChrome.MatchString(el.Name) {
+			continue
+		}
+		score := mediaMatch(q, el.Name)
+		if score == 0 || score < best {
+			continue
+		}
+		if score > best {
+			matches = nil
+			best = score
+		}
+		matches = append(matches, el)
+	}
+	return matches
+}
+
+type mediaDispatch func(command, string, string) (commandReply, browserReplyData, bool, error)
+type mediaPicker func(string, []browserElementData, bool) (string, *browserElementData, bool)
+
+// A media request has bounded, independently verifiable postconditions. Do not
+// let a missing player, authorization or title trigger open-ended exploration.
+func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoint, exec mediaDispatch, pick mediaPicker) (string, error) {
+	sameSite := func() bool { return c.TargetSite == "" || originHostMatches(w.URL, c.TargetSite) }
+	if !sameSite() {
+		return "", errors.New("Requested site not verified. Check the authorized tab.")
+	}
+	call := func(cmd command, provider string) (browserReplyData, error) {
+		rep, d, _, err := exec(cmd, "milestone_"+cmd.Operation, provider)
+		if err != nil {
+			return d, err
+		}
+		if !rep.OK {
+			return d, errors.New(firstNonEmpty(rep.Message, "Browser could not verify "+cmd.Operation))
+		}
+		if !sameSite() {
+			return d, errors.New("Site changed during playback setup. Check the authorized tab.")
+		}
+		return d, nil
+	}
+	verified := func(op, key, detail string) {
+		cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:"+op)
+		setMilestone(cp, key, "verified", detail)
+		cp.LastVerifiedState = detail
+		w.Memory.addFact(detail)
+	}
+	anyProfile := strings.EqualFold(c.ProfileName, "any")
+	profileOK := func() bool {
+		return w.ActiveProfile != "" && (anyProfile || strings.EqualFold(w.ActiveProfile, c.ProfileName))
+	}
+	if c.ProfileName != "" && !profileOK() {
+		target := c.ProfileName
+		if anyProfile {
+			for _, el := range w.Controls {
+				if el.Enabled && el.Kind == "profile" && el.Region != "chrome" && !mediaChrome.MatchString(el.Name) && el.Name != "" {
+					target = el.Name
+					break
+				}
+			}
+		}
+		d, err := call(command{Operation: "select_profile", Target: target}, "none")
+		if err != nil {
+			return "", err
+		}
+		if !profileOK() && !(anyProfile && d.ActiveProfile == "" && d.OutcomeSummary != "" && d.ObservationID != "" && w.ProfileDone) {
+			return "", errors.New("Profile selection unverified. Select an available profile in the tab.")
+		}
+		verified("select_profile", "profile_active", "Verified profile selection")
+	}
+	title := c.SearchQuery
+	if title != "" {
+		if containsCredentialKeyword(title) {
+			return "", errors.New("Sensitive search blocked.")
+		}
+		// A verified detail page can be reused. Never infer a match from one shared word.
+		onTitle := func() bool {
+			if isSearchResultsPage(browserReplyData{PageTitle: w.Title, PageURL: w.URL}) {
+				return false
+			}
+			for _, sep := range []string{" - ", " | ", " — "} {
+				if mediaMatch(title, strings.SplitN(w.Title, sep, 2)[0]) > 0 {
+					return true
+				}
+			}
+			return false
+		}
+		if !onTitle() {
+			if !isSearchResultsPage(browserReplyData{PageTitle: w.Title, PageURL: w.URL}) || !strings.EqualFold(w.ObservedQuery, title) {
+				d, err := call(command{Operation: "search", Query: title}, "none")
+				if err != nil {
+					return "", err
+				}
+				if d.ObservedQuery != "" && !verifyObservedSearchQuery(title, d.ObservedQuery) {
+					return "", errors.New("Search field does not match the requested query.")
+				}
+				verified("search", "search_submitted", "Searched for "+title)
+			}
+			if !onTitle() {
+				matches := mediaCandidates(title, w.Controls)
+				if len(matches) == 0 {
+					if _, err := call(command{Operation: "wait_for_condition", Condition: "control_appears", Target: title, TimeoutMs: 2800}, "none"); err != nil {
+						return "", err
+					}
+					matches = mediaCandidates(title, w.Controls)
+				}
+				var target *browserElementData
+				provider := "none"
+				if len(matches) == 1 {
+					target = &matches[0]
+				} else if len(matches) > 1 && len(matches) <= 10 {
+					_, target, _ = pick("Select the matching title "+title, matches, false)
+					provider = "decisions"
+				}
+				if target == nil || w.ObservationID == "" {
+					return "", errors.New("No unique matching result. Check the title or select the result in the tab.")
+				}
+				title = target.Name
+				before := w.URL
+				d, err := call(command{Operation: "click_element", Target: title, ElementID: target.AutomationID, ObservationID: w.ObservationID}, provider)
+				if err != nil {
+					return "", err
+				}
+				if !onTitle() && (d.PageURL == "" || d.PageURL == before || isSearchResultsPage(d)) {
+					return "", errors.New("The requested title did not open.")
+				}
+				setMilestone(cp, "match_identified", "verified", title)
+				verified("click_element", "destination_opened", "Opened "+title)
+			}
+		}
+	}
+	var playback *browserPlayback
+	advancing := func(p *browserPlayback) bool { return p != nil && p.Playing && p.Advancing && !p.Paused }
+	if c.WantsPlay {
+		d, err := call(command{Operation: "play_media", Target: "Play"}, "none")
+		if err != nil {
+			return "", err
+		}
+		playback = d.Playback
+		if !advancing(playback) {
+			return "", errors.New("Playback is not advancing. Check the player or start it manually.")
+		}
+		verified("play_media", "playback_started", "Playback advancing")
+	}
+	msg := "Playing " + firstNonEmpty(title, "media")
+	if c.PlaybackRate > 0 {
+		if playback == nil || math.Abs(playback.PlaybackRate-c.PlaybackRate) > .005 {
+			d, err := call(command{Operation: "set_playback_rate", Rate: c.PlaybackRate}, "none")
+			if err != nil {
+				return "", err
+			}
+			playback = d.Playback
+			if playback == nil || math.Abs(playback.PlaybackRate-c.PlaybackRate) > .005 || c.WantsPlay && !advancing(playback) {
+				return "", errors.New("Requested speed not verified on the player. Check playback controls.")
+			}
+			verified("set_playback_rate", "playback_rate", fmt.Sprintf("Verified %gx speed", playback.PlaybackRate))
+		}
+		if !c.WantsPlay {
+			msg = "Playback speed set"
+		}
+		msg += fmt.Sprintf(" at %gx", playback.PlaybackRate)
+	}
+	return msg + ".", nil
+}

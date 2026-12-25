@@ -13,6 +13,14 @@ Siri / ChatGPT
     -> Verified structured result -> ExperienceAI & Siri
 ```
 
+## Efficient media requests
+
+With Browser Autopilot authorized, try `open netflix and select any profile and search for breakin bad and play in 2x`. The extension can parse this locally. The Go bridge also handles structured media requests from ExperienceAI. Both preserve the literal search query. A unique whole-title match takes priority over related movies, trailers, and profile controls. A missing final “g” in one word of a multiword title is accepted when the rest matches. An active profile can satisfy “any profile”.
+
+The bridge can ask Luna Decisions to choose between matching candidates. If a page requires sign-in, profile approval, or a trusted playback gesture, handle that step in the tab. Check the player when the site refuses a speed change. The agent requires fresh evidence of advancing playback at the requested rate.
+
+The browser budget is capped at 50,000 tokens per task. Lower configured input, total, request and spending limits still apply. Direct DOM operations use no provider tokens. Rebuild the Windows app and Go bridge and reload `EXPaiBr/dist` together to enable the updated speed command end to end.
+
 ## Installed Extension ID
 
 ```

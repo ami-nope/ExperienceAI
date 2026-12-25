@@ -4,6 +4,7 @@ import {clean,defaults,plan,site,allowed,danger,BrowserActionError,type Step,typ
 import {ask,send,connect,ping,probeCapabilities,type Request} from '../bridge/native'
 import {dom,transition,dispatchNavigationSafe,snapshotDocument,frame,digest} from '../browser/observe'
 import {parse,enforce} from '../intelligence/plan'
+import {matchingTitles} from '../intelligence/media'
 import {initial} from './state'
 import {Workflow} from '../intelligence/workflows'
 
@@ -321,8 +322,28 @@ async function execute(a:Step,signal:AbortSignal){
  }
  phase('Observing')
  if(a.op==='wait')phase('Waiting for page')
+ if(a.op==='open_result'){
+  let evidence=s.observed
+  if(!evidence||evidence.tabId!==tab||evidence.observedQuery&&evidence.observedQuery.toLowerCase()!==a.target.toLowerCase())
+   throw new BrowserActionError('action_verification_failed','Search context changed. Check the results.')
+  let matches=matchingTitles(a.target,evidence.controls)
+  if(!matches.length){
+   evidence=await observe({op:'wait_condition',condition:'control_appears',target:a.target,timeoutMs:2800},signal)
+   matches=matchingTitles(a.target,evidence.controls)
+  }
+  if(matches.length!==1)throw new BrowserActionError('dom_element_not_found','Select a unique matching title in the tab.')
+  const target=matches[0]
+  if(!isAutopilot())await waitForUser('Open '+target.name+'?',signal)
+  await boundary(signal);phase('Executing')
+  const nav=await dispatchNavigationSafe(p,{op:'click',target:target.name},run,signal,target.id,true,++generation,evidence.observationId)
+  await boundary(signal)
+  if(site(nav.evidence.url)!==site(evidence.url)||nav.evidence.url===evidence.url&&!nav.evidence.controls.some(c=>c.kind==='play'))
+   throw new BrowserActionError('action_verification_failed','No title page or playback control appeared.')
+  s.observed=nav.evidence;s.title=nav.evidence.title;s.result='Opened '+target.name
+  return
+ }
  if(a.op==='select_profile'){
-  const needle=a.target.toLowerCase()
+  let needle=a.target.toLowerCase()
   const matchProfile=(controls:Control[])=>{
    const exact=controls.filter(c=>c.name.toLowerCase()===needle)
    return exact.length?exact:controls.filter(c=>c.name.toLowerCase().includes(needle))
@@ -346,6 +367,17 @@ async function execute(a:Step,signal:AbortSignal){
    return lowerText.includes("who's watching")||lowerText.includes('manage profiles')||lowerTitle.includes("who's watching")
   }
   let pre=await observe({op:'controls'},signal)
+  if(pre.activeProfile&&isPastProfileChooser(pre)){
+   if(pre.activeProfile.toLowerCase()===needle||needle==='any'){
+    pre.alreadyCompleted=true;pre.tabId=tab;s.result='Using active profile';return
+   }
+   if(!pre.controls.some(c=>/switch profile/i.test(c.name)))throw new BrowserActionError('action_verification_failed','Active profile is "'+pre.activeProfile+'", not "'+a.target+'".')
+  }
+  if(needle==='any'){
+   const available=pre.controls.find(c=>c.kind==='profile'&&c.region!=='chrome'&&!c.state?.disabled&&!danger.test(c.name)&&!/(?:manage|add|create|locked|pin|kids|account|settings|switch|transfer|sign out)/i.test(c.name))
+   if(!available)throw new BrowserActionError('dom_element_not_found','No eligible profile detected. Choose one in the tab.')
+   needle=available.name.toLowerCase()
+  }
   let options=matchProfile(pre.controls)
   if(!options.length){
    // Bounded wait in case the profile gate is still hydrating asynchronously.
@@ -354,7 +386,7 @@ async function execute(a:Step,signal:AbortSignal){
     options=matchProfile(pre.controls)
    }catch(waitErr){
     signal.throwIfAborted()
-    if(!(waitErr instanceof BrowserActionError)||waitErr.code!=='action_verification_failed')throw waitErr
+    if(!(waitErr instanceof BrowserActionError)||!['action_verification_failed','dom_element_not_found'].includes(waitErr.code))throw waitErr
    }
   }
   if(!options.length){
@@ -409,13 +441,14 @@ async function execute(a:Step,signal:AbortSignal){
   }
   if(!target)throw new BrowserActionError('dom_element_not_found','No matching profile control found.')
   await boundary(signal);phase('Executing')
-  const clickStep:Step={op:'click',target:a.target}
+  const clickStep:Step={op:'click',target:target.name}
   const navRes=await dispatchNavigationSafe(p,clickStep,run,signal,target.id,isAutopilot(),++generation)
   await boundary(signal)
   let after=navRes.evidence
   if(after.loading||after.dialogs>0||!after.controls.some(c=>c.kind==='search_input'||c.kind==='search_trigger')){
    after=await waitBrowseReady()
   }
+  if(!after.activeProfile&&!isPastProfileChooser(after))throw new BrowserActionError('action_verification_failed','Profile chooser did not clear.')
   if(after.activeProfile&&after.activeProfile.toLowerCase()!==needle&&!after.activeProfile.toLowerCase().includes(needle)){
    throw new BrowserActionError('action_verification_failed','Active profile after selection is "'+after.activeProfile+'", not "'+a.target+'".')
   }
@@ -562,7 +595,7 @@ function remotePlan(m:Request):Step[]{
   case 'select_profile':return [{op:'select_profile',target:m.target||''}]
   case 'check_playback':return [{op:'check_playback'}]
   case 'play_media':return [{op:'play_media',...(m.target?{target:m.target}:{})}]
-  case 'set_playback_rate':return [{op:'set_playback_rate',rate:Math.max(0.25,Math.min(4,Number(m.rate??(m.value?m.value/100:1))))}]
+  case 'set_playback_rate':return [{op:'set_playback_rate',rate:Number(m.rate)}]
   case 'capture_tab':return [{op:'capture_tab'}]
   case 'search':return [{op:'search',value:m.query||''}]
   case 'navigate':return [{op:'navigate',url:m.url||''}]
@@ -579,7 +612,7 @@ async function start(text:string,m?:Request,remaining?:Step[]){
  Object.assign(s,{running:true,started:Date.now(),objective:text,error:'',lastErrorCode:'',executionBackend:'expaibr_dom',result:'',index:0,steps:[],events:[],usage:[],frames:0,learned:false,observed:undefined,provider:'Native DOM'})
  phase('Queued')
  try{
-  const allowCreate=!!(m&&(m.operation==='navigate'||m.operation==='open_tab'))
+  const allowCreate=m?m.operation==='navigate'||m.operation==='open_tab':/^open\s/i.test(text)
   const original=await resolveTargetTab(p,allowCreate)
   await boundary(signal)
   enforce(text,[])
@@ -620,6 +653,8 @@ async function start(text:string,m?:Request,remaining?:Step[]){
     await boundary(signal)
     if(a.op==='close'&&s.index!==s.steps.length-1)throw Error('Close must be the final step')
     await execute(a,signal)
+    if(a.op==='set_playback_rate'&&s.steps[s.index-1]?.op==='play_media'&&!s.observed?.playback?.advancing)
+      throw new BrowserActionError('action_verification_failed','Playback stopped while changing speed.')
     await boundary(signal);s.index++
     await checkpoint()
     update()

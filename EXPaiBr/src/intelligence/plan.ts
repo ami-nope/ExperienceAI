@@ -1,5 +1,8 @@
 import {plan,sensitive,type Step} from '../browser/schema.ts'
+import {mediaPlan} from './media.ts'
 export function parse(text:string){
+ const media=mediaPlan(text)
+ if(media)return media
  const actions=[]
  for(const raw of text.split(/\s+then\s+(?=(?:[^"]*"[^"]*")*[^"]*$)/i)){
   const s=raw.trim().replace(/^please\s+/i,'')
@@ -33,7 +36,8 @@ export function enforce(text:string,steps:Step[],generated=false){
  if(sensitive.test(text))throw Error('Sensitive request blocked. Handle it manually.')
  for(const a of steps){
   if(/read.only|do not (?:change|interact)|don.t (?:change|interact)/i.test(text)&& !/^(read|article|headings|section|paragraphs|tables|links|controls|status|tabs|wait)$/.test(a.op))throw Error('Read-only restriction')
-  if(/(?:do not|don.t|never|no) (click|submit|press)|stop before/i.test(text)&& /^(search|click|select|expand|insert|play|pause)$/.test(a.op))throw Error('Interaction restricted')
+  if(/(?:do not|don.t|never|no) (click|submit|press|play|watch|select|search)|stop before/i.test(text)&& /^(search|click|select|select_profile|open_result|press_key|expand|insert|play|play_media|set_playback_rate|pause)$/.test(a.op))throw Error('Interaction restricted')
+  if(generated&&['open_result','set_playback_rate','play_media'].includes(a.op))throw Error('Use an explicit playback request')
   if(/current tab|this tab/i.test(text)&& /^(open|switch|close)$/.test(a.op))throw Error('Stay on current tab')
   if(a.op==='reload'&&(!/\b(reload|refresh)\b/i.test(text)||/no|don.t|avoid|without|never/i.test(text)))throw Error('Reload restricted')
   if(generated&&(('value'in a&&a.op!=='scroll'&&!text.includes(a.value))||('url'in a&&!text.includes(a.url))||/^(close|switch|snapshot)$/.test(a.op)))throw Error('Use an explicit command for this action')

@@ -64,8 +64,8 @@ function openSearch(){
       document.getElementById('catalog').innerHTML =
         '<div role="grid"><a href="/title/70143836" id="show-link"></a></div>';
       const a = document.getElementById('show-link');
-      a.textContent = q;
-      a.onclick = (ev) => openShow(ev, q);
+      a.textContent = q==='breakin bad'?'Breaking Bad':q;
+      a.onclick = (ev) => openShow(ev, a.textContent);
     });
   }, 180);
 }
@@ -86,7 +86,8 @@ function startVideo(shouldPlay){
   const c = document.createElement('canvas'); c.width = 64; c.height = 36;
   const ctx = c.getContext('2d'); let f = 0;
   setInterval(()=>{ ctx.fillStyle = f++%2?'#226':'#262'; ctx.fillRect(0,0,64,36); }, 50);
-  if(c.captureStream) v.srcObject = c.captureStream(10);
+  if(window.testClip){v.src=window.testClip;v.loop=true}
+  else if(c.captureStream) v.srcObject = c.captureStream(10);
   p.appendChild(v);
   if(shouldPlay) v.play().catch(()=>{});
 }
@@ -188,6 +189,36 @@ try{
  const capBlocked=await run('capture_tab','Failed')
  assert.match(capBlocked.error,/private|blocked/i)
 
+ // Use a recorded silent test clip. Live MediaStream has no adjustable rate.
+ await page.goto(baseUrl+'/')
+ await page.bringToFront()
+ const clip=await page.evaluate(async()=>{
+  const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d')
+  const recorder=new MediaRecorder(canvas.captureStream(20),{mimeType:'video/webm'})
+  const done=new Promise(resolve=>recorder.ondataavailable=e=>{
+   const reader=new FileReader()
+   reader.onload=()=>resolve(reader.result)
+   reader.readAsDataURL(e.data)
+  })
+  recorder.start()
+  for(let i=0;i<36;i++){
+   ctx.fillStyle=i%2?'#246':'#432';ctx.fillRect(0,0,100,100)
+   await new Promise(r=>setTimeout(r,50))
+  }
+  recorder.stop()
+  return await done
+ })
+ // Intercept the service origin in an offline, disposable browser profile.
+ // The exact command exercises navigation without contacting a real account.
+ await ctx.route('https://www.netflix.com/**',route=>route.fulfill({contentType:'text/html',body:html}))
+ await ctx.addInitScript(data=>{window.testClip=data},clip)
+ await ctx.setOffline(true)
+ const media=await run('open netflix and select any profile and search for breakin bad and play in 2x')
+ assert.equal(media.usage.length,0)
+ assert.equal(media.observed.playback.playbackRate,2)
+ assert.equal(media.observed.playback.advancing,true)
+ assert.equal(await page.locator('h1').innerText(),'Breaking Bad')
+ assert.equal(await page.locator('input').inputValue(),'breakin bad')
  console.log('DYNAMIC PASS',ctx.browser()?.version())
 }finally{
  await ctx.close()

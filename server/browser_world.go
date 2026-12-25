@@ -241,6 +241,33 @@ func newBrowserWorldState(deviceID, taskID, objective string) *browserWorldState
 }
 
 func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, now time.Time) {
+	// Keep task memory across documents, never carry DOM references or
+	// player evidence into a different route, document or tab.
+	url, doc, tab, obs := data.PageURL, data.DocumentID, data.TabID, data.ObservationID
+	if d := data.World; d != nil {
+		url = firstNonEmpty(d.URL, url)
+		doc = firstNonEmpty(d.DocumentID, doc)
+		obs = firstNonEmpty(d.ObservationID, obs)
+		if d.TabID > 0 {
+			tab = d.TabID
+		}
+	}
+	changedTab := tab > 0 && w.TabID != 0 && tab != w.TabID
+	if changedTab || doc != "" && doc != w.DocumentID || url != "" && url != w.URL {
+		w.LastPlayback = nil
+		w.Controls = nil
+		w.ObservationID = ""
+		w.Title, w.VisibleText, w.ObservedQuery = "", "", ""
+		w.Headings = nil
+		w.StructuredItems = nil
+		if changedTab || url != "" && originOfURL(url) != originOfURL(w.URL) {
+			w.ActiveProfile = ""
+			w.ProfileDone = false
+			w.SearchDone = false
+		}
+	} else if obs != "" && obs != w.ObservationID {
+		w.Controls = nil
+	}
 	w.PreviousHash = w.StateHash
 	w.LastObservedOp = op
 	w.UpdatedAt = now.UTC()

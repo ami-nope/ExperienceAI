@@ -46,7 +46,7 @@ var (
 	browserFindSection    = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:find|go\s+to|jump\s+to|locate)\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 _-]{1,48})\s+section(?:\s+(?:of|on|in)\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page))?\s*[.!?]*\s*$`)
 	browserListTabs       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:list|show)\s+(?:my\s+|all\s+)?(?:open\s+|authorized\s+)?(?:browser\s+)?tabs\s*[.!?]*\s*$`)
 	browserSwitchTabName  = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:switch|go|change)\s+to\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 ._-]{1,64})\s+tab\s*[.!?]*\s*$`)
-	browserPlayPattern    = regexp.MustCompile(`(?i)\b(?:and\s+)?(?:play|watch)\s+(?:the\s+(?:requested\s+)?(?:show|movie|video|episode)|it|this)\b|\b(?:and\s+)?(?:play|watch)\s+[A-Za-z0-9]`)
+	browserPlayPattern          = regexp.MustCompile(`(?i)\b(?:play|watch)\s+[A-Za-z0-9]|\b(?:and|then)\s+(?:play|watch)[.!?]*\s*$`)
 	browserShowPattern          = regexp.MustCompile(`(?i)\b(?:show(?:'s)?\s+page|open\s+the\s+show|open\s+(?:the|that|this)\s+(?:matching\s+)?article|open\s+(?:the\s+)?first\s+result|title\s+page|details\s+page)\b`)
 	explicitBrowserMediaPattern = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:play|watch|search(?:\s+for)?|find|open|continue)\s+(.+?)\s+(?:on|in)\s+([A-Za-z0-9.+() ]{2,40}?)\s*[.!?]*\s*$`)
 	complexSiteVerbPattern      = regexp.MustCompile(`(?i)\b(?:and|then|click|select|pick|choose|profile|play|watch|search|find|read|check|compare|order|add\s+to\s+cart|book|track|message|dm|dms|send|reply|post|submit|filter|sort|scroll|summarize|list|status|price|prices|score|scores|match|matches|live|deploy|deployment|logs|section|glossary|article|repo|repos|repositories|issue|issues|pull\s+request|pull\s+requests|pr|prs|latest|top|best|cheapest|unread|today|tonight|upcoming|leaderboard|stats)\b`)
@@ -460,7 +460,7 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 	lowerTrimmed := strings.ToLower(trimmed)
 	if browserCtx.SiteURL != "" && !strings.Contains(lowerTrimmed, "spotify") && !complexBrowserPattern.MatchString(trimmed) {
 		if pm := contextPlayPattern.FindStringSubmatch(trimmed); len(pm) == 2 {
-			mediaTitle := strings.TrimSpace(pm[1])
+			mediaTitle := strings.TrimSpace(playbackRateTailRe.ReplaceAllString(pm[1], ""))
 			lowerTitle := strings.ToLower(mediaTitle)
 			isBareTransport := lowerTitle == "" || lowerTitle == "it" || lowerTitle == "this" || lowerTitle == "music" ||
 				lowerTitle == "song" || lowerTitle == "track" || lowerTitle == "resume" || lowerTitle == "pause" ||
@@ -471,6 +471,7 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 					Deadline:           visualDeadline,
 					TargetSite:         browserCtx.SiteURL,
 					SearchQuery:        mediaTitle,
+					PlaybackRate:       extractPlaybackRate(trimmed),
 					WantsPlay:          true,
 					WantsShowPage:      true,
 					CompletionCriteria: "Search, open, and verify playback for " + mediaTitle + ".",
@@ -485,6 +486,8 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 					Deadline:           visualDeadline,
 					TargetSite:         browserCtx.SiteURL,
 					SearchQuery:        q,
+					WantsPlay:          browserPlayPattern.MatchString(trimmed),
+					PlaybackRate:       extractPlaybackRate(trimmed),
 					CompletionCriteria: "Search for " + q + " in the active browser service.",
 				}
 			}

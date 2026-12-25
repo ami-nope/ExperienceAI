@@ -226,11 +226,7 @@ func (b *bridge) handleBrowser(s *deviceSession, e browserEvent) {
 		if s.browserRun == nil || s.browserRun.id != e.Run {
 			s.browserRun = &browserRun{
 				id: e.Run,
-				budget: visualTokenBudget{
-					maxRequests:    b.aiConfig.maxVisualRequests,
-					maxInputTokens: b.aiConfig.maxVisualInputTokens,
-					maxTotalTokens: b.aiConfig.maxVisualTotalTokens,
-				},
+				budget: browserBudget(b.aiConfig),
 			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)

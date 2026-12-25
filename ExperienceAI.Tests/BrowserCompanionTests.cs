@@ -7,6 +7,32 @@ namespace ExperienceAI.Tests;
 
 public sealed class BrowserCompanionTests
 {
+    [Theory]
+    [InlineData(2, true)]
+    [InlineData(0, false)]
+    [InlineData(5, false)]
+    public async Task PlaybackSpeedReachesExtensionOnlyWithinBounds(double rate, bool valid)
+    {
+        var calls = 0;
+        BrowserCompanion.ExecuteOverride = (cmd, _) =>
+        {
+            calls++;
+            Assert.Equal(rate, cmd.Rate);
+            return Task.FromResult(new BrowserDomResult(true, "Speed observed",
+                Playback: new BrowserPlaybackInfo(true, false, 4, 2, 60, true, true, rate)));
+        };
+        try
+        {
+            var reply = await new RestrictedCommandDispatcher().DispatchAsync(new RemoteCommand
+            {
+                Id = "media-speed", Command = "browser_dom_action", Operation = "set_playback_rate", Rate = rate
+            }, default);
+            Assert.Equal(valid, reply.Ok);
+            Assert.Equal(valid ? 1 : 0, calls);
+            if (valid) Assert.Equal(rate, reply.Data!.Value.GetProperty("playback").GetProperty("playbackRate").GetDouble());
+        }
+        finally { BrowserCompanion.ExecuteOverride = null; }
+    }
     [Fact]
     public async Task CapabilitiesProbeMarksCompatibleAndOlderVpsSeparately()
     {

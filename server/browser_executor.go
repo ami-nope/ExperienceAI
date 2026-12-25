@@ -731,11 +731,7 @@ func (b *bridge) runBrowserNativeTask(ctx context.Context, task *visualTask, c t
 	}
 	task.setCheckpoint(cp, time.Now())
 
-	budget := visualTokenBudget{
-		maxRequests:    max(2, b.aiConfig.maxVisualRequests),
-		maxInputTokens: max(2000, b.aiConfig.maxVisualInputTokens),
-		maxTotalTokens: max(2500, b.aiConfig.maxVisualTotalTokens),
-	}
+	budget := browserBudget(b.aiConfig)
 	var totalUsage tokenUsage
 	inferenceRequests := 0
 	var recordedSteps []workflowStep

@@ -1589,6 +1589,14 @@ func buildTaskAwareBrowserPrompt(
 	}
 	if delta.IsDelta && len(ctrlList) == 0 && delta.RemovedControlCnt == 0 {
 		fmt.Fprintf(&sb, "Controls unchanged (%d active).\n", len(filteredCtrls))
+		// Planner requests are stateless. Keep a tiny actionable shortlist
+		// with fresh references even if labels have not changed.
+		for _, rc := range filteredCtrls[:min(3, len(filteredCtrls))] {
+			c := rc.Control
+			if c.Enabled && c.AutomationID != "" && sb.Len() < maxChars-160 {
+				fmt.Fprintf(&sb, "%s %s\n", c.AutomationID, truncateUTF8(c.Name, 48))
+			}
+		}
 	} else if len(ctrlList) > 0 && sb.Len() < maxChars-160 {
 		if delta.IsDelta {
 			sb.WriteString("Control delta:\n")

@@ -487,7 +487,7 @@ internal sealed class NativeBrowserAutomationCapability(
             "navigate" or "find_elements" or "click_element" or "select_profile" or "search" or "wait_transition" or "read_visible_text" or
             "read_article" or "read_title" or "read_headings" or "find_section" or "list_tabs" or "switch_tab" or "open_tab" or
             "scroll" or "select_option" or "insert_text" or "go_back" or "go_forward" or "read_tables" or "read_links" or
-            "check_playback" or "play_media" or "capture_tab" or
+            "check_playback" or "play_media" or "set_playback_rate" or "capture_tab" or
             "observe" or "find_controls" or "inspect_element" or "read_content" or "read_section" or
             "hover_element" or "expand_element" or "focus_element" or "press_allowed_key" or "wait_for_condition" or
             "extract_structured" or "scroll_to" or "read_tab" or "close_tab"))
@@ -497,6 +497,8 @@ internal sealed class NativeBrowserAutomationCapability(
                 "invalid_browser_operation");
         }
 
+        if (op == "set_playback_rate" && (command.Rate is not double rate || !double.IsFinite(rate) || rate < .25 || rate > 4))
+            return Failure(command, "Playback speed must be between 0.25 and 4.", "invalid_browser_operation");
         if (op is "navigate" or "open_tab")
         {
             if (!Uri.TryCreate(command.Url, UriKind.Absolute, out var uri) ||

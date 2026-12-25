@@ -47,3 +47,13 @@ test('exact insertion, section lookup, and sequence parsing',()=>{
  assert.deepEqual(parse('find the glossary section of the current page'),[{op:'section',target:'glossary'}])
  assert.deepEqual(parse('read section headings'),[{op:'headings'}])
 })
+import {matchingTitles} from '../src/intelligence/media.ts'
+test('media route keeps literal query and uses only current matching cards',()=>{
+ const steps=parse('open netflix and select any profile and search for breakin bad and play in 2x')
+ assert.deepEqual(steps.map(s=>s.op),['navigate','select_profile','search','open_result','play_media','set_playback_rate'])
+ assert.equal(steps[2].value,'breakin bad')
+ assert.equal(steps[5].rate,2)
+ const cards=[{name:'Breaking Bad',role:'link'},{name:'Breaking Bad',kind:'profile'},{name:'A Breaking Bad Movie'}]
+ assert.deepEqual(matchingTitles(steps[2].value,cards),[cards[0]])
+ assert.throws(()=>enforce('do not click',steps))
+})

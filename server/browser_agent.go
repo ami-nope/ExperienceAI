@@ -11,10 +11,17 @@ import (
 )
 
 const (
+	browserTokenCeiling           = 50_000
 	maxBrowserAgentTurns          = 18
 	maxBrowserAgentActionsPerTurn = 3
 	browserDeliveryReserveSeconds = 15
 )
+
+// All browser routes share the ceiling. Smaller deployment limits still win.
+func browserBudget(cfg aiConfig) visualTokenBudget {
+	total := min(browserTokenCeiling, cfg.maxVisualTotalTokens)
+	return visualTokenBudget{maxRequests: cfg.maxVisualRequests, maxTotalTokens: total, maxInputTokens: min(total, cfg.maxVisualInputTokens)}
+}
 
 type browserAgentAction struct {
 	Op        string   `json:"op"`
@@ -1063,9 +1070,6 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			world.SiteContext = formatSiteContextHint(site)
 		}
 	}
-	if c.ProfileName != "" {
-		world.ActiveProfile = c.ProfileName
-	}
 	if c.SearchQuery != "" {
 		world.ActiveFocus = c.SearchQuery
 	}
@@ -1098,11 +1102,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	}
 	task.setCheckpoint(cp, time.Now())
 
-	budget := visualTokenBudget{
-		maxRequests:    max(6, b.aiConfig.maxVisualRequests),
-		maxInputTokens: max(4000, b.aiConfig.maxVisualInputTokens),
-		maxTotalTokens: max(6000, b.aiConfig.maxVisualTotalTokens),
-	}
+	budget := browserBudget(b.aiConfig)
 	maxToolCalls := max(10, b.aiConfig.maxVisualCalls)
 	browserOpsCount := 0
 	decisionRequests := 0
@@ -1314,7 +1314,12 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	// If it fails with a recoverable error and a planner IS available, seamlessly hand off
 	// the live BrowserWorldState into the general Observe-Plan-Act-Verify loop!
 	hasDeterministicGoal := c.TargetSite != "" || c.ProfileName != "" || c.SearchQuery != "" || c.ClickTarget != "" || c.WantsShowPage || c.WantsPlay || targetSection != ""
-	if hasDeterministicGoal && !b.hasAnyBrowserPlanner() {
+	mediaTask := c.PlaybackRate > 0 || c.WantsPlay
+	if mediaTask && restrictedMediaAction.MatchString(objective) {
+		finishPartialOrFail("failed", "Playback conflicts with your interaction restrictions.", "interaction_restricted")
+		return
+	}
+	if hasDeterministicGoal && !b.hasAnyBrowserPlanner() && c.PlaybackRate == 0 && !strings.EqualFold(c.ProfileName, "any") {
 		// No LLM planner configured -> run existing deterministic executor (which has its own A+B+milestones).
 		b.runBrowserNativeTask(agentCtx, task, c)
 		return
@@ -1344,7 +1349,11 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			}
 			if foundID > 0 {
 				if !foundActive {
-					_, _, _, _ = execStep(command{Operation: "switch_tab", Value: foundID}, "fast_path_switch_tab", "none")
+					sw, _, _, switchErr := execStep(command{Operation: "switch_tab", Value: foundID}, "fast_path_switch_tab", "none")
+					if switchErr != nil || !sw.OK {
+						finishPartialOrFail("failed", "Could not switch to the requested site.", "switch_failed")
+						return
+					}
 				}
 				world.Memory.addFact("Reused tab for " + c.TargetSite)
 				setMilestone(cp, "site_opened", "verified", c.TargetSite)
@@ -1498,6 +1507,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	}
 
 	prevSentHash := ""
+	decisionStates := map[string]bool{}
 	currentApproachNote := "initial semantic exploration"
 
 	// Helper: ask Luna Decisions API (compact ~120-200 tokens, zero reasoning output)
@@ -1562,15 +1572,34 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		return "", nil, false
 	}
 
-	// Fast Milestone Pipeline (0–1 Luna Decisions calls instead of 5+ heavy Responses calls)
-	// for structured profile -> search -> open matching title -> play -> playback speed objectives.
-	runMilestonePipe := (c.ProfileName != "" || c.WantsPlay || c.PlaybackRate > 0) ||
-		(c.SearchQuery != "" && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled())
+	if mediaTask {
+		result, err := runMediaSteps(c, world, cp, execStep, tryDecisionsPick)
+		if agentCtx.Err() != nil {
+			state, reason := classifyStepError(agentCtx, agentCtx.Err(), true, len(cp.CompletedSteps) > 0)
+			finishPartialOrFail(state, "Playback interrupted.", reason)
+		} else if err != nil {
+			state := "failed"
+			if len(cp.CompletedSteps) > 0 {
+				state = "partially_completed"
+			}
+			finishPartialOrFail(state, err.Error(), "media_unverified")
+		} else {
+			finishOK(result, providerUsed)
+		}
+		return
+	}
+
+	// Non-playback site tasks can reuse a confirmed profile or search.
+	runMilestonePipe := c.ProfileName != "" || (c.SearchQuery != "" && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled())
 	if runMilestonePipe {
 		// 1. Profile selection (if explicitly requested and not yet verified).
-		if c.ProfileName != "" && !world.ProfileDone {
+		if c.ProfileName != "" && !strings.EqualFold(world.ActiveProfile, c.ProfileName) && !(strings.EqualFold(c.ProfileName, "any") && world.ActiveProfile != "") {
 			pRep, _, _, pErr := execStep(command{Operation: "select_profile", Target: c.ProfileName}, "milestone_select_profile", "none")
-			if pErr == nil && pRep.OK {
+			if pErr != nil || !pRep.OK {
+				finishPartialOrFail("failed", firstNonEmpty(pRep.Message, "Profile selection could not be verified."), "profile_unverified")
+				return
+			}
+			if pRep.OK {
 				world.ProfileDone = true
 				setMilestone(cp, "profile_active", "verified", c.ProfileName)
 				cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:select_profile")
@@ -1598,7 +1627,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			}
 		}
 		// 3. Open matching title/card (excluding corner chrome profile menus!).
-		if (c.WantsShowPage || c.WantsPlay) && c.SearchQuery != "" && !isMatchingDestinationPage(browserReplyData{PageURL: world.URL, PageTitle: world.Title}, c.SearchQuery) {
+		if c.WantsShowPage && c.SearchQuery != "" && !isMatchingDestinationPage(browserReplyData{PageURL: world.URL, PageTitle: world.Title}, c.SearchQuery) {
 			intent := parseTaskIntent(objective)
 			ranked := rankBrowserControlsWithFocus(world.Controls, intent, world.Memory.ExploredControls, world.Memory.VisitedURLs, defaultContextScoringWeights(), world.ProfileDone || world.ActiveProfile != "", c.SearchQuery)
 			var mainMatches []browserElementData
@@ -1625,7 +1654,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			}
 			var targetCtrl *browserElementData
 			usedProv := "none"
-			if len(mainMatches) >= 2 && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled() {
+			if len(exactMatches) != 1 && len(mainMatches) >= 2 && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled() {
 				if kind, picked, ok := tryDecisionsPick("select matching result for "+c.SearchQuery, mainMatches, false); ok && kind == "click" && picked != nil {
 					targetCtrl = picked
 					usedProv = "decisions"
@@ -1644,40 +1673,6 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:click_element")
 				}
 			}
-		}
-		// 4. Play media (if requested).
-		if c.WantsPlay {
-			plRep, plData, _, plErr := execStep(command{Operation: "play_media", Target: "Play"}, "milestone_play", "none")
-			if plErr == nil && plRep.OK && plData.Playback != nil && plData.Playback.Playing {
-				setMilestone(cp, "playback_started", "verified", "playing")
-				cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:play_media")
-			}
-		}
-		// 5. Playback speed (e.g. 2x) verified on <video>.
-		if c.PlaybackRate > 0 && (!c.WantsPlay || (world.LastPlayback != nil && world.LastPlayback.Playing)) {
-			rtRep, rtData, _, rtErr := execStep(command{Operation: "set_playback_rate", Rate: c.PlaybackRate}, "milestone_playback_rate", "none")
-			if rtErr == nil && rtRep.OK && rtData.Playback != nil && math.Abs(rtData.Playback.PlaybackRate-c.PlaybackRate) <= 0.05 {
-				world.Memory.addFact(fmt.Sprintf("Playback speed set to %.2gx", rtData.Playback.PlaybackRate))
-				cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:set_playback_rate")
-			}
-		}
-		// Finish immediately if every requested milestone succeeded!
-		playOK := !c.WantsPlay || (world.LastPlayback != nil && world.LastPlayback.Playing && world.LastPlayback.Advancing)
-		rateOK := c.PlaybackRate <= 0 || (world.LastPlayback != nil && math.Abs(world.LastPlayback.PlaybackRate-c.PlaybackRate) <= 0.05)
-		profOK := c.ProfileName == "" || world.ProfileDone
-		srchOK := c.SearchQuery == "" || world.SearchDone
-		if (c.WantsPlay || c.PlaybackRate > 0) && playOK && rateOK && profOK && srchOK {
-			msg := "Completed "
-			if c.SearchQuery != "" {
-				msg += c.SearchQuery
-			} else {
-				msg += "media playback"
-			}
-			if c.PlaybackRate > 0 {
-				msg += fmt.Sprintf(" at %.2gx speed", c.PlaybackRate)
-			}
-			finishOK(msg+".", providerUsed)
-			return
 		}
 	}
 
@@ -1757,7 +1752,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		// General any-website Decisions-first fast action selector (saves heavy Responses tokens!).
 		// Runs when Decisions is enabled, no research synthesis/typing is forced, and clickable controls exist.
 		needsFreeFormPlanner := world.Research != nil && (world.Research.Intent.IsComparison || world.Research.Intent.IsResearch)
-		if !needsFreeFormPlanner && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled() && len(world.Controls) >= 2 && world.Memory.ConsecutiveNoProgress == 0 {
+		if !needsFreeFormPlanner && !negativeAction.MatchString(objective) && !restrictedMediaAction.MatchString(objective) && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled() && len(world.Controls) >= 2 && world.Memory.ConsecutiveNoProgress == 0 {
 			intent := parseTaskIntent(objective)
 			ranked := rankBrowserControlsWithFocus(world.Controls, intent, world.Memory.ExploredControls, world.Memory.VisitedURLs, defaultContextScoringWeights(), world.ProfileDone || world.ActiveProfile != "", world.ActiveFocus)
 			var decCands []browserElementData
@@ -1771,7 +1766,14 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					break
 				}
 			}
-			if len(decCands) >= 2 {
+			// Some clients omit the state hash, and other clients rotate IDs
+			// after every observation. Deduplicate the actual decision inputs.
+			key := world.URL + "\n" + world.Title + "\n" + world.ActiveFocus + "\n" + world.DialogText
+			for _, el := range decCands {
+				key += "\n" + el.Role + " " + el.Name
+			}
+			if len(decCands) >= 2 && !decisionStates[key] {
+				decisionStates[key] = true
 				if kind, picked, ok := tryDecisionsPick("choose next browser action", decCands, true); ok {
 					if kind == "finish" {
 						if rej := validateBrowserFinish(c, objective, world, "verified by decisions", "completed"); rej == "" {
@@ -1782,6 +1784,12 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 						prevH := world.StateHash
 						dRep, dData, _, dErr := execStep(command{Operation: "click_element", ElementID: picked.AutomationID, Target: picked.Name, ObservationID: world.ObservationID}, "decisions_click_element", "decisions")
 						if dErr == nil && dRep.OK {
+							if dData.PageTitle != "" && strings.EqualFold(dData.PageTitle, picked.Name) &&
+								(strings.EqualFold(objective, "open "+picked.Name) || strings.EqualFold(objective, "open the "+picked.Name)) {
+								cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:click_element")
+								finishOK("Opened "+dData.PageTitle+".", "decisions")
+								return
+							}
 							if world.Memory.ExploredControls == nil {
 								world.Memory.ExploredControls = make(map[string]int)
 							}
