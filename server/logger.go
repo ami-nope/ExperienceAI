@@ -73,7 +73,11 @@ type logRecord struct {
 	ObservationComplete *bool                      `json:"observation_complete,omitempty"`
 	HTTPStatus          int                        `json:"http_status,omitempty"`
 	CompletionStatus    string                     `json:"completion_status,omitempty"`
+	FinishReason        string                     `json:"finish_reason,omitempty"`
+	ResponseShape       string                     `json:"response_shape,omitempty"`
 	ParseOutcome        string                     `json:"parse_outcome,omitempty"`
+	ProviderErrorCode   string                     `json:"provider_error_code,omitempty"`
+	ProviderErrorDetail string                     `json:"provider_error_detail,omitempty"`
 	PlannerAttempts     int                        `json:"planner_attempts,omitempty"`
 	VisualInference     *visualInferenceDiagnostic `json:"visual_inference,omitempty"`
 }

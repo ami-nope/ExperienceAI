@@ -356,6 +356,48 @@ func lookupSiteByURL(rawURL string) (siteEntry, bool) {
 	return best, found
 }
 
+var (
+	primaryOpenPrefixRe = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:open|launch|start|go\s+to|visit|use)\s+(?:the\s+)?([^,;]+?)(?:\s+(?:and|then|to|for|search|select|click|play|watch)\b|$)`)
+	primaryOnClauseRe   = regexp.MustCompile(`(?i)\b(?:on|in)\s+([a-z0-9.+() ]{2,40}?)(?:\s*$|\s*[,.!?]|\s+(?:and|then|to|report|list|show)\b)`)
+	quotedSpanRe        = regexp.MustCompile(`"[^"]*"|'[^']*'`)
+	searchClauseStripRe = regexp.MustCompile(`(?i)\bsearch\s+(?:for\s+)?[^,;.\n!?]+`)
+)
+
+// matchPrimarySiteInText resolves the explicitly requested target website while
+// ignoring incidental site names mentioned inside search queries (e.g. "Open GitHub
+// and search for youtube downloader" -> GitHub, NOT YouTube).
+func matchPrimarySiteInText(text string) (siteEntry, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return siteEntry{}, false
+	}
+	// 1. Explicit leading open/visit/go-to clause takes top priority.
+	if m := primaryOpenPrefixRe.FindStringSubmatch(trimmed); len(m) == 2 {
+		target := strings.TrimSpace(m[1])
+		if site, ok := lookupSite(target); ok {
+			return site, true
+		}
+		if site, ok := matchSiteInText(target); ok {
+			return site, true
+		}
+	}
+	// 2. Explicit prepositional "on/in <site>" clause (outside quotes/search queries).
+	stripped := quotedSpanRe.ReplaceAllString(trimmed, " ")
+	stripped = searchClauseStripRe.ReplaceAllString(stripped, " ")
+	for _, m := range primaryOnClauseRe.FindAllStringSubmatch(stripped, -1) {
+		if len(m) == 2 {
+			if site, ok := lookupSite(strings.TrimSpace(m[1])); ok {
+				return site, true
+			}
+		}
+	}
+	// 3. Earliest registered site mention outside quoted strings and search query clauses.
+	if site, ok := matchSiteInText(stripped); ok {
+		return site, true
+	}
+	return matchSiteInText(trimmed)
+}
+
 func matchSiteInText(text string) (siteEntry, bool) {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	if lower == "" {

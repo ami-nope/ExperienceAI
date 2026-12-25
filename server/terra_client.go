@@ -46,6 +46,8 @@ type terraResponseResult struct {
 	Status           string
 	IncompleteReason string
 	HTTPStatus       int
+	Refusal          string
+	ResponseShape    string
 	Text             string
 	Calls            []terraToolCall
 	OutputItems      []json.RawMessage
@@ -110,12 +112,47 @@ type terraResponsesRequest struct {
 	Instructions       string           `json:"instructions,omitempty"`
 	Input              []any            `json:"input"`
 	Tools              []any            `json:"tools,omitempty"`
+	ToolChoice         any              `json:"tool_choice,omitempty"`
 	Text               *terraTextConfig `json:"text,omitempty"`
 	Reasoning          *terraReasoning  `json:"reasoning,omitempty"`
 	MaxOutputTokens    int              `json:"max_output_tokens,omitempty"`
 	Stream             bool             `json:"stream"`
 	Store              bool             `json:"store"`
 	PreviousResponseID string           `json:"previous_response_id,omitempty"`
+}
+
+var (
+	lunaToolChoiceMu    sync.RWMutex
+	lunaToolChoiceCache = make(map[string]string)
+)
+
+func getCachedLunaToolChoice(key string) string {
+	lunaToolChoiceMu.RLock()
+	defer lunaToolChoiceMu.RUnlock()
+	if mode, ok := lunaToolChoiceCache[key]; ok {
+		return mode
+	}
+	return "forced_function"
+}
+
+func setCachedLunaToolChoice(key, mode string) {
+	lunaToolChoiceMu.Lock()
+	lunaToolChoiceCache[key] = mode
+	lunaToolChoiceMu.Unlock()
+}
+
+func buildToolChoiceValue(mode, forcedToolName string) any {
+	switch mode {
+	case "required":
+		return "required"
+	case "auto":
+		return "auto"
+	default:
+		if forcedToolName != "" {
+			return map[string]any{"type": "function", "name": forcedToolName}
+		}
+		return "auto"
+	}
 }
 
 type terraReasoning struct {
@@ -211,6 +248,88 @@ func (c *terraClient) createStructuredResponse(
 	return res, status, err
 }
 
+func (c *terraClient) createCustomToolResponse(
+	ctx context.Context,
+	instructions string,
+	input []any,
+	maxOutputTokens int,
+	reasoningEffort string,
+	rawTools []any,
+	forcedToolName string,
+) (terraResponseResult, int, error) {
+	strictTools, schemaErr := azureStrictFunctionTools(rawTools)
+	if schemaErr != nil {
+		return terraResponseResult{}, 0, &providerError{
+			status: http.StatusBadRequest,
+			code:   "invalid_function_parameters",
+			stage:  "local_schema_validation",
+			cause:  schemaErr,
+		}
+	}
+	cacheKey := c.cfg.baseURL + "|" + c.cfg.model
+	modeOrder := []string{"forced_function", "required", "auto"}
+	startMode := getCachedLunaToolChoice(cacheKey)
+	startIdx := 0
+	for i, m := range modeOrder {
+		if m == startMode {
+			startIdx = i
+			break
+		}
+	}
+	var lastRes terraResponseResult
+	var lastStatus int
+	var lastErr error
+	for i := startIdx; i < len(modeOrder); i++ {
+		mode := modeOrder[i]
+		tc := buildToolChoiceValue(mode, forcedToolName)
+		res, status, err := c.doCreateCustomRequest(ctx, instructions, input, maxOutputTokens, reasoningEffort, strictTools, tc)
+		lastRes, lastStatus, lastErr = res, status, err
+		if i > startIdx {
+			res.UsedFallback = true
+			res.RetryCount = i - startIdx
+			lastRes = res
+		}
+		if err == nil {
+			setCachedLunaToolChoice(cacheKey, mode)
+			return lastRes, lastStatus, nil
+		}
+		if (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) &&
+			strings.Contains(strings.ToLower(err.Error()), "tool_choice") {
+			if i+1 < len(modeOrder) {
+				setCachedLunaToolChoice(cacheKey, modeOrder[i+1])
+				continue
+			}
+		}
+		return lastRes, lastStatus, lastErr
+	}
+	return lastRes, lastStatus, lastErr
+}
+
+func (c *terraClient) doCreateCustomRequest(
+	ctx context.Context,
+	instructions string,
+	input []any,
+	maxOutputTokens int,
+	reasoningEffort string,
+	tools []any,
+	toolChoice any,
+) (terraResponseResult, int, error) {
+	reqBody := terraResponsesRequest{
+		Model:           c.cfg.model,
+		Instructions:    instructions,
+		Input:           input,
+		Tools:           tools,
+		ToolChoice:      toolChoice,
+		MaxOutputTokens: maxOutputTokens,
+		Stream:          true,
+		Store:           false,
+	}
+	if !c.cfg.azureConfigured() && reasoningEffort != "" && reasoningEffort != "none" {
+		reqBody.Reasoning = &terraReasoning{Effort: reasoningEffort}
+	}
+	return c.executeResponsesRequest(ctx, reqBody)
+}
+
 func (c *terraClient) doCreateResponseWithFormat(
 	ctx context.Context,
 	instructions string,
@@ -269,6 +388,10 @@ func (c *terraClient) doCreateResponseWithFormat(
 	if store && previousResponseID != "" {
 		reqBody.PreviousResponseID = previousResponseID
 	}
+	return c.executeResponsesRequest(ctx, reqBody)
+}
+
+func (c *terraClient) executeResponsesRequest(ctx context.Context, reqBody terraResponsesRequest) (terraResponseResult, int, error) {
 
 	encoded, err := json.Marshal(reqBody)
 	if err != nil {
@@ -364,6 +487,7 @@ func (c *terraClient) doCreateResponseWithFormat(
 func parseTerraSSE(reader io.Reader) (terraResponseResult, error) {
 	var result terraResponseResult
 	var textBuf strings.Builder
+	var refusalBuf strings.Builder
 	seenCalls := make(map[string]bool)
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -428,6 +552,8 @@ func parseTerraSSE(reader io.Reader) (terraResponseResult, error) {
 			}
 		case "response.output_text.delta":
 			textBuf.WriteString(ev.Delta)
+		case "response.refusal.delta":
+			refusalBuf.WriteString(ev.Delta)
 		case "response.output_item.done":
 			if len(ev.Item) > 0 {
 				result.OutputItems = append(result.OutputItems, append(json.RawMessage(nil), ev.Item...))
@@ -465,8 +591,13 @@ func parseTerraSSE(reader io.Reader) (terraResponseResult, error) {
 					} else if ok && !seenCalls[call.CallID] {
 						seenCalls[call.CallID] = true
 						result.Calls = append(result.Calls, call)
-					} else if textBuf.Len() == 0 {
-						textBuf.WriteString(extractTerraMessageText(rawItem))
+					} else {
+						if textBuf.Len() == 0 {
+							textBuf.WriteString(extractTerraMessageText(rawItem))
+						}
+						if refusalBuf.Len() == 0 {
+							refusalBuf.WriteString(extractTerraMessageRefusal(rawItem))
+						}
 					}
 				}
 			}
@@ -476,6 +607,8 @@ func parseTerraSSE(reader io.Reader) (terraResponseResult, error) {
 		return result, err
 	}
 	result.Text = textBuf.String()
+	result.Refusal = refusalBuf.String()
+	result.ResponseShape = classifyTerraResponseShape(result)
 	return result, nil
 }
 
@@ -530,6 +663,7 @@ func parseTerraJSONResponse(body []byte) (terraResponseResult, error) {
 		result.Usage = parsed.Usage.normalize()
 	}
 	var textBuf strings.Builder
+	var refusalBuf strings.Builder
 	for _, item := range parsed.Output {
 		result.OutputItems = append(result.OutputItems, append(json.RawMessage(nil), item...))
 		if call, ok := parseTerraOutputItem(item); ok {
@@ -541,10 +675,53 @@ func parseTerraJSONResponse(body []byte) (terraResponseResult, error) {
 			if txt := extractTerraMessageText(item); txt != "" {
 				textBuf.WriteString(txt)
 			}
+			if ref := extractTerraMessageRefusal(item); ref != "" {
+				refusalBuf.WriteString(ref)
+			}
 		}
 	}
 	result.Text = textBuf.String()
+	result.Refusal = refusalBuf.String()
+	result.ResponseShape = classifyTerraResponseShape(result)
 	return result, nil
+}
+
+func classifyTerraResponseShape(r terraResponseResult) string {
+	switch {
+	case len(r.Calls) > 0:
+		return "function_call"
+	case strings.TrimSpace(r.Refusal) != "":
+		return "refusal"
+	case strings.TrimSpace(r.Text) != "":
+		return "text"
+	default:
+		return "empty"
+	}
+}
+
+func extractTerraMessageRefusal(raw json.RawMessage) string {
+	var msg struct {
+		Type    string `json:"type"`
+		Content []struct {
+			Type    string `json:"type"`
+			Refusal string `json:"refusal"`
+			Text    string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(raw, &msg) != nil || msg.Type != "message" {
+		return ""
+	}
+	var out strings.Builder
+	for _, part := range msg.Content {
+		if part.Type == "refusal" {
+			if part.Refusal != "" {
+				out.WriteString(part.Refusal)
+			} else if part.Text != "" {
+				out.WriteString(part.Text)
+			}
+		}
+	}
+	return out.String()
 }
 
 func parseTerraProviderError(body []byte) (string, string) {

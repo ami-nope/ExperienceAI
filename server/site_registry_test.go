@@ -158,6 +158,11 @@ func TestComplexRegisteredSiteClassificationAndHints(t *testing.T) {
 		{"play live cricket on jiohotstar", "https://www.hotstar.com/"},
 		{"Open Wikipedia, search for artificial intelligence, open the article and find the history section", "https://en.wikipedia.org/"},
 		{"Open Netflix, select AMIYA, search for Breaking Bad and play it", "https://www.netflix.com/"},
+		// Incidental site names inside search queries must NOT override the requested target site.
+		{"Open GitHub and search for youtube downloader", "https://github.com/"},
+		{"Open Amazon India and search for Google Pixel", "https://www.amazon.in/"},
+		{"Open Wikipedia and search for Instagram history", "https://en.wikipedia.org/"},
+		{"Find three popular browser automation repositories on GitHub and report names and stars", "https://github.com/"},
 	}
 	for _, tc := range cases {
 		c := classifyTask(tc.prompt, defaultVisualAIConfig())

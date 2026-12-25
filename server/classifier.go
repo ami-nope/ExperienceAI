@@ -510,23 +510,12 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 	}
 
 	// 4. Complex browser / web-app workflow (dedicated EXPaiBr browser-native executor).
-	matchedSite, hasMatchedSite := matchSiteInText(trimmed)
+	matchedSite, hasMatchedSite := matchPrimarySiteInText(trimmed)
 	if complexBrowserPattern.MatchString(trimmed) || (hasMatchedSite && isComplexSiteObjective(trimmed, matchedSite)) {
-		lower := strings.ToLower(trimmed)
 		site := ""
 		var resolvedSite siteEntry
 		hasResolvedSite := false
-		for name, url := range knownSiteURLs {
-			if strings.Contains(lower, name) {
-				site = url
-				if s, ok := lookupSiteByURL(url); ok {
-					resolvedSite = s
-					hasResolvedSite = true
-				}
-				break
-			}
-		}
-		if site == "" && hasMatchedSite {
+		if hasMatchedSite {
 			site = matchedSite.URL
 			resolvedSite = matchedSite
 			hasResolvedSite = true

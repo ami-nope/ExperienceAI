@@ -455,7 +455,8 @@ type geminiRequest struct {
 	Tools             []geminiToolSet `json:"tools,omitempty"`
 	ToolConfig        *struct {
 		FunctionCallingConfig struct {
-			Mode string `json:"mode"`
+			Mode                 string   `json:"mode"`
+			AllowedFunctionNames []string `json:"allowedFunctionNames,omitempty"`
 		} `json:"functionCallingConfig"`
 	} `json:"toolConfig,omitempty"`
 	GenerationConfig struct {
@@ -592,6 +593,129 @@ func (c *geminiClient) generateToolFree(
 		ctx, model, contents, false, instruction, nil, maxOutputTokens, temperature, nil, nil,
 	)
 	return result, usedModel, err
+}
+
+var (
+	geminiToolModeMu    sync.RWMutex
+	geminiToolModeCache = make(map[string]string)
+)
+
+func (c *geminiClient) generateFunctionCall(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	instruction string,
+	maxOutputTokens int,
+	temperature float64,
+	toolSet []geminiToolSet,
+	forcedFunctionName string,
+) (geminiResponse, string, int, error) {
+	key := c.endpoint + "|" + model
+	geminiToolModeMu.RLock()
+	mode := geminiToolModeCache[key]
+	geminiToolModeMu.RUnlock()
+	if mode == "" {
+		mode = "ANY"
+	}
+	res, status, err := c.generateOnceFunctionCall(ctx, model, contents, instruction, maxOutputTokens, temperature, toolSet, mode, forcedFunctionName)
+	if err == nil {
+		geminiToolModeMu.Lock()
+		geminiToolModeCache[key] = mode
+		geminiToolModeMu.Unlock()
+		return res, model, status, nil
+	}
+	if status == http.StatusBadRequest && mode == "ANY" {
+		geminiToolModeMu.Lock()
+		geminiToolModeCache[key] = "AUTO"
+		geminiToolModeMu.Unlock()
+		res2, status2, err2 := c.generateOnceFunctionCall(ctx, model, contents, instruction, maxOutputTokens, temperature, toolSet, "AUTO", "")
+		return res2, model, status2, err2
+	}
+	return res, model, status, err
+}
+
+func (c *geminiClient) generateOnceFunctionCall(
+	ctx context.Context,
+	model string,
+	contents []geminiContent,
+	instructionText string,
+	maxOutputTokens int,
+	temperature float64,
+	toolSet []geminiToolSet,
+	mode string,
+	forcedFunctionName string,
+) (geminiResponse, int, error) {
+	instruction := textContent("", instructionText)
+	requestBody := geminiRequest{Contents: contents, SystemInstruction: &instruction}
+	if temperature <= 0 {
+		temperature = defaultGeminiTemperature
+	}
+	requestBody.GenerationConfig.Temperature = temperature
+	requestBody.GenerationConfig.MaxOutputTokens = maxOutputTokens
+	if requestBody.GenerationConfig.MaxOutputTokens < 1 {
+		requestBody.GenerationConfig.MaxOutputTokens = defaultAIConfig().maxOutputTokens
+	}
+	requestBody.Tools = toolSet
+	requestBody.ToolConfig = &struct {
+		FunctionCallingConfig struct {
+			Mode                 string   `json:"mode"`
+			AllowedFunctionNames []string `json:"allowedFunctionNames,omitempty"`
+		} `json:"functionCallingConfig"`
+	}{}
+	requestBody.ToolConfig.FunctionCallingConfig.Mode = mode
+	if mode == "ANY" && forcedFunctionName != "" {
+		requestBody.ToolConfig.FunctionCallingConfig.AllowedFunctionNames = []string{forcedFunctionName}
+	}
+	body, err := json.Marshal(requestBody)
+	if err != nil {
+		return geminiResponse{}, 0, fmt.Errorf("encode Gemini request: %w", err)
+	}
+	if len(body) > maxGeminiRequestBytes {
+		return geminiResponse{}, 0, errors.New("Gemini request exceeded the size limit")
+	}
+	target := c.endpoint + "/models/" + url.PathEscape(model) + ":generateContent"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return geminiResponse{}, 0, fmt.Errorf("create Gemini request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("x-goog-api-key", c.apiKey)
+
+	response, err := c.httpClient.Do(request)
+	if err != nil {
+		return geminiResponse{}, 0, fmt.Errorf("Gemini API request failed: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		rawErr, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		code, detail := parseTerraProviderError(rawErr)
+		return geminiResponse{}, response.StatusCode, &providerError{
+			status:     response.StatusCode,
+			code:       code,
+			stage:      "http_response",
+			retryAfter: parseRetryAfter(response.Header.Get("Retry-After"), time.Now()),
+			cause:      errors.New(detail),
+		}
+	}
+	limited := io.LimitReader(response.Body, maxAIResponseBytes+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return geminiResponse{}, response.StatusCode, &providerResponseError{
+			status: response.StatusCode, cause: fmt.Errorf("read Gemini response: %w", err),
+		}
+	}
+	if len(data) > maxAIResponseBytes {
+		return geminiResponse{}, response.StatusCode, &providerResponseError{
+			status: response.StatusCode, cause: errors.New("Gemini response exceeded the size limit"),
+		}
+	}
+	var decoded geminiResponse
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return geminiResponse{}, response.StatusCode, &providerResponseError{
+			status: response.StatusCode, cause: fmt.Errorf("decode Gemini response: %w", err),
+		}
+	}
+	return decoded, response.StatusCode, nil
 }
 
 func (c *geminiClient) generateStructuredJSON(
@@ -856,7 +980,8 @@ func (c *geminiClient) generateOnce(
 		requestBody.Tools = toolSet
 		requestBody.ToolConfig = &struct {
 			FunctionCallingConfig struct {
-				Mode string `json:"mode"`
+				Mode                 string   `json:"mode"`
+				AllowedFunctionNames []string `json:"allowedFunctionNames,omitempty"`
 			} `json:"functionCallingConfig"`
 		}{}
 		requestBody.ToolConfig.FunctionCallingConfig.Mode = "AUTO"
