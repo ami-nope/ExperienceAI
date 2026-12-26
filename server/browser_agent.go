@@ -70,7 +70,7 @@ var browserAllowedOps = []string{
 	"list_tabs", "switch_tab", "open_tab", "read_tab", "close_tab", "investigate_links", "navigate", "go_back", "go_forward",
 	"click_element", "expand_element", "focus_element", "hover_element",
 	"insert_text", "select_option", "search", "find_in_page", "press_allowed_key",
-	"scroll", "scroll_to", "wait_for_condition", "check_playback", "play_media", "set_playback_rate", "capture_tab",
+	"scroll", "scroll_to", "wait_for_condition", "check_playback", "play_media", "set_playback_rate", "capture_tab", "awareness_snapshot", "capture_region",
 }
 
 func browserAgentSystemPrompt() string {
@@ -991,9 +991,11 @@ func (b *bridge) validateAndBuildBrowserCommand(action browserAgentAction, world
 		Value:         action.Value,
 		Limit:         action.Limit,
 		Offset:        action.Offset,
-		Rate:          action.Rate,
-		TimeoutMs:     action.TimeoutMs,
-		ObservationID: world.ObservationID,
+		Rate:                 action.Rate,
+		TimeoutMs:            action.TimeoutMs,
+		ObservationID:        world.ObservationID,
+		SemanticStateVersion: world.SemanticStateVersion,
+		NavigationGeneration: world.NavigationGeneration,
 	}
 
 	// Strict provenance check for element-targeted actions (no literal-user-command restriction!).
@@ -1015,6 +1017,9 @@ func (b *bridge) validateAndBuildBrowserCommand(action browserAgentAction, world
 			}
 			if cmd.ElementID == "" && ctrl.AutomationID != "" {
 				cmd.ElementID = ctrl.AutomationID
+			}
+			if cmd.ElementIdentity == "" && ctrl.ElementIdentity != "" {
+				cmd.ElementIdentity = ctrl.ElementIdentity
 			}
 			if cmd.Target == "" {
 				cmd.Target = ctrl.Name
@@ -1092,7 +1097,7 @@ func (b *bridge) validateAndBuildBrowserCommand(action browserAgentAction, world
 		}
 	case "read_content", "read_visible_text", "read_article", "read_title", "read_headings", "read_tables", "read_links",
 		"observe", "find_elements", "find_controls", "list_tabs", "switch_tab", "go_back", "go_forward",
-		"scroll", "press_allowed_key", "wait_for_condition", "wait_transition", "check_playback", "play_media", "capture_tab":
+		"scroll", "press_allowed_key", "wait_for_condition", "wait_transition", "check_playback", "play_media", "capture_tab", "awareness_snapshot", "capture_region":
 	default:
 		return command{}, "", errors.New("unsupported browser action op: " + op)
 	}
@@ -2511,6 +2516,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			}
 
 			prevStateBeforeAct, priorURL, priorObs := world.StateHash, world.URL, world.ObservationID
+			priorSemanticVer, priorNavGen := world.SemanticStateVersion, world.NavigationGeneration
 			stepRoute := "agent_" + cmd.Operation
 			reply, data, attempted, err := execStep(cmd, stepRoute, usedProv)
 			if world.LoopGuard != nil {
@@ -2668,9 +2674,10 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			if cmd.Operation == "read_content" || cmd.Operation == "read_article" || cmd.Operation == "read_section" || cmd.Operation == "find_section" || cmd.Operation == "read_title" {
 				world.Memory.addFact(truncateUTF8(firstNonEmpty(data.SectionText, data.VisibleText), 200))
 			}
-			// End rolling batch immediately after major state changes (modals/navigation/search/click).
+			// End rolling batch only when a real semantic/navigation state change occurs (or dialog/action boundary).
+			// Cosmetic ObservationID churn with identical SemanticStateVersion & NavigationGeneration continues the batch.
 			hasDialog := data.World != nil && data.World.Dialogs > 0
-			if hasDialog || (priorObs != "" && world.ObservationID != priorObs) || cmd.Operation == "navigate" || cmd.Operation == "click_element" || cmd.Operation == "search" || cmd.Operation == "select_profile" {
+			if shouldBreakActionBatch(hasDialog, cmd.Operation, priorObs, priorSemanticVer, priorNavGen, world) {
 				break
 			}
 		}
@@ -2680,4 +2687,30 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	}
 
 	finishPartialOrFail("partially_completed", "Reached maximum browser agent turns without full verification.", "max_turns_reached")
+}
+
+// shouldBreakActionBatch terminates a rolling action batch only on a meaningful
+// state boundary: dialog open, navigation generation change, semantic state
+// change, explicit major action op, or legacy observationId fallback when the
+// extension did not supply semantic/navigation versions.
+func shouldBreakActionBatch(hasDialog bool, op, priorObs, priorSemanticVer string, priorNavGen int, world *browserWorldState) bool {
+	if hasDialog {
+		return true
+	}
+	if op == "navigate" || op == "click_element" || op == "search" || op == "select_profile" {
+		return true
+	}
+	if world == nil {
+		return true
+	}
+	if priorNavGen > 0 && world.NavigationGeneration > 0 && world.NavigationGeneration != priorNavGen {
+		return true
+	}
+	if priorSemanticVer != "" && world.SemanticStateVersion != "" {
+		return world.SemanticStateVersion != priorSemanticVer
+	}
+	if priorSemanticVer == "" && priorNavGen == 0 && priorObs != "" && world.ObservationID != priorObs {
+		return true
+	}
+	return false
 }

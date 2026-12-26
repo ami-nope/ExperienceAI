@@ -2,7 +2,8 @@ import {z} from 'zod'
 import {arm,check,list,hasBroadPermission,resolveTargetTab,active,describeTabStatus,findAuthorizedTabByTarget} from '../permissions/access'
 import {clean,defaults,plan,site,allowed,danger,BrowserActionError,type Step,type Phase,type Control,type Evidence} from '../browser/schema.ts'
 import {ask,send,connect,ping,probeCapabilities,type Request} from '../bridge/native'
-import {endOverlay,dom,transition,dispatchNavigationSafe,snapshotDocument,frame,digest} from '../browser/observe'
+import {endOverlay,dom,transition,dispatchNavigationSafe,snapshotDocument,frame,captureRegionFrame,digest} from '../browser/observe'
+import {ExecutionQueues,classifyLane} from './queues'
 import {parse,enforce} from '../intelligence/plan'
 import {matchingTitles} from '../intelligence/media'
 import {initial} from './state'
@@ -79,7 +80,11 @@ function save(){
 }
 
 let task:AbortController|undefined,run='',remote='',generation=0,confirmAction:(()=>void)|undefined,resume:(()=>void)|undefined
+const queues=new ExecutionQueues(4)
+const tabNavGenerations=new Map<number,number>()
 const agentCreatedTabs=new Set<number>()
+function getTabNavGen(tabId:number){return tabNavGenerations.get(tabId)??1}
+function bumpTabNavGen(tabId:number){tabNavGenerations.set(tabId,getTabNavGen(tabId)+1)}
 
 function phase(value:Phase){
  s.phase=value
@@ -90,6 +95,7 @@ function phase(value:Phase){
 }
 
 function stop(disarm=false){
+ queues.cancelAll()
  task?.abort()
  if(!task&&parentTask)endTask()
  restored=false
@@ -212,8 +218,10 @@ function sameContext(a:Evidence,b:Evidence){
 // Only stale_observation proves dispatch never happened. Rebind an exact,
 // unique semantic control within the same document and search context once.
 async function dispatchObserved(a:Step,signal:AbortSignal,id:string|undefined,approved:boolean,obs?:string,prior?:Evidence,control?:Control){
+ const elIdentity=mElementIdentity||control?.elementIdentity
+ const navGen=mNavGeneration??(p.tab?getTabNavGen(p.tab):undefined)
  const send=(elementId?:string,observationId?:string)=>dispatchNavigationSafe(p,
-  elementId&&'elementId'in a?{...a,elementId}:a,run,signal,elementId,approved,++generation,observationId)
+  elementId&&'elementId'in a?{...a,elementId}:a,run,signal,elementId,approved,++generation,observationId,elIdentity,navGen)
  try{
   return await send(id,obs)
  }catch(err){
@@ -601,6 +609,31 @@ async function execute(a:Step,signal:AbortSignal){
   s.result=after.outcomeSummary||('Verified '+a.op)
   return
  }
+ if(a.op==='click'&&'target'in a&&a.target&&/^(?:(?:this|that)(?: button| link)?|ordinal:\d+)$/i.test(a.target)){
+  const pointed=/^(this|that)( button| link)?$/i.test(a.target)
+  if(pointed&&!t.active)throw new BrowserActionError('target_tab_unavailable','Point to a control on the authorized active tab.')
+  await boundary(signal);phase('Executing')
+  const navRes=await dispatchObserved(a,signal,undefined,isAutopilot(),undefined,undefined,undefined)
+  await boundary(signal)
+  const after=navRes.evidence
+  const destOrigin=site(after.url)
+  if(destOrigin&&destOrigin!==p.origin){p.origin=destOrigin;save()}
+  s.observed=after;s.title=after.title;after.tabId=tab;after.transitionMs=navRes.transitionMs
+  if(after.world){after.world.tabId=tab;after.world.windowId=t.windowId;after.world.documentId=navRes.documentId;after.world.generation=generation}
+  after.documentId=navRes.documentId;after.generation=generation
+  s.result=after.outcomeSummary||('Verified '+a.op)
+  return
+ }
+ if(a.op==='insert'&&'target'in a&&a.target&&/^(this|that|focused|here)$/i.test(a.target)){
+  await boundary(signal);phase('Executing')
+  const navRes=await dispatchObserved(a,signal,undefined,isAutopilot(),undefined,undefined,undefined)
+  await boundary(signal)
+  const after=navRes.evidence
+  s.observed=after;s.title=after.title;after.tabId=tab;after.transitionMs=navRes.transitionMs
+  after.documentId=navRes.documentId;after.generation=generation
+  s.result=after.outcomeSummary||('Verified '+a.op)
+  return
+ }
  if(a.op==='search'||('target'in a&&a.target&&a.op!=='wait'&&a.op!=='section'&&a.op!=='play_media'&&a.op!=='wait_condition')){
   const pointed=a.op==='click'&&/^(this|that)( button| link)?$/i.test(a.target||'')
   if(pointed&&!t.active)throw new BrowserActionError('target_tab_unavailable','Point to a control on the authorized active tab.')
@@ -730,6 +763,8 @@ function remotePlan(m:Request):Step[]{
   case 'play_media':return [{op:'play_media',...(m.target?{target:m.target}:{}),...(m.query?{detailsTitle:m.query}:{})}]
   case 'set_playback_rate':return [{op:'set_playback_rate',rate:Number(m.rate)}]
   case 'capture_tab':return [{op:'capture_tab'}]
+  case 'capture_region':return [{op:'capture_region',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{})}]
+  case 'awareness_snapshot':return [{op:'awareness_snapshot'}]
   case 'find_in_page':return [{op:'find_in_page',query:m.query||m.target||''}]
   case 'search':return [{op:'search',value:m.query||''}]
   case 'navigate':return [{op:'navigate',url:m.url||''}]
@@ -737,7 +772,7 @@ function remotePlan(m:Request):Step[]{
  }
 }
 
-let mObservationId:string|undefined,lastRemoteObservation:Evidence|undefined
+let mObservationId:string|undefined,mElementIdentity:string|undefined,mNavGeneration:number|undefined,lastRemoteObservation:Evidence|undefined
 let parentTask='',taskExpiry:ReturnType<typeof setTimeout>|undefined
 function endTask(){
  clearTimeout(taskExpiry)
@@ -747,10 +782,114 @@ function endTask(){
  lastRemoteObservation=undefined
  update()
 }
-async function start(text:string,m?:Request,remaining?:Step[]){
+function formatRemoteReply(m:Request,ok:boolean,message:string,ev:Evidence|undefined,errorCode?:string,elapsed?:number){
+ const timings=ev?{readyMs:ev.readyMs,queryMs:ev.queryMs,actionMs:ev.actionMs,verifyMs:ev.verifyMs,transitionMs:ev.transitionMs??0,elapsedMs:elapsed??s.elapsed}:undefined
+ return {
+  success:ok,
+  message,
+  errorCode:ok?undefined:(errorCode||'action_verification_failed'),
+  executionBackend:'expaibr_dom',
+  extensionConnected:true,
+  browserAuthorized:p.armed,
+  tabId:ev?.tabId??(p.tab||undefined),
+  pageTitle:ev?.title,
+  pageURL:ev?.url,
+  visibleText:ev?.text,
+  headings:ev?.headings,
+  sectionText:ev?.sectionText,
+  tabs:ev?.tabs,
+  playback:ev?.playback,
+  activeProfile:ev?.activeProfile,
+  frame:ev?.frame,
+  observationId:ev?.observationId,
+  observationVersion:ev?.observationVersion,
+  semanticStateVersion:ev?.semanticStateVersion,
+  navigationGeneration:ev?.navigationGeneration??(ev?.tabId?getTabNavGen(ev.tabId):undefined),
+  awareness:ev?.awareness,
+  documentId:ev?.documentId,
+  generation:ev?.generation,
+  world:ev?.world,
+  landmarks:ev?.landmarks,
+  viewport:ev?.viewport,
+  dialogText:ev?.dialogText,
+  inspected:ev?.inspected,
+  changed:ev?.changed,
+  outcomeSummary:ev?.outcomeSummary,
+  alreadyCompleted:ev?.alreadyCompleted,
+  observedQuery:ev?.observedQuery,
+  scrollInfo:ev?.scrollInfo,
+  structuredData:ev?.structuredData,
+  rawElementCount:ev?.rawElementCount,
+  filteredElementCount:ev?.filteredElementCount,
+  contentOffset:ev?.contentOffset,
+  contentTotalLength:ev?.contentTotalLength,
+  contentTruncated:ev?.contentTruncated,
+  timings,
+  loading:ev?.loading??false,
+  loadingIndicators:ev?.loadingIndicators,
+  readinessState:ev?.readinessState,
+  readinessBlocker:ev?.readinessBlocker,
+  observationComplete:ev?.observationComplete,
+  elements:ev?.controls.map(c=>({
+   name:c.name,role:c.role,automationId:c.id,elementIdentity:c.elementIdentity,enabled:!c.state?.disabled,
+   group:c.group,landmark:c.landmark,layer:c.layer,description:c.description,kind:c.kind,isNew:c.isNew,state:c.state,
+   link:c.link,searchScope:c.searchScope,region:c.region
+  }))
+ }
+}
+// Isolated parallel read-only lane execution: never blocks on or mutates global s.running/s.observed.
+async function runParallelRead(m:Request,signal:AbortSignal){
+ if(!p.armed)throw new BrowserActionError('browser_authorization_missing','Authorize a tab or enable Browser Autopilot first.')
+ const started=Date.now()
+ const readRun=m.taskId||crypto.randomUUID()
+ const op=m.operation
+ if(op==='list_tabs'){
+  const tabs=await list(p)
+  const ev:Evidence={controls:[],text:tabs.map(t=>t.id+' · '+t.title+' '+t.origin).join('\n'),url:p.origin,title:s.title,tabs,tabId:p.tab||undefined,readyMs:0,queryMs:Date.now()-started,actionMs:0,verifyMs:0,loading:false,dialogs:0}
+  return formatRemoteReply(m,true,ev.text||'No authorized tabs open.',ev,undefined,Date.now()-started)
+ }
+ if(op==='read_tab'){
+  const targetTabId=Number(m.value)
+  const targetTab=await check(p,targetTabId);signal.throwIfAborted()
+  const subOp=m.target==='extract'?'extract_structured':m.target==='text'?'read':'observe'
+  const tempSettings={...p,tab:targetTabId,origin:site(targetTab.url)}
+  const ev=await dom(tempSettings,{op:subOp},readRun,signal)
+  await attachDocumentIdentity(ev,targetTabId,generation)
+  ev.navigationGeneration=ev.navigationGeneration??getTabNavGen(targetTabId)
+  return formatRemoteReply(m,true,ev.text||ev.title||('Read tab '+targetTabId),ev,undefined,Date.now()-started)
+ }
+ const t=await resolveTargetTab(p,false,false)
+ const tabId=t.id!
+ const tempSettings={...p,tab:tabId,origin:site(t.url)}
+ if(op==='capture_region'){
+  const stepObj=remotePlan(m)[0]
+  const loc=await dom(tempSettings,stepObj,readRun,signal)
+  const rect=(loc.inspected as {rect?:{x:number,y:number,width:number,height:number}}|undefined)?.rect
+  const f=rect?await captureRegionFrame(tempSettings,signal,rect,true):await frame(tempSettings,signal,true)
+  loc.frame=f
+  loc.tabId=tabId
+  return formatRemoteReply(m,true,'Captured region '+f.width+' × '+f.height+' · '+f.captureID,loc,undefined,Date.now()-started)
+ }
+ if(op==='capture_tab'){
+  const f=await frame(tempSettings,signal,true)
+  const ev:Evidence={controls:[],text:'Captured '+f.width+' × '+f.height+' · '+f.captureID,url:site(t.url),title:clean(t.title||''),frame:f,tabId,readyMs:0,queryMs:0,actionMs:Date.now()-started,verifyMs:0,loading:false,dialogs:0}
+  return formatRemoteReply(m,true,ev.text,ev,undefined,Date.now()-started)
+ }
+ const stepObj=remotePlan(m)[0]
+ const ev=await dom(tempSettings,stepObj,readRun,signal,m.elementId||undefined,false,m.timeoutMs??undefined,m.observationId||undefined,m.elementIdentity||undefined,m.navigationGeneration??getTabNavGen(tabId))
+ await attachDocumentIdentity(ev,tabId,generation)
+ ev.navigationGeneration=ev.navigationGeneration??getTabNavGen(tabId)
+ return formatRemoteReply(m,true,ev.text||ev.outcomeSummary||ev.title||('EXPaiBr verified '+op),ev,undefined,Date.now()-started)
+}
+async function start(text:string,m?:Request,remaining?:Step[],externalSignal?:AbortSignal){
  if(s.running||parentTask&&!m)throw new BrowserActionError('action_verification_failed','A browser task is already running.')
  if(!p.armed)throw new BrowserActionError('browser_authorization_missing','Authorize a tab or enable Browser Autopilot first.')
- task=new AbortController();const signal=task.signal
+ task=new AbortController()
+ if(externalSignal){
+  if(externalSignal.aborted)task.abort()
+  else externalSignal.addEventListener('abort',()=>task?.abort(),{once:true})
+ }
+ const signal=task.signal
  if(parentTask&&parentTask!==m?.taskId)endTask()
  parentTask=m?.taskId||''
  s.taskActive=!!parentTask
@@ -758,7 +897,7 @@ async function start(text:string,m?:Request,remaining?:Step[]){
   clearTimeout(taskExpiry)
   taskExpiry=setTimeout(endTask,190000)
  }
- run=parentTask||crypto.randomUUID();remote=m?.id||'';mObservationId=m?.observationId||undefined;calls=0;lastFrame=lastSignature='';workflow=new Workflow()
+ run=parentTask||crypto.randomUUID();remote=m?.id||'';mObservationId=m?.observationId||undefined;mElementIdentity=m?.elementIdentity||undefined;mNavGeneration=m?.navigationGeneration??undefined;calls=0;lastFrame=lastSignature='';workflow=new Workflow()
  Object.assign(s,{running:true,started:Date.now(),objective:text,error:'',lastErrorCode:'',executionBackend:'expaibr_dom',result:'',index:0,steps:[],events:[],usage:[],frames:0,learned:false,observed:undefined,provider:'Native DOM'})
  phase('Queued')
  try{
@@ -832,55 +971,7 @@ async function start(text:string,m?:Request,remaining?:Step[]){
   phase(s.phase)
  }
  const ev=s.observed
- const timings=ev?{readyMs:ev.readyMs,queryMs:ev.queryMs,actionMs:ev.actionMs,verifyMs:ev.verifyMs,transitionMs:ev.transitionMs??0,elapsedMs:s.elapsed}:undefined
- return {
-  success:s.phase==='Completed',
-  message:s.error||s.result||('EXPaiBr verified '+(m?.operation||'task')),
-  errorCode:s.phase==='Completed'?undefined:(s.lastErrorCode||'action_verification_failed'),
-  executionBackend:'expaibr_dom',
-  extensionConnected:true,
-  browserAuthorized:p.armed,
-  tabId:ev?.tabId??(p.tab||undefined),
-  pageTitle:ev?.title,
-  pageURL:ev?.url,
-  visibleText:ev?.text,
-  headings:ev?.headings,
-  sectionText:ev?.sectionText,
-  tabs:ev?.tabs,
-  playback:ev?.playback,
-  activeProfile:ev?.activeProfile,
-  frame:ev?.frame,
-  observationId:ev?.observationId,
-  documentId:ev?.documentId,
-  generation:ev?.generation,
-  world:ev?.world,
-  landmarks:ev?.landmarks,
-  viewport:ev?.viewport,
-  dialogText:ev?.dialogText,
-  inspected:ev?.inspected,
-  changed:ev?.changed,
-  outcomeSummary:ev?.outcomeSummary,
-  alreadyCompleted:ev?.alreadyCompleted,
-  observedQuery:ev?.observedQuery,
-  scrollInfo:ev?.scrollInfo,
-  structuredData:ev?.structuredData,
-  rawElementCount:ev?.rawElementCount,
-  filteredElementCount:ev?.filteredElementCount,
-  contentOffset:ev?.contentOffset,
-  contentTotalLength:ev?.contentTotalLength,
-  contentTruncated:ev?.contentTruncated,
-  timings,
-  loading:ev?.loading??false,
-  loadingIndicators:ev?.loadingIndicators,
-  readinessState:ev?.readinessState,
-  readinessBlocker:ev?.readinessBlocker,
-  observationComplete:ev?.observationComplete,
-  elements:ev?.controls.map(c=>({
-   name:c.name,role:c.role,automationId:c.id,enabled:!c.state?.disabled,
-   group:c.group,landmark:c.landmark,layer:c.layer,description:c.description,kind:c.kind,isNew:c.isNew,state:c.state,
-   link:c.link,searchScope:c.searchScope,region:c.region
-  }))
- }
+ return formatRemoteReply(m||{v:1,id:'',kind:'execute',operation:'observe'},s.phase==='Completed',s.error||s.result||('EXPaiBr verified '+(m?.operation||'task')),ev,s.lastErrorCode,s.elapsed)
 }
 
 const reconnect=connect(
@@ -910,10 +1001,16 @@ const reconnect=connect(
    endTask()
   }
   if(m.kind==='stop')stop(m.disarm??false)
-  if(m.kind==='cancel'&&m.id===remote)stop()
+  if(m.kind==='cancel'){if(!queues.cancel(m.id)&&m.id===remote)stop()}
   if(m.kind==='execute'){
    const text=m.operation+' '+(m.target||m.query||'')
-   void start(text,m).catch(err=>({
+   const isSens=!!m.target&&danger.test(m.target)
+   const lane=classifyLane(m.operation,isSens)
+   const tabKey=m.operation==='read_tab'||m.operation==='switch_tab'||m.operation==='close_tab'?(Number(m.value)||p.tab||0):(p.tab||0)
+   const job=lane==='read'
+    ? queues.enqueue(m.id,'read',tabKey,sig=>runParallelRead(m,sig))
+    : queues.enqueue(m.id,lane,tabKey,sig=>start(text,m,undefined,sig))
+   void job.catch(err=>({
     success:false,
     message:(err as Error).message||'Browser busy or access disabled',
     errorCode:err instanceof BrowserActionError?err.code:'action_verification_failed',
@@ -952,8 +1049,14 @@ chrome.tabs.onUpdated.addListener((id,d)=>{
  if(d.status==='loading')s.observed=undefined
  update()
 })
+chrome.webNavigation.onCommitted.addListener(d=>{
+ if(!d.frameId)bumpTabNavGen(d.tabId)
+})
 chrome.webNavigation.onHistoryStateUpdated.addListener(d=>{
- if(!d.frameId&&d.tabId===p.tab&&p.armed)void chrome.tabs.sendMessage(p.tab,{kind:'route'}).catch(()=>{})
+ if(!d.frameId){
+  bumpTabNavGen(d.tabId)
+  if(d.tabId===p.tab&&p.armed)void chrome.tabs.sendMessage(p.tab,{kind:'route'}).catch(()=>{})
+ }
 })
 chrome.permissions.onRemoved.addListener(()=>{
  void hasBroadPermission().then(ok=>{

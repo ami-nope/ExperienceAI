@@ -44,6 +44,9 @@ var (
 	browserHeadingLimit   = regexp.MustCompile(`(?i)\bfirst\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:section\s+)?headings?\b`)
 	browserReadArticle    = regexp.MustCompile(`(?i)^\s*(?:please\s+)?read\s+(?:the\s+|this\s+)?(?:current\s+)?(?:article|webpage|web\s*page|page)(?:\s+text)?\s*[.!?]*\s*$`)
 	browserFindSection    = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:find|go\s+to|jump\s+to|locate)\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 _-]{1,48})\s+section(?:\s+(?:of|on|in)\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page))?\s*[.!?]*\s*$`)
+	browserGoBackPattern  = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:go\s+back|navigate\s+back|back\s+(?:a\s+)?page)\s*[.!?]*\s*$`)
+	browserGoFwdPattern   = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:go\s+forward|navigate\s+forward|forward\s+(?:a\s+)?page)\s*[.!?]*\s*$`)
+	browserOrdinalPattern = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:open|click|select|pick)(?:\s+on)?\s+(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\s+(?:one|item|option)\s*[.!?]*\s*$`)
 	browserListTabs       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:list|show)\s+(?:my\s+|all\s+)?(?:open\s+|authorized\s+)?(?:browser\s+)?tabs\s*[.!?]*\s*$`)
 	browserSwitchTabName  = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:switch|go|change)\s+to\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 ._-]{1,64})\s+tab\s*[.!?]*\s*$`)
 	browserPlayPattern          = regexp.MustCompile(`(?i)\b(?:play|watch)\s+[A-Za-z0-9]|\b(?:and|then)\s+(?:play|watch)[.!?]*\s*$`)
@@ -424,6 +427,50 @@ func classifyTaskNoCompound(message string, visualCfg visualAIConfig, browserCtx
 		}
 	}
 	// 2. Deterministic current-page EXPaiBr reads & tab switching (0 AI calls, verbatim result).
+	if browserCtx.SiteURL != "" {
+		if browserGoBackPattern.MatchString(trimmed) {
+			return taskClassification{
+				Kind:          taskKindNativeCommand,
+				NativeCall:    nativeCall("browser_dom_action", map[string]any{"operation": "go_back"}),
+				HasNativeCall: true,
+				Cacheable:     false,
+				Deadline:      nativeRoutineDeadline,
+			}
+		}
+		if browserGoFwdPattern.MatchString(trimmed) {
+			return taskClassification{
+				Kind:          taskKindNativeCommand,
+				NativeCall:    nativeCall("browser_dom_action", map[string]any{"operation": "go_forward"}),
+				HasNativeCall: true,
+				Cacheable:     false,
+				Deadline:      nativeRoutineDeadline,
+			}
+		}
+		if om := browserOrdinalPattern.FindStringSubmatch(trimmed); len(om) == 2 {
+			idx := 0
+			switch strings.ToLower(om[1]) {
+			case "first", "1st":
+				idx = 1
+			case "second", "2nd":
+				idx = 2
+			case "third", "3rd":
+				idx = 3
+			case "fourth", "4th":
+				idx = 4
+			case "fifth", "5th":
+				idx = 5
+			}
+			if idx > 0 {
+				return taskClassification{
+					Kind:          taskKindNativeCommand,
+					NativeCall:    nativeCall("browser_dom_action", map[string]any{"operation": "click_element", "target": fmt.Sprintf("ordinal:%d", idx)}),
+					HasNativeCall: true,
+					Cacheable:     false,
+					Deadline:      nativeRoutineDeadline,
+				}
+			}
+		}
+	}
 	if browserReadTitle.MatchString(trimmed) {
 		return taskClassification{
 			Kind:          taskKindNativeCommand,

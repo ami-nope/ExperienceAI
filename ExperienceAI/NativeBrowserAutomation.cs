@@ -19,7 +19,8 @@ internal sealed record BrowserElementInfo(
     JsonElement? State = null,
     string? Link = null,
     string? SearchScope = null,
-    string? Region = null);
+    string? Region = null,
+    string? ElementIdentity = null);
 
 internal sealed record BrowserHeadingInfo(int Level, string Text);
 
@@ -69,6 +70,10 @@ internal sealed record BrowserDomResult(
     string? ActiveProfile = null,
     BrowserFrameInfo? Frame = null,
     string? ObservationId = null,
+    int? ObservationVersion = null,
+    string? SemanticStateVersion = null,
+    int? NavigationGeneration = null,
+    JsonElement? Awareness = null,
     string? DocumentId = null,
     int? Generation = null,
     JsonElement? World = null,
@@ -499,7 +504,8 @@ internal sealed class NativeBrowserAutomationCapability(
             "check_playback" or "play_media" or "set_playback_rate" or "capture_tab" or "find_in_page" or
             "observe" or "find_controls" or "inspect_element" or "read_content" or "read_section" or
             "hover_element" or "expand_element" or "focus_element" or "press_allowed_key" or "wait_for_condition" or
-            "extract_structured" or "scroll_to" or "read_tab" or "close_tab"))
+            "extract_structured" or "scroll_to" or "read_tab" or "close_tab" or
+            "awareness_snapshot" or "capture_region"))
         {
             return Failure(command,
                 "operation is not on the browser_dom_action allowlist.",
@@ -580,6 +586,10 @@ internal sealed class NativeBrowserAutomationCapability(
             active_profile = res.ActiveProfile,
             frame = res.Frame,
             observation_id = res.ObservationId,
+            observation_version = res.ObservationVersion,
+            semantic_state_version = res.SemanticStateVersion,
+            navigation_generation = res.NavigationGeneration,
+            awareness = res.Awareness,
             document_id = res.DocumentId,
             generation = res.Generation,
             world = res.World,

@@ -702,6 +702,7 @@ func (b *bridge) executeUnifiedNativeCall(
 		}
 	}
 	cls := classifyExecutionOutcome(okVal, true, errCode, outcome.action.Result, nil)
+	b.memoryTiers.recordAction(deviceID, call.Name, call, okVal, outcome.action.Result)
 	semantics := "state_change_verified"
 	if call.Name == "launch_application" || call.Name == "open_folder" || call.Name == "open_website" {
 		semantics = "native_launch_confirmed"

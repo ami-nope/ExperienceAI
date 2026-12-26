@@ -66,6 +66,65 @@ internal sealed class LocalIntentRouter
         @"^open\s+(?:my\s+|the\s+)?(desktop|documents|downloads|pictures|music|videos)(?:\s+folder)?$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    private static readonly Regex ClickPointedRe = new(
+        @"^(?:click|tap|press)(?:\s+on)?\s+(this|that)(?:\s+(?:button|link|item|one))?$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex OrdinalClickRe = new(
+        @"^(?:open|click|select|pick)(?:\s+on)?\s+(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\s+(?:one|result|link|item|option)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex RepeatLastRe = new(
+        @"^(?:do\s+that\s+again|repeat\s+that|repeat\s+last(?:\s+command|\s+action)?|run\s+that\s+again|same\s+again)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex SetPreferenceRe = new(
+        @"^(?:remember\s+(?:that\s+)?(?:my\s+)?(?:preferred\s+)?|set\s+(?:my\s+)?preferred\s+)([a-z0-9 _-]{2,32}?)\s+(?:is|to|=)\s+(.{1,80})$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex GetPreferenceRe = new(
+        @"^(?:what(?:'s|\s+is)\s+(?:my\s+)?preferred\s+|get\s+(?:my\s+)?preferred\s+)([a-z0-9 _-]{2,32})$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    internal static bool TryParseRepeatIntent(string rawGoal) =>
+        !string.IsNullOrWhiteSpace(rawGoal) && RepeatLastRe.IsMatch(Normalize(rawGoal));
+
+    internal static bool TryParseSetPreference(string rawGoal, out string key, out string value)
+    {
+        var m = SetPreferenceRe.Match(Normalize(rawGoal));
+        if (m.Success)
+        {
+            key = m.Groups[1].Value.Trim();
+            value = m.Groups[2].Value.Trim();
+            return key.Length >= 2 && value.Length >= 1;
+        }
+        key = string.Empty;
+        value = string.Empty;
+        return false;
+    }
+
+    internal static bool TryParseGetPreference(string rawGoal, out string key)
+    {
+        var m = GetPreferenceRe.Match(Normalize(rawGoal));
+        if (m.Success)
+        {
+            key = m.Groups[1].Value.Trim();
+            return key.Length >= 2;
+        }
+        key = string.Empty;
+        return false;
+    }
+
+    private static int ParseOrdinalWord(string raw) => raw.ToLowerInvariant() switch
+    {
+        "first" or "1st" => 1,
+        "second" or "2nd" => 2,
+        "third" or "3rd" => 3,
+        "fourth" or "4th" => 4,
+        "fifth" or "5th" => 5,
+        _ => 0
+    };
+
     private static readonly Dictionary<string, string> KnownApps = new(StringComparer.OrdinalIgnoreCase)
     {
         ["notepad"] = "notepad",
@@ -289,6 +348,19 @@ internal sealed class LocalIntentRouter
             case "restore":
             case "restore window":
                 return Match0(Cmd("window_action", op: "restore"), "exact_restore");
+        }
+
+        if (low is "go back" or "back")
+            return Match0(Cmd("browser_dom_action", op: "go_back"), "l0_go_back");
+        if (low is "go forward" or "forward")
+            return Match0(Cmd("browser_dom_action", op: "go_forward"), "l0_go_forward");
+        if (ClickPointedRe.IsMatch(text))
+            return Match0(Cmd("browser_dom_action", op: "click_element", target: "this"), "l0_click_this");
+        if (OrdinalClickRe.Match(text) is { Success: true } om)
+        {
+            var idx = ParseOrdinalWord(om.Groups[1].Value);
+            if (idx > 0)
+                return Match0(Cmd("browser_dom_action", op: "click_element", target: $"ordinal:{idx}"), $"l0_ordinal_{idx}");
         }
 
         if (NaturalStatusRe.IsMatch(text))

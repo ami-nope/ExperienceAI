@@ -30,7 +30,7 @@ export function isNavChannelClosure(err:unknown):boolean{
  return /back\/forward cache|message channel closed|message port closed|port closed|receiving end does not exist|frame .* was removed/i.test(msg)
 }
 
-const readOnlyDomOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback','extract_structured'])
+const readOnlyDomOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback','extract_structured','awareness_snapshot','capture_region'])
 
 const overlayTabs=new Map<string,Set<number>>()
 export function endOverlay(run:string){
@@ -39,10 +39,10 @@ export function endOverlay(run:string){
  for(const id of tabs??[])void chrome.tabs.sendMessage(id,{kind:'settle',run}).catch(()=>{})
 }
 
-export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false,waitMs?:number,observationId?:string):Promise<Evidence>{
+export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false,waitMs?:number,observationId?:string,elementIdentity?:string,navigationGeneration?:number):Promise<Evidence>{
  const tab=p.tab,t=await check(p,tab)
  signal.throwIfAborted()
- if(!id)await chrome.scripting.executeScript({target:{tabId:tab},files:['content.js']})
+ if(!id&&action.op!=='awareness_snapshot')await chrome.scripting.executeScript({target:{tabId:tab},files:['content.js']})
  signal.throwIfAborted()
  if(p.overlay){
   if(!overlayTabs.has(run))overlayTabs.set(run,new Set())
@@ -51,7 +51,7 @@ export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,i
  const stop=()=>void chrome.tabs.sendMessage(tab,{kind:'stop',run}).catch(()=>{})
  signal.addEventListener('abort',stop)
  try{
-  const sendDom=()=>chrome.tabs.sendMessage(tab,{kind:'dom',origin:site(t.url),run,id,action,approved,overlay:p.overlay,waitMs,observationId},{frameId:0})
+  const sendDom=()=>chrome.tabs.sendMessage(tab,{kind:'dom',origin:site(t.url),run,id,action,approved,overlay:p.overlay,waitMs,observationId,elementIdentity,navigationGeneration},{frameId:0})
   let res:any
   try{
    res=await sendDom()
@@ -107,7 +107,9 @@ export async function dispatchNavigationSafe(
  id:string|undefined,
  approved:boolean,
  generation:number,
- observationId?:string
+ observationId?:string,
+ elementIdentity?:string,
+ navigationGeneration?:number
 ):Promise<{evidence:Evidence,navigated:boolean,transitionMs:number,documentId?:string}>{
  const tab=p.tab
  const started=Date.now()
@@ -232,7 +234,7 @@ export async function dispatchNavigationSafe(
   let domEvidence:Evidence|undefined
   let closedByNav=false
   try{
-   domEvidence=await dom(p,action,run,signal,id,approved,undefined,observationId)
+   domEvidence=await dom(p,action,run,signal,id,approved,undefined,observationId,elementIdentity,navigationGeneration)
   }catch(e){
    signal.throwIfAborted()
    if(!isNavChannelClosure(e))throw e
@@ -471,6 +473,43 @@ export async function frame(p:Settings,signal:AbortSignal,allowAutopilot=false){
  const hash=await digest(sample)
  signal.throwIfAborted()
  return {captureID:crypto.randomUUID(),width,height,hash,image}
+}
+
+export async function captureRegionFrame(
+ p:Settings,
+ signal:AbortSignal,
+ rect:{x:number,y:number,width:number,height:number},
+ allowAutopilot=true
+){
+ const full=await frame(p,signal,allowAutopilot)
+ if(typeof createImageBitmap!=='function'||typeof OffscreenCanvas==='undefined'){
+  return full
+ }
+ const bin=atob(full.image)
+ const bytes=new Uint8Array(bin.length)
+ for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i)
+ const blob=new Blob([bytes],{type:'image/jpeg'})
+ const bitmap=await createImageBitmap(blob)
+ try{
+  const t=await check(p,p.tab)
+  const scaleX=t.width?bitmap.width/t.width:1
+  const scaleY=t.height?bitmap.height/t.height:1
+  const pad=24
+  const sx=Math.max(0,Math.floor((rect.x-pad)*scaleX))
+  const sy=Math.max(0,Math.floor((rect.y-pad)*scaleY))
+  const sw=Math.max(1,Math.min(bitmap.width-sx,Math.ceil((rect.width+pad*2)*scaleX)))
+  const sh=Math.max(1,Math.min(bitmap.height-sy,Math.ceil((rect.height+pad*2)*scaleY)))
+  const canvas=new OffscreenCanvas(sw,sh)
+  const ctx=canvas.getContext('2d')
+  if(!ctx)return full
+  ctx.drawImage(bitmap,sx,sy,sw,sh,0,0,sw,sh)
+  const cropped=await canvas.convertToBlob({type:'image/jpeg',quality:0.72})
+  const image=bytesToBase64(new Uint8Array(await cropped.arrayBuffer()))
+  const hash=await digest(`${sw}x${sh}:${image.length}:${image.slice(0,2048)}`)
+  return {captureID:crypto.randomUUID(),width:sw,height:sh,hash,image}
+ }finally{
+  bitmap.close()
+ }
 }
 
 export async function digest(v:string){

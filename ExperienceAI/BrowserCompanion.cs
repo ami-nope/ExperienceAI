@@ -47,6 +47,7 @@ internal static class BrowserCompanion
 
     internal static event Action<string, bool>? Status;
     internal static event Action<BrowserHealthSnapshot>? HealthChanged;
+    internal static event Action<BrowserDomResult>? AwarenessUpdated;
     internal static Func<bool>? CanSample;
 
     internal static bool IsAppBrowserAuthorized => _appBrowserAuthorized;
@@ -383,6 +384,8 @@ internal static class BrowserCompanion
                     else if (kind == "reply" && Pending.TryRemove(id, out var pendingEntry))
                     {
                         var res = msg.GetProperty("result").Deserialize<BrowserDomResult>(Json);
+                        if (res is not null)
+                            AwarenessUpdated?.Invoke(res);
                         pendingEntry.Source.TrySetResult(res ?? new BrowserDomResult(false, "Malformed reply from EXPaiBr.",
                             ErrorCode: "action_verification_failed", ExecutionBackend: "expaibr_dom",
                             ExtensionConnected: true, BrowserAuthorized: _armed || _autopilot));
@@ -504,6 +507,25 @@ internal static class BrowserCompanion
         finally { _sampling = null; }
     }
 
+    internal static int CancelAllInFlight()
+    {
+        _sampling?.Cancel();
+        var cancelled = 0;
+        foreach (var kv in Pending)
+        {
+            if (Pending.TryRemove(kv.Key, out var entry))
+            {
+                entry.Source.TrySetResult(new BrowserDomResult(false, "Cancelled locally.",
+                    ErrorCode: "task_cancelled", ExecutionBackend: "expaibr_dom",
+                    ExtensionConnected: _peer != null, BrowserAuthorized: _appBrowserAuthorized));
+                cancelled++;
+            }
+        }
+        if (_peer != null)
+            _ = Send(new { v = 1, kind = "stop", disarm = false });
+        return cancelled;
+    }
+
     private static bool IsMutatingOperation(string? operation) =>
         operation?.Trim().ToLowerInvariant() is
             "click_element" or "select_profile" or "search" or "insert_text" or
@@ -570,10 +592,13 @@ internal static class BrowserCompanion
                 limit = command.Limit,
                 offset = command.Offset,
                 elementId = command.ElementId,
+                elementIdentity = command.ElementIdentity,
                 group = command.Group,
                 key = command.Key,
                 condition = command.Condition,
                 observationId = command.ObservationId,
+                semanticStateVersion = command.SemanticStateVersion,
+                navigationGeneration = command.NavigationGeneration,
                 timeoutMs = command.TimeoutMs
             }).ConfigureAwait(false);
             var raw = await source.Task.WaitAsync(TimeSpan.FromSeconds(45), token).ConfigureAwait(false);

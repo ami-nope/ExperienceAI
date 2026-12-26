@@ -46,6 +46,36 @@ internal sealed record DesktopAppMemory(
     List<string> KnownControls,
     DateTimeOffset LastSeenAt);
 
+internal sealed record BrowserAwarenessCache(
+    string PageUrl,
+    string PageTitle,
+    int TabId,
+    int ObservationVersion,
+    string SemanticStateVersion,
+    int NavigationGeneration,
+    string HoveredName,
+    string HoveredRole,
+    string FocusedName,
+    bool FocusedEditable,
+    string SelectedText,
+    int Dialogs,
+    bool Loading,
+    DateTimeOffset UpdatedAt);
+
+internal sealed record UnifiedAwarenessSnapshot(
+    DateTimeOffset CapturedAt,
+    string ActiveApp,
+    string ActiveWindowTitle,
+    int MouseX,
+    int MouseY,
+    string HoveredControl,
+    string FocusedControl,
+    bool FocusedEditable,
+    string SelectedText,
+    int Dialogs,
+    bool Loading,
+    BrowserAwarenessCache? Browser);
+
 internal sealed record DesktopWorldSnapshot(
     DateTimeOffset CapturedAt,
     string StateHash,
@@ -86,6 +116,11 @@ internal sealed class DesktopWorldState : IDisposable
     private List<DesktopControlItem> _lastControls = [];
     private string _lastStateHash = string.Empty;
     private DateTimeOffset _lastCapturedAt = DateTimeOffset.MinValue;
+    private UnifiedAwarenessSnapshot _cachedAwareness = new(
+        DateTimeOffset.MinValue, string.Empty, string.Empty, 0, 0,
+        string.Empty, string.Empty, false, string.Empty, 0, false, null);
+    private BrowserAwarenessCache? _browserAwareness;
+    private DateTimeOffset _lastHoverProbeAt = DateTimeOffset.MinValue;
     private bool _dirty;
     private bool _disposed;
 
@@ -199,6 +234,102 @@ internal sealed class DesktopWorldState : IDisposable
         lock (_sync)
             return BuildSnapshotUnsafe();
     }
+
+    internal void UpdateBrowserAwareness(BrowserAwarenessCache? browser)
+    {
+        lock (_sync)
+        {
+            _browserAwareness = browser;
+            _cachedAwareness = _cachedAwareness with
+            {
+                Browser = browser,
+                CapturedAt = DateTimeOffset.UtcNow
+            };
+        }
+    }
+
+    /// <summary>
+    /// Zero-allocation-friendly in-memory cached awareness lookup (sub-millisecond, target &lt; 5 ms).
+    /// </summary>
+    internal UnifiedAwarenessSnapshot GetCachedAwarenessSnapshot()
+    {
+        lock (_sync)
+            return _cachedAwareness;
+    }
+
+    internal UnifiedAwarenessSnapshot RefreshInteractiveAwareness(bool includeHover = true)
+    {
+        var fg = _lastForeground;
+        var mx = 0;
+        var my = 0;
+        if (GetCursorPos(out var pt))
+        {
+            mx = pt.X;
+            my = pt.Y;
+        }
+        var hovered = string.Empty;
+        var focused = string.Empty;
+        var focusedEditable = false;
+        var selectedText = string.Empty;
+
+        var now = DateTimeOffset.UtcNow;
+        if (includeHover && (now - _lastHoverProbeAt).TotalMilliseconds >= 150)
+        {
+            _lastHoverProbeAt = now;
+            try
+            {
+                var hEl = AutomationElement.FromPoint(new System.Windows.Point(mx, my));
+                if (hEl is not null && !hEl.Current.IsPassword)
+                    hovered = Trunc(hEl.Current.Name ?? string.Empty, 80);
+            }
+            catch
+            {
+            }
+            try
+            {
+                var fEl = AutomationElement.FocusedElement;
+                if (fEl is not null && !fEl.Current.IsPassword)
+                {
+                    focused = Trunc(fEl.Current.Name ?? string.Empty, 80);
+                    var ct = fEl.Current.ControlType;
+                    focusedEditable = (ct == ControlType.Edit || ct == ControlType.Document || ct == ControlType.ComboBox) && fEl.Current.IsEnabled;
+                    if (fEl.TryGetCurrentPattern(TextPattern.Pattern, out var tpObj) && tpObj is TextPattern tp)
+                    {
+                        var sel = tp.GetSelection();
+                        if (sel is { Length: > 0 })
+                            selectedText = Trunc(sel[0].GetText(200) ?? string.Empty, 200);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        lock (_sync)
+        {
+            _cachedAwareness = new UnifiedAwarenessSnapshot(
+                now,
+                fg?.Process ?? _cachedAwareness.ActiveApp,
+                fg?.Title ?? _cachedAwareness.ActiveWindowTitle,
+                mx, my,
+                string.IsNullOrEmpty(hovered) ? _cachedAwareness.HoveredControl : hovered,
+                string.IsNullOrEmpty(focused) ? _cachedAwareness.FocusedControl : focused,
+                focusedEditable,
+                selectedText,
+                _browserAwareness?.Dialogs ?? 0,
+                _browserAwareness?.Loading ?? false,
+                _browserAwareness);
+            return _cachedAwareness;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint { public int X; public int Y; }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out NativePoint lpPoint);
 
     internal bool TryGetControl(string elementId, out DesktopControlItem? item)
     {

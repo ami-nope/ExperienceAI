@@ -700,6 +700,20 @@ function hashSummary(s:string):string{
  for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}
  return (h>>>0).toString(16).padStart(8,'0')
 }
+function computeElementIdentity(e:HTMLElement):string{
+ const anchor=e.closest('a[href]') as HTMLAnchorElement|null
+ const rawHref=anchor?cleanUrl(anchor.href):''
+ return hashSummary([
+  role(e),
+  name(e).toLowerCase(),
+  classifyRegion(e),
+  detectGroup(e)||'',
+  detectLandmark(e)||'',
+  detectLayer(e)||'',
+  rawHref
+ ].join('|'))
+}
+let lastMainItems:HTMLElement[]=[]
 function isOccluded(e:HTMLElement):boolean{
  const r=e.getBoundingClientRect()
  const cx=r.x+r.width/2,cy=r.y+r.height/2
@@ -742,6 +756,7 @@ function buildControls():{controls:Control[],deltaCount:number,rawElementCount:n
  const nextKeys=new Set<string>()
  const controls:Control[]=[]
  const duplicates=new Map<string,Control>()
+ const nextMainItems:HTMLElement[]=[]
  let deltaCount=0
  for(const e of sorted){
   const n=name(e),r=role(e)
@@ -759,16 +774,18 @@ function buildControls():{controls:Control[],deltaCount:number,rawElementCount:n
    continue
   }
   const id='e'+(controls.length+1)
+  const elId=computeElementIdentity(e)
   const searchScope=k?classifySearchScope(e):undefined
   const desc=readDescription(e),st=readControlState(e)
   const key=[r,n.toLowerCase(),group||'',layer||''].join('|')
   nextKeys.add(key)
   const isNew=previousControlUrl===location.href&&previousControlKeys.size>0&&!previousControlKeys.has(key)
   if(isNew)deltaCount++
-  refs.set(id,{e,name:n,role:r,url:location.href,href:e.getAttribute('href'),group,layer,kind:controlKind(e),region})
+  if(region==='main'&&(r==='link'||r==='button')&&!danger.test(n)&&nextMainItems.length<20)nextMainItems.push(e)
+  refs.set(id,{e,name:n,role:r,url:location.href,href:e.getAttribute('href'),group,layer,kind:controlKind(e),region,elementIdentity:elId})
   const rect=profileOption(e,chooser)?e.getBoundingClientRect():undefined
   controls.push({
-   id,name:n,role:r,
+   id,elementIdentity:elId,name:n,role:r,
    ...(rect?{profilePosition:{x:rect.left,y:rect.top}}:{}),
    ...(e.matches(':hover')?{hovered:true}:{}),
    ...(k?{kind:k}:{}),
@@ -785,6 +802,7 @@ function buildControls():{controls:Control[],deltaCount:number,rawElementCount:n
   duplicates.set(dedupeKey,controls[controls.length-1])
   if(controls.length>=64)break
  }
+ lastMainItems=nextMainItems
  previousControlUrl=location.href
  previousControlKeys=nextKeys
  return {controls,deltaCount,rawElementCount,filteredElementCount}
@@ -835,7 +853,7 @@ function isProfileChooserActive():boolean{
  }
  return false
 }
-const readOnlyOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback','extract_structured'])
+const readOnlyOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback','extract_structured','awareness_snapshot','capture_region'])
 const regionContainerSel='dialog,[role=dialog],form,section,article,main,[role=region],[role=list],[role=grid]'
 function indicatorLabel(el:Element):string{
  const roleAttr=el.getAttribute('role')
@@ -1143,11 +1161,52 @@ function wait(check:()=>boolean,signal:AbortSignal,timeoutMs=10000,errorCode:imp
  })
 }
 
-let controller:AbortController|undefined,latest=''
-const refs=new Map<string,{e:HTMLElement,name:string,role:string,url:string,href:string|null,group?:string,layer?:ControlLayer,kind?:ControlKind,region:ControlRegion}>()
+let mutatingController:AbortController|undefined,latest=''
+const readControllers=new Map<string,AbortController>()
+const refs=new Map<string,{e:HTMLElement,name:string,role:string,url:string,href:string|null,group?:string,layer?:ControlLayer,kind?:ControlKind,region:ControlRegion,elementIdentity:string}>()
 let domVersion=0,lastMutationAt=performance.now()
+let observationVersion=0,navigationGeneration=1,lastNavKey=location.origin+location.pathname,lastSemanticStateVersion=''
 let previousControlUrl='',previousControlKeys=new Set<string>()
-let lastObs:{id:string,url:string,domVersion:number}|undefined
+let lastObs:{id:string,url:string,domVersion:number,observationVersion:number,semanticStateVersion:string,navigationGeneration:number}|undefined
+const liveAwareness:{
+ mousePos?:{x:number,y:number}
+ hoveredEl?:WeakRef<HTMLElement>
+ hovered?:{name:string,role:string,id?:string,elementIdentity?:string,region?:ControlRegion}
+ hoveredAt:number
+ focused?:{name:string,role:string,editable:boolean,elementIdentity?:string}
+ selectedText:string
+ updatedAt:number
+}={hoveredAt:0,selectedText:'',updatedAt:Date.now()}
+function syncNavigationGeneration(){
+ const navKey=location.origin+location.pathname
+ if(navKey!==lastNavKey){
+  lastNavKey=navKey
+  navigationGeneration++
+  lastMainItems=[]
+ }
+}
+function snapshotAwareness():import('../browser/schema.ts').AwarenessSnapshot{
+ const loadInfo=inspectLoading()
+ const dialogs=queryAllDeep('dialog[open],[role=dialog],[aria-modal=true]',20).filter(el=>visible(el)&&!isHoverPreviewCard(el)).length
+ return {
+  ...(liveAwareness.mousePos?{mousePos:liveAwareness.mousePos}:{}),
+  ...(liveAwareness.hovered?{hovered:liveAwareness.hovered}:{}),
+  ...(liveAwareness.focused?{focused:liveAwareness.focused}:{}),
+  ...(liveAwareness.selectedText?{selectedText:liveAwareness.selectedText}:{}),
+  dialogs,
+  loading:loadInfo.docLoading,
+  ...(loadInfo.indicators.length?{loadingIndicators:loadInfo.indicators}:{}),
+  updatedAt:Date.now()
+ }
+}
+function findByElementIdentity(targetIdentity:string):HTMLElement[]{
+ const out:HTMLElement[]=[]
+ for(const el of candidates()){
+  if(computeElementIdentity(el)===targetIdentity)out.push(el)
+ }
+ return out
+}
+let lastPointerAt=0,selectionTimer:ReturnType<typeof setTimeout>|undefined
 const styleDebouncer=new WeakMap<Element,number>()
 const keyMap:Record<string,{code:string,vk:number}>={
  Enter:{code:'Enter',vk:13},Escape:{code:'Escape',vk:27},Tab:{code:'Tab',vk:9},
@@ -1158,14 +1217,41 @@ const keyMap:Record<string,{code:string,vk:number}>={
 }
 
 async function run(m:any,signal:AbortSignal){
+ syncNavigationGeneration()
  const a=step.parse(m.action),start=performance.now()
  const valid=()=>{signal.throwIfAborted();if(!m.origin||site(location.href)!==m.origin||window!==top)throw new BrowserActionError('permission_denied','Page authorization changed')}
  valid()
+ // Fast <5ms awareness snapshot without scanning 600 DOM nodes.
+ if(a.op==='awareness_snapshot'){
+  const awareness=snapshotAwareness()
+  const safeUrl=location.origin+location.pathname.slice(0,160)
+  const now=performance.now()
+  return {
+   controls:[],
+   text:[awareness.hovered?`Hovered: ${awareness.hovered.role} "${awareness.hovered.name}"`:'',awareness.focused?`Focused: ${awareness.focused.role} "${awareness.focused.name}"`:'',awareness.selectedText?`Selected: ${awareness.selectedText}`:''].filter(Boolean).join('\n')||clean(document.title),
+   title:clean(document.title),
+   url:safeUrl,
+   observationId:lastObs?.id||crypto.randomUUID(),
+   observationVersion,
+   semanticStateVersion:lastSemanticStateVersion||undefined,
+   navigationGeneration,
+   awareness,
+   loading:awareness.loading,
+   loadingIndicators:awareness.loadingIndicators,
+   dialogs:awareness.dialogs,
+   readyMs:0,queryMs:now-start,actionMs:0,verifyMs:0
+  }
+ }
  const mutatingOps=new Set(['click','expand','focus','hover','insert','select','search','press_key','play','pause','scroll'])
- if(m.overlay)glow(m.run,'EXPaiBr · Working')
- else settle()
+ if(m.overlay&&!readOnlyOps.has(a.op))glow(m.run,'EXPaiBr · Working')
+ else if(m.overlay&&a.op==='observe')glow(m.run,'EXPaiBr · Working')
+ else if(!m.overlay)settle()
+ const sameNavGen=typeof m.navigationGeneration==='number'&&m.navigationGeneration>0&&m.navigationGeneration===navigationGeneration
+ const requestedIdentity=typeof m.elementIdentity==='string'&&m.elementIdentity?m.elementIdentity:undefined
  if(m.observationId&&(mutatingOps.has(a.op)||a.op==='scroll_to')&&m.observationId!==lastObs?.id){
-  throw new BrowserActionError('stale_observation','Observation ID is stale; reobserve before acting.')
+  // Allow same-navigationGeneration actions with an elementIdentity to rebind locally below (<300ms).
+  if(!(sameNavGen&&requestedIdentity))
+   throw new BrowserActionError('stale_observation','Observation ID is stale; reobserve before acting.')
  }
  const find=(target:string,group?:string)=>{
   const needle=target.toLowerCase()
@@ -1216,23 +1302,82 @@ async function run(m:any,signal:AbortSignal){
  valid()
  const ready=performance.now()
  let target:HTMLElement|undefined
+ let localRecovered=false
  const resolvedId=m.id||('elementId'in a?a.elementId:undefined)
- if(resolvedId){
+ const tryRebindByIdentity=async(identity:string)=>{
+  if(!identity||!sameNavGen)return undefined
+  let hits=findByElementIdentity(identity)
+  if(hits.length===0){
+   try{
+    await wait(()=>findByElementIdentity(identity).length>0,signal,250)
+    hits=findByElementIdentity(identity)
+   }catch{
+    signal.throwIfAborted()
+   }
+  }
+  if(hits.length!==1)return undefined
+  const cand=hits[0]
+  if(danger.test(name(cand)))return undefined
+  localRecovered=true
+  return cand
+ }
+ // Fast local "click this"/"click that" using live hovered control (skips 600-node DOM scan).
+ if(!resolvedId&&a.op==='click'&&'target'in a&&a.target&&/^(this|that)( button| link)?$/i.test(a.target)){
+  const hEl=liveAwareness.hoveredEl?.deref()
+  if(hEl&&hEl.isConnected&&visible(hEl)&&isInteractive(hEl)&&!danger.test(name(hEl))&&(performance.now()-liveAwareness.hoveredAt<=2500||hEl.matches(':hover'))){
+   target=hEl
+  }else if(document.activeElement instanceof HTMLElement&&visible(document.activeElement)&&isInteractive(document.activeElement)&&!danger.test(name(document.activeElement))){
+   target=document.activeElement
+  }
+ }
+ // Fast local "insert this"/"focused" targeting document.activeElement directly.
+ if(!resolvedId&&!target&&a.op==='insert'&&'target'in a&&a.target&&/^(this|that|focused|here)$/i.test(a.target)){
+  const ae=document.activeElement
+  if(ae instanceof HTMLElement&&visible(ae)&&!ae.matches(':disabled,[aria-disabled=true],[type=password]'))target=ae
+ }
+ // Fast local ordinal resolution ("ordinal:1", "ordinal:2", ...) from cached main items.
+ if(!resolvedId&&!target&&'target'in a&&a.target&&/^ordinal:(\d+)$/i.test(a.target)){
+  const idx=parseInt(a.target.split(':')[1],10)-1
+  if(idx>=0){
+   if(lastMainItems.length<=idx||!lastMainItems[idx]?.isConnected)buildControls()
+   const ord=lastMainItems[idx]
+   if(ord&&ord.isConnected&&visible(ord)&&!danger.test(name(ord)))target=ord
+   else throw new BrowserActionError('dom_element_not_found','Ordinal item #'+(idx+1)+' was not found.')
+  }
+ }
+ if(target){
+  // Already resolved via zero-scan fast path.
+ }else if(resolvedId){
   const ref=refs.get(resolvedId)
-  if(!ref||ref.url!==location.href)throw new BrowserActionError('stale_observation','Document changed. Refresh controls.')
-  const pointed=a.op==='click'&&/^(this|that)( button| link)?$/i.test(a.target||'')
-  const matchesRef=(el:HTMLElement)=>(!pointed||!document.hidden&&document.hasFocus()&&el.matches(':hover'))&&visible(el)&&el.matches(selector)&&isInteractive(el)&&
-   ref.name===name(el)&&ref.role===role(el)&&ref.href===el.getAttribute('href')&&ref.group===detectGroup(el)&&
-   ref.layer===detectLayer(el)&&ref.kind===controlKind(el)&&ref.region===classifyRegion(el)
-  const fresh=()=>refs.get(resolvedId)===ref&&ref.url===location.href&&matchesRef(ref.e)
-  if(!fresh())throw new BrowserActionError('stale_observation','Observed control is stale; reobserve before acting.')
-  target=ref.e
+  const fallbackIdentity=requestedIdentity||ref?.elementIdentity
+  if(!ref||ref.url!==location.href){
+   const rebound=fallbackIdentity?await tryRebindByIdentity(fallbackIdentity):undefined
+   if(rebound)target=rebound
+   else throw new BrowserActionError('stale_observation','Document changed. Refresh controls.')
+  }else{
+   const pointed=a.op==='click'&&/^(this|that)( button| link)?$/i.test(a.target||'')
+   const matchesRef=(el:HTMLElement)=>(!pointed||!document.hidden&&document.hasFocus()&&el.matches(':hover'))&&visible(el)&&el.matches(selector)&&isInteractive(el)&&
+    ref.name===name(el)&&ref.role===role(el)&&ref.href===el.getAttribute('href')&&ref.group===detectGroup(el)&&
+    ref.layer===detectLayer(el)&&ref.kind===controlKind(el)&&ref.region===classifyRegion(el)
+   const fresh=()=>refs.get(resolvedId)===ref&&ref.url===location.href&&matchesRef(ref.e)
+   if(!fresh()){
+    const rebound=fallbackIdentity?await tryRebindByIdentity(fallbackIdentity):undefined
+    if(rebound)target=rebound
+    else throw new BrowserActionError('stale_observation','Observed control is stale; reobserve before acting.')
+   }else{
+    target=ref.e
+   }
+  }
   if(mutatingOps.has(a.op)&&isRegionBusy(target)){
    await wait(()=>!target!.isConnected||!isRegionBusy(target!),signal,Math.min(maxWait,2000),'region_loading','Target region is still loading.')
    valid()
-   if(!fresh())throw new BrowserActionError('stale_observation','Control changed during the readiness wait.')
+   if(!target.isConnected||!visible(target)){
+    const rebound=fallbackIdentity?await tryRebindByIdentity(fallbackIdentity):undefined
+    if(rebound)target=rebound
+    else throw new BrowserActionError('stale_observation','Control changed during the readiness wait.')
+   }
   }
- }else if('target'in a&&a.target&&['click','expand','focus','hover','inspect','insert','select'].includes(a.op)){
+ }else if('target'in a&&a.target&&['click','expand','focus','hover','inspect','insert','select','capture_region'].includes(a.op)){
   const grp='group'in a?a.group:undefined
   const resolveTarget=()=>{
    let matches=find(a.target!,grp)
@@ -1355,7 +1500,11 @@ async function run(m:any,signal:AbortSignal){
    el=searchInput
   }
   if(['click','focus','hover','inspect','insert','search','select','expand','play','pause'].includes(a.op)&&!el)throw new BrowserActionError('dom_element_not_found','Observe a target first')
-  if(a.op==='inspect'&&el){
+  if(a.op==='capture_region'){
+   const rect=a.rect||(el?(()=>{const r=el.getBoundingClientRect();return {x:Math.round(r.x),y:Math.round(r.y),width:Math.max(1,Math.round(r.width)),height:Math.max(1,Math.round(r.height))}})():undefined)
+   inspected=rect?{rect}:{}
+   outcomeSummary=rect?'Located region for cropped capture':'No target bounds for cropped capture'
+  }else if(a.op==='inspect'&&el){
    const r=el.getBoundingClientRect()
    inspected={
     name:name(el),
@@ -1744,13 +1893,22 @@ async function run(m:any,signal:AbortSignal){
   if(!readinessBlocker&&loadInfo.indicators.length>0)readinessBlocker=loadInfo.indicators[0]
   const observationComplete=document.readyState==='complete'&&!loadInfo.docLoading
   const observationId=crypto.randomUUID()
+  observationVersion++
   const safeUrl=location.origin+location.pathname.slice(0,160)
   const dialogsCount=queryAllDeep('dialog[open],[role=dialog],[aria-modal=true]',50).filter(el=>visible(el)&&!isHoverPreviewCard(el)).length
   const interactiveRoles=new Set(['button','link','textbox','searchbox','menuitem','tab','option','combobox','checkbox','radio','switch'])
-  const stateHash=hashSummary([safeUrl,pageTitle,dialogsCount,dialogsCount>0?(dialogText||''):'',activeProfile||'',controls.filter(c=>interactiveRoles.has(c.role)).map(c=>c.role+':'+c.name+':'+(c.state?.expanded??'')).join('|')].join('\n'))
-  lastObs={id:observationId,url:location.href,domVersion}
+  const semanticStateVersion=hashSummary([safeUrl,pageTitle,dialogsCount,dialogsCount>0?(dialogText||''):'',activeProfile||'',loadInfo.docLoading?'loading':'ready',controls.filter(c=>interactiveRoles.has(c.role)).map(c=>c.role+':'+c.name+':'+(c.state?.expanded??'')).join('|')].join('\n'))
+  lastSemanticStateVersion=semanticStateVersion
+  const stateHash=semanticStateVersion
+  const awareness=snapshotAwareness()
+  lastObs={id:observationId,url:location.href,domVersion,observationVersion,semanticStateVersion,navigationGeneration}
+  if(localRecovered&&outcomeSummary)outcomeSummary+=' (recovered locally)'
   const worldState:WorldStateSummary={
    observationId,
+   observationVersion,
+   semanticStateVersion,
+   navigationGeneration,
+   awareness,
    frameId:0,
    url:safeUrl,
    title:pageTitle,
@@ -1781,6 +1939,10 @@ async function run(m:any,signal:AbortSignal){
    activeProfile,
    world:worldState,
    observationId,
+   observationVersion,
+   semanticStateVersion,
+   navigationGeneration,
+   awareness,
    landmarks,
    viewport,
    dialogText,
@@ -1824,28 +1986,92 @@ if(!world.expInstalled){
   }
   if(real){domVersion++;lastMutationAt=now}
  }).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeOldValue:true,characterData:true})
+ // Zero-jank passive environmental awareness listeners.
+ document.addEventListener('pointermove',ev=>{
+  const now=performance.now()
+  if(now-lastPointerAt<100)return
+  lastPointerAt=now
+  liveAwareness.mousePos={x:Math.round(ev.clientX),y:Math.round(ev.clientY)}
+  liveAwareness.updatedAt=Date.now()
+ },{passive:true})
+ document.addEventListener('mouseover',ev=>{
+  const raw=ev.target
+  if(!(raw instanceof HTMLElement))return
+  const el=(raw.matches(selector)?raw:raw.closest(selector)) as HTMLElement|null
+  if(!el||!visible(el)||!isInteractive(el))return
+  const label=name(el)
+  if(!label||sensitive.test(label))return
+  liveAwareness.hoveredEl=new WeakRef(el)
+  liveAwareness.hovered={name:label,role:role(el),elementIdentity:computeElementIdentity(el),region:classifyRegion(el)}
+  liveAwareness.hoveredAt=performance.now()
+  liveAwareness.updatedAt=Date.now()
+ },{passive:true})
+ document.addEventListener('focusin',ev=>{
+  const el=ev.target
+  if(!(el instanceof HTMLElement)||el.closest(privateZone))return
+  const editable=el instanceof HTMLInputElement&&['text','search',''].includes(el.type)&&!el.readOnly&&!el.disabled||el.getAttribute('role')==='textbox'||el.getAttribute('role')==='searchbox'
+  const label=name(el)
+  if(sensitive.test(label))return
+  liveAwareness.focused={name:label,role:role(el),editable,elementIdentity:computeElementIdentity(el)}
+  liveAwareness.updatedAt=Date.now()
+ },{passive:true})
+ document.addEventListener('focusout',()=>{
+  liveAwareness.focused=undefined
+  liveAwareness.updatedAt=Date.now()
+ },{passive:true})
+ document.addEventListener('selectionchange',()=>{
+  clearTimeout(selectionTimer)
+  selectionTimer=setTimeout(()=>{
+   const ae=document.activeElement
+   if(ae instanceof HTMLElement&&ae.closest(privateZone)){liveAwareness.selectedText='';return}
+   const raw=window.getSelection()?.toString()||''
+   liveAwareness.selectedText=clean(raw,200)
+   liveAwareness.updatedAt=Date.now()
+  },80)
+ },{passive:true})
+ window.addEventListener('exp-route',()=>{syncNavigationGeneration()})
  window.addEventListener('pagehide',()=>settle())
  window.addEventListener('pageshow',e=>{
   if(e.persisted){
    refs.clear()
    lastObs=undefined
+   lastMainItems=[]
    previousControlKeys.clear()
    previousControlUrl=''
    domVersion++
+   navigationGeneration++
    window.dispatchEvent(new Event('exp-route'))
   }
  })
  chrome.runtime.onMessage.addListener((m,sender,reply)=>{
   if(sender.id!==chrome.runtime.id)return
-  if(m.kind==='route'){window.dispatchEvent(new Event('exp-route'));return}
+  if(m.kind==='route'){syncNavigationGeneration();window.dispatchEvent(new Event('exp-route'));return}
   if(m.kind==='settle'){settle(m.run);return}
-  if(m.kind==='stop'){if(latest===m.run)controller?.abort();return}
+  if(m.kind==='stop'){
+   if(!m.run||latest===m.run)mutatingController?.abort()
+   for(const [,c] of readControllers)c.abort()
+   readControllers.clear()
+   return
+  }
   if(m.kind!=='dom')return
-  controller?.abort();controller=new AbortController();latest=m.run
-  run(m,controller.signal).then(
+  const op=m.action?.op
+  const isRead=readOnlyOps.has(op)
+  const localCtrl=new AbortController()
+  const reqKey=m.run+':'+Math.random().toString(36).slice(2,8)
+  if(isRead){
+   readControllers.set(reqKey,localCtrl)
+  }else{
+   mutatingController?.abort()
+   mutatingController=localCtrl
+   latest=m.run
+  }
+  run(m,localCtrl.signal).then(
    data=>reply({data}),
    e=>reply({error:e.message,errorCode:e instanceof BrowserActionError?e.code:undefined})
-  )
+  ).finally(()=>{
+   if(isRead)readControllers.delete(reqKey)
+   else if(mutatingController===localCtrl)mutatingController=undefined
+  })
   return true
  })
 }

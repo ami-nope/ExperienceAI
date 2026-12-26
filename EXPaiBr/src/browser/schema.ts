@@ -38,7 +38,8 @@ export class BrowserActionError extends Error{
 export const allowedKey=z.enum(['Enter','Escape','Tab','ArrowDown','ArrowUp','ArrowLeft','ArrowRight','Space','PageDown','PageUp','Home','End'])
 export const waitCondition=z.enum(['settled','url_changed','text_appears','control_appears','dialog_closed','media_ready','profile_ready','profile_list'])
 export const step=z.union([
- z.strictObject({op:z.enum(['article','title','check_playback','paragraphs','tables','links','controls','status','observe','tabs','reload','back','forward','close','snapshot','capture_tab'])}),
+ z.strictObject({op:z.enum(['article','title','check_playback','paragraphs','tables','links','controls','status','observe','tabs','reload','back','forward','close','snapshot','capture_tab','awareness_snapshot'])}),
+ z.strictObject({op:z.literal('capture_region'),rect:z.strictObject({x:z.number(),y:z.number(),width:z.number().positive(),height:z.number().positive()}).optional(),target:name.optional(),elementId:name.optional()}),
  z.strictObject({op:z.literal('read'),offset:z.number().int().min(0).max(50000).optional(),limit:z.number().int().min(100).max(4000).optional()}),
  z.strictObject({op:z.literal('headings'),limit:z.number().int().min(1).max(50).optional()}),
  z.strictObject({op:z.literal('extract_structured'),target:name.optional(),offset:z.number().int().min(0).max(500).optional(),limit:z.number().int().min(1).max(30).optional()}),
@@ -73,11 +74,22 @@ export type ControlState={
  value?:string
 }
 export type ControlRegion='main'|'chrome'|'aside'|'dialog'
+export type AwarenessSnapshot={
+ mousePos?:{x:number,y:number}
+ hovered?:{name:string,role:string,id?:string,elementIdentity?:string,region?:ControlRegion}
+ focused?:{name:string,role:string,editable:boolean,elementIdentity?:string}
+ selectedText?:string
+ dialogs:number
+ loading:boolean
+ loadingIndicators?:string[]
+ updatedAt:number
+}
 export type Control={
  profilePosition?:{x:number,y:number}
  hovered?:boolean
  ambiguous?:boolean
  id:string
+ elementIdentity?:string
  name:string
  role:string
  link?:string
@@ -124,6 +136,10 @@ export type LandmarkSummary={role:string,label:string,count:number}
 export type ViewportInfo={width:number,height:number,scrollX:number,scrollY:number,pageWidth:number,pageHeight:number}
 export type WorldStateSummary={
  observationId:string
+ observationVersion?:number
+ semanticStateVersion?:string
+ navigationGeneration?:number
+ awareness?:AwarenessSnapshot
  tabId?:number
  windowId?:number
  frameId:number
@@ -173,6 +189,10 @@ export type Evidence={
  frame?:FrameSnapshot,
  world?:WorldStateSummary,
  observationId?:string,
+ observationVersion?:number,
+ semanticStateVersion?:string,
+ navigationGeneration?:number,
+ awareness?:AwarenessSnapshot,
  documentId?:string,
  generation?:number,
  landmarks?:LandmarkSummary[],

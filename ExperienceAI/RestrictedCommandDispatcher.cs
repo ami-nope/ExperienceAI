@@ -119,6 +119,15 @@ public sealed class RemoteCommand
     [JsonPropertyName("observation_id")]
     public string? ObservationId { get; set; }
 
+    [JsonPropertyName("element_identity")]
+    public string? ElementIdentity { get; set; }
+
+    [JsonPropertyName("semantic_state_version")]
+    public string? SemanticStateVersion { get; set; }
+
+    [JsonPropertyName("navigation_generation")]
+    public int? NavigationGeneration { get; set; }
+
     [JsonPropertyName("interaction")]
     public string? Interaction { get; set; }
 

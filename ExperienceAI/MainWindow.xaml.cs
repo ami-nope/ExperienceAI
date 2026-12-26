@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private readonly NativeActionHud _actionHud = new();
     private readonly AgentCursorOverlay _agentCursor = new();
     private readonly ExperienceAI.LocalAI.DesktopWorldState _desktopWorld = new();
+    private readonly ExperienceAI.LocalAI.MemoryStore _memoryStore = new();
     private readonly ExperienceAI.LocalAI.MiniLmEmbedder _miniLm;
     private readonly ExperienceAI.LocalAI.LocalLlamaRuntime _llamaRuntime;
     private readonly ExperienceAI.LocalAI.LocalGoalExecutor _localGoalExecutor;
@@ -123,11 +124,44 @@ public partial class MainWindow : Window
                 _actionHud.UpdateStatus(new NativeActionStatus(running, "EXPaiBr", state));
             browserActive = running;
         });
+        BrowserCompanion.AwarenessUpdated += res =>
+        {
+            try
+            {
+                string hoveredName = "", hoveredRole = "", focusedName = "", selectedText = "";
+                var focusedEditable = false;
+                var dialogs = 0;
+                if (res.Awareness is { ValueKind: System.Text.Json.JsonValueKind.Object } aw)
+                {
+                    if (aw.TryGetProperty("hovered", out var h) && h.ValueKind == System.Text.Json.JsonValueKind.Object)
+                    {
+                        hoveredName = h.TryGetProperty("name", out var hn) ? hn.GetString() ?? "" : "";
+                        hoveredRole = h.TryGetProperty("role", out var hr) ? hr.GetString() ?? "" : "";
+                    }
+                    if (aw.TryGetProperty("focused", out var f) && f.ValueKind == System.Text.Json.JsonValueKind.Object)
+                    {
+                        focusedName = f.TryGetProperty("name", out var fn) ? fn.GetString() ?? "" : "";
+                        focusedEditable = f.TryGetProperty("editable", out var fe) && fe.GetBoolean();
+                    }
+                    selectedText = aw.TryGetProperty("selectedText", out var st) ? st.GetString() ?? "" : "";
+                    dialogs = aw.TryGetProperty("dialogs", out var dg) && dg.TryGetInt32(out var dv) ? dv : 0;
+                }
+                _desktopWorld.UpdateBrowserAwareness(new ExperienceAI.LocalAI.BrowserAwarenessCache(
+                    res.PageURL ?? "", res.PageTitle ?? "", res.TabId ?? 0,
+                    res.ObservationVersion ?? 0, res.SemanticStateVersion ?? "", res.NavigationGeneration ?? 0,
+                    hoveredName, hoveredRole, focusedName, focusedEditable, selectedText, dialogs, res.Loading,
+                    DateTimeOffset.UtcNow));
+            }
+            catch
+            {
+            }
+        };
         _actionHud.CancelRequested += () =>
         {
+            _localGoalCts?.Cancel();
+            BrowserCompanion.CancelAllInFlight();
             if (_activeBrowserTaskId is { } id)
             {
-                BrowserCompanion.Stop();
                 if (_connection?.IsConnected == true)
                     _ = _connection.SendAppTaskAsync(Guid.NewGuid().ToString("N"), "cancel", taskId: id);
                 EndBrowserActivity(id, "cancelled");
@@ -163,7 +197,8 @@ public partial class MainWindow : Window
                     _actionHud.UpdateStatus(status);
                     _taskBorder.Show(status.Active ? TaskBorder.Mode.Orchestrating : TaskBorder.Mode.Off);
                 }
-            }));
+            }),
+            _memoryStore);
         _connection.AppTaskUpdated += update => Dispatcher.BeginInvoke(() => HandleAppTaskUpdate(update));
         _connection.AppTaskReplied += reply => Dispatcher.BeginInvoke(() => HandleAppTaskReply(reply));
         _taskBorder.Failed += () => LogActivity("Windows could not display the task border.");
@@ -728,7 +763,8 @@ public partial class MainWindow : Window
     private async void CancelInAppTask_Click(object sender, RoutedEventArgs e)
     {
         var taskId = _activeBrowserTaskId;
-        BrowserCompanion.Stop();
+        _localGoalCts?.Cancel();
+        BrowserCompanion.CancelAllInFlight();
         CancelInAppTaskButton.IsEnabled = false;
         try
         {

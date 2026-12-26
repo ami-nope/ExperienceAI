@@ -236,9 +236,12 @@ type command struct {
 	AutomationID  string `json:"automation_id,omitempty"`
 	ElementID     string `json:"element_id,omitempty"`
 	ExpectedLabel string `json:"expected_label,omitempty"`
-	CaptureID     string `json:"capture_id,omitempty"`
-	ObservationID string `json:"observation_id,omitempty"`
-	Interaction   string `json:"interaction,omitempty"`
+	CaptureID            string `json:"capture_id,omitempty"`
+	ObservationID        string `json:"observation_id,omitempty"`
+	ElementIdentity      string `json:"element_identity,omitempty"`
+	SemanticStateVersion string `json:"semantic_state_version,omitempty"`
+	NavigationGeneration int    `json:"navigation_generation,omitempty"`
+	Interaction          string `json:"interaction,omitempty"`
 	Annotate      bool   `json:"annotate,omitempty"`
 	Position      string `json:"position,omitempty"`
 	Width         int    `json:"width,omitempty"`
@@ -285,6 +288,7 @@ type bridge struct {
 	terra            *terraClient
 	costLedger       *costLedger
 	workflows        *workflowStore
+	memoryTiers      *memoryTierStore
 	dashboardEnabled bool
 	dashboardToken   string
 	aiSessions       *aiSessionStore
@@ -354,6 +358,7 @@ func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg a
 		visualAICfg:     defaultVisualAIConfig(),
 		costLedger:      newCostLedger("", defaultVisualAIConfig()),
 		workflows:       newWorkflowStore(""),
+		memoryTiers:     newMemoryTierStore(""),
 		aiSessions:      newAISessionStore(aiCfg.maxSessions, aiCfg.historyTurns, aiCfg.sessionTTL),
 		aiSemaphore:     make(chan struct{}, aiCfg.maxConcurrent),
 		aiLimiter:       newAIRateLimiter(aiCfg.requestsPerMinute),
@@ -998,7 +1003,7 @@ func validCommand(requested command) bool {
 			"check_playback", "play_media", "set_playback_rate", "capture_tab", "find_in_page",
 			"observe", "find_controls", "inspect_element", "read_content", "read_section",
 			"hover_element", "expand_element", "focus_element", "press_allowed_key", "wait_for_condition",
-			"extract_structured", "scroll_to", "read_tab", "close_tab") {
+			"extract_structured", "scroll_to", "read_tab", "close_tab", "awareness_snapshot", "capture_region") {
 			return false
 		}
 		if !oneOf(strings.ToLower(requested.Browser), "", "default", "chrome", "brave", "edge", "vivaldi", "opera", "chromium", "arc", "firefox") {

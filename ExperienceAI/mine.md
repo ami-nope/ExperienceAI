@@ -35,3 +35,13 @@ curl --retry 5 --retry-connrefused \
 -fsS http://127.0.0.1:8080/healthz
 
 tail -n 0 -f /var/log/experienceai-bridge/bridge.jsonl
+
+
+- A smooth animated cursor moving toward its target.
+- Small click ripples and subtle target highlights.
+- One continuous task animation.
+- Live progress showing what the agent is doing.
+- Instant interruption when you take control.
+- A compact floating command bar.
+- Automatic collapse after successful completion.
+- Expandable reasoning summaries and verified outcomes.

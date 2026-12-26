@@ -54,8 +54,11 @@ type browserViewport struct {
 }
 
 type browserWorldSnapshot struct {
-	ObservationID string            `json:"observationId,omitempty"`
-	TabID         int               `json:"tabId,omitempty"`
+	ObservationID        string            `json:"observationId,omitempty"`
+	ObservationVersion   int               `json:"observationVersion,omitempty"`
+	SemanticStateVersion string            `json:"semanticStateVersion,omitempty"`
+	NavigationGeneration int               `json:"navigationGeneration,omitempty"`
+	TabID                int               `json:"tabId,omitempty"`
 	WindowID      int               `json:"windowId,omitempty"`
 	FrameID       int               `json:"frameId"`
 	DocumentID    string            `json:"documentId,omitempty"`
@@ -80,10 +83,11 @@ type browserWorldSnapshot struct {
 }
 
 type browserElementData struct {
-	Name         string               `json:"name"`
-	Role         string               `json:"role"`
-	AutomationID string               `json:"automationId,omitempty"`
-	Kind         string               `json:"kind,omitempty"`
+	Name            string               `json:"name"`
+	Role            string               `json:"role"`
+	AutomationID    string               `json:"automationId,omitempty"`
+	ElementIdentity string               `json:"elementIdentity,omitempty"`
+	Kind            string               `json:"kind,omitempty"`
 	SearchScope  string               `json:"searchScope,omitempty"`
 	Region       string               `json:"region,omitempty"`
 	Link         string               `json:"link,omitempty"`
@@ -114,8 +118,11 @@ type browserReplyData struct {
 	AlreadyCompleted   bool                  `json:"already_completed"`
 	ActiveProfile      string                `json:"active_profile"`
 	Frame              *browserFrameData     `json:"frame"`
-	ObservationID      string                `json:"observation_id"`
-	DocumentID         string                `json:"document_id"`
+	ObservationID        string                `json:"observation_id"`
+	ObservationVersion   int                   `json:"observation_version,omitempty"`
+	SemanticStateVersion string                `json:"semantic_state_version,omitempty"`
+	NavigationGeneration int                   `json:"navigation_generation,omitempty"`
+	DocumentID           string                `json:"document_id"`
 	Generation         int                   `json:"generation"`
 	World              *browserWorldSnapshot `json:"world"`
 	Landmarks          []browserLandmark     `json:"landmarks"`

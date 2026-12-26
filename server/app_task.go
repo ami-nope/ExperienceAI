@@ -133,6 +133,44 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 		return
 	}
 
+	// L0 Preference memory save/recall (< 1 ms, 0 AI calls).
+	if k, v, ok := parseServerSetPreference(message); ok {
+		b.memoryTiers.setPreference(session.deviceID, k, v)
+		reply(appTaskReply{OK: true, Backend: "memory", Reply: "Saved preferred " + k + ": " + v})
+		return
+	}
+	if k, ok := parseServerGetPreference(message); ok {
+		if v, found := b.memoryTiers.getPreference(session.deviceID, k); found {
+			reply(appTaskReply{OK: true, Backend: "memory", Reply: "Your preferred " + k + " is " + v + "."})
+		} else {
+			reply(appTaskReply{OK: true, Backend: "memory", Reply: "No saved preference for " + k + " yet."})
+		}
+		return
+	}
+
+	// L0 Session memory repeat ("do that again", 0 AI calls, skips destructive calls).
+	if serverRepeatRe.MatchString(message) {
+		if last, found := b.memoryTiers.lastRepeatable(session.deviceID); found {
+			ctx, cancel := context.WithTimeout(context.Background(), nativeRoutineDeadline)
+			execFn := b.aiExecutor
+			if execFn == nil {
+				execFn = func(cCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
+					return b.sendCommand(cCtx, devID, cmd, nativeRoutineDeadline)
+				}
+			}
+			out, cls, _ := b.executeUnifiedNativeCall(ctx, session.deviceID, last.Call, execFn)
+			cancel()
+			okVal := out.action.OK != nil && *out.action.OK
+			b.memoryTiers.recordAction(session.deviceID, message, last.Call, okVal, out.action.Result)
+			if !okVal {
+				reply(appTaskReply{OK: false, Backend: "native", Error: firstNonEmpty(out.action.Result, string(cls))})
+				return
+			}
+			reply(appTaskReply{OK: true, Backend: "native", Reply: firstNonEmpty(out.action.Result, "Repeated.")})
+			return
+		}
+	}
+
 	route := b.routeRequest(session.deviceID, message)
 	classified := route.Classification
 

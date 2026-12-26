@@ -31,6 +31,7 @@ internal sealed class LocalGoalExecutor
     private readonly IAgentCursorPresenter _cursor;
     private readonly ICloudEscalationSink? _escalationSink;
     private readonly Action<NativeActionStatus>? _hudStatus;
+    private readonly MemoryStore _memory;
 
     internal LocalGoalExecutor(
         RestrictedCommandDispatcher dispatcher,
@@ -39,7 +40,8 @@ internal sealed class LocalGoalExecutor
         ILocalActionPlanner planner,
         IAgentCursorPresenter? cursor = null,
         ICloudEscalationSink? escalationSink = null,
-        Action<NativeActionStatus>? hudStatus = null)
+        Action<NativeActionStatus>? hudStatus = null,
+        MemoryStore? memory = null)
     {
         _dispatcher = dispatcher;
         _worldState = worldState;
@@ -49,6 +51,7 @@ internal sealed class LocalGoalExecutor
         _cursor = cursor ?? NullAgentCursorPresenter.Instance;
         _escalationSink = escalationSink;
         _hudStatus = hudStatus;
+        _memory = memory ?? new MemoryStore();
     }
 
     internal async Task<LocalGoalResult> ExecuteAsync(string goal, CancellationToken cancellationToken)
@@ -62,6 +65,67 @@ internal sealed class LocalGoalExecutor
         _hudStatus?.Invoke(new NativeActionStatus(true, "ExperienceAI", goal));
         try
         {
+            var awareness = _worldState.GetCachedAwarenessSnapshot();
+            _memory.UpdateWorking(
+                currentObjective: goal,
+                activeApp: awareness.ActiveApp,
+                activeWindowTitle: awareness.ActiveWindowTitle,
+                activeTabUrl: awareness.Browser?.PageUrl ?? string.Empty,
+                semanticStateVersion: awareness.Browser?.SemanticStateVersion ?? string.Empty,
+                navigationGeneration: awareness.Browser?.NavigationGeneration ?? 0,
+                hoveredControl: awareness.Browser?.HoveredName is { Length: > 0 } bh ? bh : awareness.HoveredControl,
+                selectedText: awareness.Browser?.SelectedText is { Length: > 0 } bs ? bs : awareness.SelectedText);
+
+            // L0 Preference memory save/recall (< 5 ms, 0 AI calls)
+            if (LocalIntentRouter.TryParseSetPreference(goal, out var prefKey, out var prefVal))
+            {
+                _memory.SetPreference(prefKey, prefVal);
+                return new LocalGoalResult(true, true, false, null, "L0_preference",
+                    $"Saved preferred {prefKey}: {prefVal}", [$"set_pref({prefKey})"],
+                    totalSw.ElapsedMilliseconds, 0, 0, 0, 0);
+            }
+            if (LocalIntentRouter.TryParseGetPreference(goal, out var lookupKey))
+            {
+                var found = _memory.GetPreference(lookupKey);
+                var msg = found is not null
+                    ? $"Your preferred {lookupKey} is {found}."
+                    : $"No saved preference for {lookupKey} yet.";
+                return new LocalGoalResult(true, true, false, null, "L0_preference",
+                    msg, [$"get_pref({lookupKey})"],
+                    totalSw.ElapsedMilliseconds, 0, 0, 0, 0);
+            }
+
+            // L0 Session memory repeat ("do that again" / "repeat that", 0 AI calls, skips destructive commands)
+            if (LocalIntentRouter.TryParseRepeatIntent(goal))
+            {
+                var last = _memory.GetLastRepeatableAction();
+                if (last is not null)
+                {
+                    var replayCmd = new RemoteCommand
+                    {
+                        Id = "local-repeat-" + Guid.NewGuid().ToString("N")[..8],
+                        Command = last.Command.Command,
+                        Operation = last.Command.Operation,
+                        App = last.Command.App,
+                        Target = last.Command.Target,
+                        Url = last.Command.Url,
+                        Query = last.Command.Query,
+                        Value = last.Command.Value,
+                        DisplayIndex = last.Command.DisplayIndex,
+                        Folder = last.Command.Folder,
+                        Position = last.Command.Position,
+                        Text = last.Command.Text
+                    };
+                    var stepSw = Stopwatch.StartNew();
+                    var rep = await _dispatcher.DispatchAsync(replayCmd, cancellationToken).ConfigureAwait(false);
+                    execMs += stepSw.ElapsedMilliseconds;
+                    _memory.RecordSessionAction(goal, replayCmd, rep.Ok, rep.Message, last.App, last.TabUrl);
+                    return new LocalGoalResult(rep.Ok, rep.Ok, false, null, "L0_session_repeat",
+                        rep.Message, [$"repeat({replayCmd.Command})"],
+                        totalSw.ElapsedMilliseconds, 0, 0, execMs, 0);
+                }
+            }
+
             // Browser-only goals go straight to Luna / EXPaiBr in <1ms.
             if (LocalIntentRouter.LooksBrowserOnly(goal))
                 return await EscalateAsync(goal, "browser_task", "luna", completed, totalSw, embedMs, llmMs, execMs, recoveries, cancellationToken)
@@ -90,6 +154,7 @@ internal sealed class LocalGoalExecutor
                     var reply = await _dispatcher.DispatchAsync(cmd, cancellationToken).ConfigureAwait(false);
                     execMs += stepSw.ElapsedMilliseconds;
                     _worldState.RecordAction(cmd.App ?? cmd.Command ?? string.Empty, cmd.Command ?? string.Empty, cmd.Target ?? cmd.App ?? string.Empty, reply.Ok, reply.Message);
+                    _memory.RecordSessionAction(goal, cmd, reply.Ok, reply.Message, cmd.App ?? string.Empty, awareness.Browser?.PageUrl ?? string.Empty);
 
                     if (!reply.Ok && cmd.Command == "type_text" && !string.IsNullOrWhiteSpace(cmd.App))
                     {
@@ -123,6 +188,8 @@ internal sealed class LocalGoalExecutor
 
                 _worldState.RefreshWindowSnapshot();
                 _worldState.SaveToDisk();
+                if (steps.Count > 1)
+                    _memory.RecordStrategy(goal, steps);
                 return new LocalGoalResult(
                     true, true, false, null, route.Tier, lastMessage, completed,
                     totalSw.ElapsedMilliseconds, embedMs, llmMs, execMs, recoveries);

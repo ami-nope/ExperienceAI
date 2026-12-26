@@ -148,10 +148,13 @@ type browserWorldState struct {
 	TabID            int                   `json:"tab_id,omitempty"`
 	WindowID         int                   `json:"window_id,omitempty"`
 	FrameID          int                   `json:"frame_id"`
-	DocumentID       string                `json:"document_id,omitempty"`
-	Generation       int                   `json:"generation,omitempty"`
-	ObservationID    string                `json:"observation_id,omitempty"`
-	URL              string                `json:"url,omitempty"`
+	DocumentID           string                `json:"document_id,omitempty"`
+	Generation           int                   `json:"generation,omitempty"`
+	ObservationID        string                `json:"observation_id,omitempty"`
+	ObservationVersion   int                   `json:"observation_version,omitempty"`
+	SemanticStateVersion string                `json:"semantic_state_version,omitempty"`
+	NavigationGeneration int                   `json:"navigation_generation,omitempty"`
+	URL                  string                `json:"url,omitempty"`
 	Title            string                `json:"title,omitempty"`
 	ReadyState           string                `json:"ready_state,omitempty"`
 	Loading              bool                  `json:"loading"`
@@ -282,6 +285,26 @@ func (w *browserWorldState) UpdateFromReply(op string, data browserReplyData, no
 	}
 	if data.ObservationID != "" {
 		w.ObservationID = data.ObservationID
+	}
+	if data.ObservationVersion > 0 {
+		w.ObservationVersion = data.ObservationVersion
+	}
+	if data.SemanticStateVersion != "" {
+		w.SemanticStateVersion = data.SemanticStateVersion
+	}
+	if data.NavigationGeneration > 0 {
+		w.NavigationGeneration = data.NavigationGeneration
+	}
+	if data.World != nil {
+		if data.World.ObservationVersion > 0 {
+			w.ObservationVersion = data.World.ObservationVersion
+		}
+		if data.World.SemanticStateVersion != "" {
+			w.SemanticStateVersion = data.World.SemanticStateVersion
+		}
+		if data.World.NavigationGeneration > 0 {
+			w.NavigationGeneration = data.World.NavigationGeneration
+		}
 	}
 	if data.PageURL != "" {
 		w.URL = data.PageURL
