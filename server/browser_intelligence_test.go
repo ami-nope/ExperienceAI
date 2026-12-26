@@ -194,10 +194,16 @@ func TestAdaptiveReasoningAndTerraEscalationPreservesState(t *testing.T) {
 	if tier1 != 2 || eff1 != "low" {
 		t.Fatalf("expected turn 1 tier=2 effort=low, got tier=%d effort=%s", tier1, eff1)
 	}
+	tier2Nav, _, eff2Nav, _ := selectBrowserReasoningAndProvider(2, w, taskClassification{}, cfg)
+	if tier2Nav != 2 || eff2Nav != "low" {
+		t.Fatalf("expected routine research navigation turn 2 effort=low, got tier=%d effort=%s", tier2Nav, eff2Nav)
+	}
+	w.Research = &researchTaskMemory{InvestigatedCount: 2}
 	tier2, _, eff2, _ := selectBrowserReasoningAndProvider(2, w, taskClassification{}, cfg)
 	if tier2 != 2 || eff2 != "medium" {
-		t.Fatalf("expected research turn 2 effort=medium, got tier=%d effort=%s", tier2, eff2)
+		t.Fatalf("expected research synthesis turn 2 effort=medium, got tier=%d effort=%s", tier2, eff2)
 	}
+	w.Research = nil
 	w.Memory.ConsecutiveNoProgress = 2
 	tier3, prov3, eff3, reason3 := selectBrowserReasoningAndProvider(3, w, taskClassification{}, cfg)
 	if tier3 != 3 || prov3 != "terra" || eff3 != "medium" || reason3 == "" {

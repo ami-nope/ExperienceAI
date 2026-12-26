@@ -472,12 +472,10 @@ func TestUnifiedBrowserAgentProactivelyCapturesAndInspectsFrame(t *testing.T) {
 		raw := string(buf[:n])
 		idx := reqCount.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		if strings.Contains(raw, "input_image") {
-			_, _ = w.Write([]byte(`{"id":"vis1","output":[{"type":"message","content":[{"type":"output_text","text":"Visible poster card Dune: Part Two is centered in the grid."}]}],"usage":{"input_tokens":80,"output_tokens":20,"total_tokens":100}}`))
-			return
-		}
-		if strings.Contains(raw, "Dune: Part Two") && strings.Contains(raw, "Visual observation") {
+		if strings.Contains(raw, "input_image") && strings.Contains(raw, "Live tab screenshot attached") {
 			sawVisualHintInPlanner.Store(true)
+			_, _ = w.Write([]byte(`{"id":"pl1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"finish\":{\"result\":\"Found Dune: Part Two\",\"evidence\":\"Poster card Dune: Part Two visible\",\"verified\":true}}"}]}],"usage":{"input_tokens":80,"output_tokens":20,"total_tokens":100}}`))
+			return
 		}
 		if idx <= 3 {
 			_, _ = w.Write([]byte(`{"id":"pl1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"finish\":{\"result\":\"Found Dune: Part Two\",\"evidence\":\"Poster card Dune: Part Two visible\",\"verified\":true}}"}]}],"usage":{"input_tokens":60,"output_tokens":20,"total_tokens":80}}`))
@@ -521,7 +519,10 @@ func TestUnifiedBrowserAgentProactivelyCapturesAndInspectsFrame(t *testing.T) {
 		t.Fatalf("expected proactive capture_tab on sparse DOM page")
 	}
 	if !sawVisualHintInPlanner.Load() {
-		t.Fatalf("expected visual inspection hint passed into planner prompt")
+		t.Fatalf("expected screenshot attached directly into planner prompt")
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("expected 1 merged multimodal planner call, got %d", reqCount.Load())
 	}
 }
 
@@ -634,15 +635,7 @@ func TestProactiveVisualWatchCappedAcrossChangingDialogs(t *testing.T) {
 	var obsCount atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		raw, _ := json.Marshal(body)
 		w.Header().Set("Content-Type", "application/json")
-		// Visual inspection request (has input_image)
-		if strings.Contains(string(raw), "input_image") {
-			_, _ = w.Write([]byte(`{"id":"vis-cap","output":[{"type":"message","content":[{"type":"output_text","text":"dialog visible"}]}],"usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60}}`))
-			return
-		}
 		n := plannerTurn.Add(1)
 		if n <= 5 {
 			// Scroll each turn so the mock page keeps reporting a new dialog StateHash.
@@ -927,5 +920,93 @@ func TestBrowserAgentReconcilesPlaybackAfterActionOutcomeUnknown(t *testing.T) {
 	}
 	if checkCalls.Load() == 0 {
 		t.Fatalf("expected check_playback during reconcile_after_unknown")
+	}
+}
+
+func TestPlanBrowserTurnMergesFrameIntoSingleCall(t *testing.T) {
+	var requestCount atomic.Int32
+	var sawImage atomic.Bool
+	var sawDetail atomic.Value
+	plannerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+			raw := string(mustMarshal(body))
+			if strings.Contains(raw, "input_image") && strings.Contains(raw, "data:image/jpeg;base64,ZmFrZQ==") {
+				sawImage.Store(true)
+			}
+			if strings.Contains(raw, `"detail":"low"`) {
+				sawDetail.Store("low")
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"resp-1",
+			"status":"completed",
+			"output":[{"type":"function_call","call_id":"c1","name":"browser_next_action","arguments":"{\"kind\":\"finish\",\"result\":\"done\",\"evidence\":\"visible\"}"}],
+			"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}
+		}`))
+	}))
+	defer plannerSrv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = plannerSrv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	world := newBrowserWorldState(testDeviceID, "t-merge", "Find the close button")
+	world.HasUsableObservation = true
+	world.URL = "https://example.com/"
+	world.Title = "Example"
+	world.Dialogs = 1
+	world.StateHash = "hash-1"
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "merge-key", "Find the close button", time.Now())
+	budget := visualTokenBudget{maxInputTokens: 20000, maxTotalTokens: 50000, maxRequests: 5}
+	var usage tokenUsage
+	frame := &browserFrameData{CaptureID: "cap-1", Width: 1280, Height: 720, Image: "ZmFrZQ=="}
+
+	plan, prov, _, err := b.planBrowserTurnWithStats(context.Background(), task, world, &budget, &usage, 1, "", "", frame)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if prov != "luna" || plan.Finish == nil {
+		t.Fatalf("unexpected plan: prov=%s plan=%+v", prov, plan)
+	}
+	if requestCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 AI request with merged frame, got %d", requestCount.Load())
+	}
+	if !sawImage.Load() {
+		t.Fatalf("expected input_image data URL in planner request")
+	}
+	if d, _ := sawDetail.Load().(string); d != "low" {
+		t.Fatalf("expected detail=low for modal/sparse controls, got %q", d)
+	}
+}
+
+func TestSelectBrowserReasoningEffortStaysLowUntilNeeded(t *testing.T) {
+	cfg := defaultVisualAIConfig()
+	world := newBrowserWorldState(testDeviceID, "t-eff", "compare top 3 keyboards")
+	world.Memory.RequiredDeliverables = []string{"prices", "ratings"}
+	world.Research = &researchTaskMemory{}
+
+	_, _, effort, _ := selectBrowserReasoningAndProvider(2, world, taskClassification{}, cfg)
+	if effort != "low" {
+		t.Fatalf("expected low effort during active research navigation on turn 2, got %q", effort)
+	}
+
+	world.Research.InvestigatedCount = 2
+	_, _, effort, _ = selectBrowserReasoningAndProvider(3, world, taskClassification{}, cfg)
+	if effort != "medium" {
+		t.Fatalf("expected medium effort once >=2 items investigated, got %q", effort)
+	}
+
+	world.Research.InvestigatedCount = 0
+	world.Memory.ConsecutiveNoProgress = 2
+	_, _, effort, _ = selectBrowserReasoningAndProvider(4, world, taskClassification{}, cfg)
+	if effort != "medium" {
+		t.Fatalf("expected medium effort on stall (ConsecutiveNoProgress>=2), got %q", effort)
 	}
 }

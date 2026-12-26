@@ -374,7 +374,7 @@ func selectBrowserReasoningAndProvider(turn int, world *browserWorldState, c tas
 		strings.Contains(strings.ToLower(world.Memory.Objective), "compare") ||
 		strings.Contains(strings.ToLower(world.Memory.Objective), "popular") ||
 		strings.Contains(strings.ToLower(world.Memory.Objective), "research")
-	if isResearch && turn >= 2 {
+	if isResearch && world.Research != nil && world.Research.InvestigatedCount >= 2 {
 		effort = "medium"
 		reason = "research_synthesis"
 	}

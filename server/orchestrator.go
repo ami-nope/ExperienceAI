@@ -732,11 +732,15 @@ func (b *bridge) runTerraVisualLoop(
 		instructions += " Prefer browser_dom_action, calculator_action, activate_accessible_sequence, and activate_accessible_control with observation_id+element_id before pixel coordinates. Do not repeat completed or failed actions."
 	}
 	checkpointJSON, _ := json.Marshal(compactCheckpoint(checkpoint))
+	objectivePrompt := "Objective: " + status.Objective + "\nCheckpoint: " + string(checkpointJSON)
+	if localCtx := task.getLocalContext(); localCtx != "" {
+		objectivePrompt += "\nLocal desktop context: " + localCtx
+	}
 	input := []any{map[string]any{
 		"role": "user",
 		"content": []any{map[string]any{
 			"type": "input_text",
-			"text": "Objective: " + status.Objective + "\nCheckpoint: " + string(checkpointJSON),
+			"text": objectivePrompt,
 		}},
 	}}
 
@@ -979,7 +983,11 @@ func (b *bridge) runTerraVisualLoop(
 			if item, ok := input[len(input)-1].(map[string]any); ok && item["role"] == "user" && terraItemHasImage(item) {
 				current, _ := json.Marshal(compactCheckpoint(checkpoint))
 				task.metrics(func(m *hybridMetrics) { m.Removed += len(input) - 2 })
-				input = []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Objective: " + status.Objective + "\nCheckpoint: " + string(current)}}}, input[len(input)-1]}
+				resetPrompt := "Objective: " + status.Objective + "\nCheckpoint: " + string(current)
+				if localCtx := task.getLocalContext(); localCtx != "" {
+					resetPrompt += "\nLocal desktop context: " + localCtx
+				}
+				input = []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": resetPrompt}}}, input[len(input)-1]}
 			}
 		}
 		if providerName == "luna" && latestScreenshot != nil && checkpoint.ExecutionMode == "visual_only" {

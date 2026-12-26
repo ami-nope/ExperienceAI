@@ -171,8 +171,8 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 	if req.Escalation != nil || len(classified.CompoundSteps) >= 2 || classified.Kind == taskKindComplexBrowser || classified.Kind == taskKindVisualAutopilot {
 		callerID := callerFingerprint(b.token)
 		key := "app-" + fingerprintChatRequest(reqID+"|"+message, session.deviceID, "in-app")
-		taskMessage := message
-		if req.Escalation != nil {
+		localContext := ""
+		if req.Escalation != nil && classified.Kind != taskKindComplexBrowser {
 			var parts []string
 			if len(req.Escalation.CompletedSteps) > 0 {
 				parts = append(parts, "Completed locally: "+strings.Join(req.Escalation.CompletedSteps, "; "))
@@ -184,16 +184,16 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 				parts = append(parts, truncateUTF8(req.Escalation.WorldSummary, 500))
 			}
 			if len(parts) > 0 {
-				taskMessage = message + "\n[Local handoff: " + strings.Join(parts, " | ") + "]"
-				if len(taskMessage) > maxVisualObjectiveBytes {
-					taskMessage = truncateUTF8(taskMessage, maxVisualObjectiveBytes)
-				}
+				localContext = strings.Join(parts, " | ")
 			}
 		}
-		task, created, err := b.visualTasks.create(callerID, session.deviceID, key, taskMessage, time.Now())
+		task, created, err := b.visualTasks.create(callerID, session.deviceID, key, message, time.Now())
 		if err != nil {
 			reply(appTaskReply{OK: false, Error: "unable to reserve task: " + err.Error()})
 			return
+		}
+		if localContext != "" {
+			task.setLocalContext(localContext)
 		}
 		taskID := task.snapshot().TaskID
 		if classified.Kind == taskKindComplexBrowser {

@@ -306,3 +306,41 @@ func TestAppTaskWebSocketNativeAndBrowserUpdates(t *testing.T) {
 		t.Fatalf("unexpected app_task_update: %#v", upd)
 	}
 }
+
+func TestLocalHandoffContextDoesNotHijackTargetSite(t *testing.T) {
+	handoff := "\n[Local handoff: Foreground: ExperienceAI | OpenWindows: chrome(\"ChatGPT\")]"
+	cases := []struct {
+		prompt   string
+		wantSite string
+	}{
+		{"On Netflix, search for Breaking Bad, open it, and start playing it.", "https://www.netflix.com/"},
+		{"Open GitHub, search for browser automation repositories in Go, open the top result, and tell me its star count and what it does.", "https://github.com/"},
+		{"Go to Amazon, search for wireless mechanical keyboards under 5000 rupees, and tell me the top 3 options with their prices and ratings.", "https://www.amazon.in/"},
+	}
+	for _, tc := range cases {
+		for _, p := range []string{tc.prompt, tc.prompt + handoff} {
+			c := classifyTask(p, defaultVisualAIConfig())
+			if c.Kind != taskKindComplexBrowser {
+				t.Fatalf("%q: got kind %q, want %q", p, c.Kind, taskKindComplexBrowser)
+			}
+			if c.TargetSite != tc.wantSite {
+				t.Fatalf("%q: got target site %q, want %q", p, c.TargetSite, tc.wantSite)
+			}
+		}
+	}
+
+	// matchSiteInText must prefer the earliest site mention, not alphabetical length tie-break.
+	if s, ok := matchSiteInText("check github before chatgpt"); !ok || s.URL != "https://github.com/" {
+		t.Fatalf("expected github before chatgpt, got ok=%t site=%#v", ok, s)
+	}
+	if s, ok := matchSiteInText("check netflix then chatgpt"); !ok || s.URL != "https://www.netflix.com/" {
+		t.Fatalf("expected netflix before chatgpt, got ok=%t site=%#v", ok, s)
+	}
+
+	// Desktop task with ChatGPT in OpenWindows handoff must never classify as chatgpt.com.
+	desktop := "Check my PC's CPU, RAM, and free disk space, then open Notepad and write a quick system health report" + handoff
+	dc := classifyTask(desktop, defaultVisualAIConfig())
+	if dc.TargetSite == "https://chatgpt.com/" {
+		t.Fatalf("desktop task hijacked to chatgpt.com: %+v", dc)
+	}
+}

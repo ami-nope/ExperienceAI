@@ -116,6 +116,7 @@ export async function dispatchNavigationSafe(
  let navStarted=false
  let navCommitted=false
  let navCompleted=false
+ let domLoadedAt=0
  let spaNavigated=false
  let tabComplete=false
  let navError=''
@@ -141,6 +142,7 @@ export async function dispatchNavigationSafe(
  }
  const onDOMLoaded=(d:{tabId:number,frameId:number,url:string,documentId?:string})=>{
   if(d.tabId!==tab||d.frameId!==0)return
+  if(!domLoadedAt)domLoadedAt=Date.now()
   if(d.documentId)latestDocId=d.documentId
   if(d.url)latestUrl=d.url
   wake()
@@ -210,10 +212,14 @@ export async function dispatchNavigationSafe(
    if(tabState.status==='complete'&&(navCompleted||(navCommitted&&tabComplete)||(urlChanged||docChanged))){
     return
    }
+   if(domLoadedAt>0&&(urlChanged||docChanged||navCommitted)&&Date.now()-domLoadedAt>=60){
+    return
+   }
    const remain=deadline-Date.now()
    if(remain<=0)break
+   const waitSlice=domLoadedAt>0?Math.max(10,60-(Date.now()-domLoadedAt)):40
    await new Promise<void>((resolve)=>{
-    const timer=setTimeout(()=>{settleResolve=undefined;resolve()},Math.min(remain,navStarted?300:250))
+    const timer=setTimeout(()=>{settleResolve=undefined;resolve()},Math.min(remain,waitSlice))
     const onAbort=()=>{clearTimeout(timer);settleResolve=undefined;resolve()}
     settleResolve=()=>{clearTimeout(timer);signal.removeEventListener('abort',onAbort);resolve()}
     signal.addEventListener('abort',onAbort,{once:true})
@@ -363,10 +369,10 @@ export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unk
    }
   }
   const domLoaded=(d:{tabId:number,frameId:number,url:string})=>{
-   // Once DOMContentLoaded matches the destination, give onCompleted a brief 350ms grace
+   // Once DOMContentLoaded matches the destination, give onCompleted a brief 60ms grace
    // so slow third-party scripts/subresources do not starve navigation into a 15s timeout.
    if(d.tabId===tab&&!d.frameId&&!failIfNonWeb(d.url)&&matches(d.url)&&!domLoadedTimer){
-    domLoadedTimer=setTimeout(()=>finish(),350)
+    domLoadedTimer=setTimeout(()=>finish(),60)
    }
   }
   const done=(d:{tabId:number,frameId:number,url:string})=>{
@@ -386,16 +392,28 @@ export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unk
 }
 
 let at=0
+const MAX_FRAME_WIDTH=1280
+const MAX_FRAME_HEIGHT=720
+
+function bytesToBase64(bytes:Uint8Array):string{
+ let bin=''
+ const chunk=0x8000
+ for(let i=0;i<bytes.length;i+=chunk){
+  bin+=String.fromCharCode(...bytes.subarray(i,i+chunk))
+ }
+ return btoa(bin)
+}
+
 export async function frame(p:Settings,signal:AbortSignal,allowAutopilot=false){
  const tab=p.tab
  let t=await check(p,tab)
  if(!allowAutopilot&&p.capture==='Off')throw Error('Enable capture and retry.')
- if(Date.now()-at<300)throw Error('Capture cooldown active. Retry briefly.')
+ if(Date.now()-at<100)throw Error('Capture cooldown active. Retry briefly.')
  if(!t.active&&allowAutopilot){
   try{
    const activated=await chrome.tabs.update(tab,{active:true})
    if(activated?.windowId!=null)await chrome.windows.update(activated.windowId,{focused:true})
-   await new Promise(r=>setTimeout(r,80))
+   await new Promise(r=>setTimeout(r,50))
    t=await check(p,tab)
   }catch{}
  }
@@ -409,7 +427,7 @@ export async function frame(p:Settings,signal:AbortSignal,allowAutopilot=false){
  await safe();at=Date.now()
  let url:string
  try{
-  url=await chrome.tabs.captureVisibleTab(t.windowId,{format:'jpeg',quality:65})
+  url=await chrome.tabs.captureVisibleTab(t.windowId,{format:'jpeg',quality:50})
  }catch(capErr){
   const msg=String((capErr as Error)?.message??capErr)
   if(/activeTab|<all_urls>|permission/i.test(msg)){
@@ -417,12 +435,42 @@ export async function frame(p:Settings,signal:AbortSignal,allowAutopilot=false){
   }
   throw capErr
  }
- await safe()
- const blob=await (await fetch(url)).blob(),bitmap=await createImageBitmap(blob)
- const width=bitmap.width,height=bitmap.height;bitmap.close()
- const hash=await digest(url)
+ const after=await chrome.tabs.get(tab)
  signal.throwIfAborted()
- return {captureID:crypto.randomUUID(),width,height,hash,image:url.split(',')[1]}
+ if(!after.active||after.url!==t.url||!allowed(p,tab,after.url||''))throw Error('Capture blocked on password or payment page')
+
+ const rawBase64=url.split(',')[1]||''
+ let width=t.width||0
+ let height=t.height||0
+ let image=rawBase64
+ if(typeof createImageBitmap==='function'){
+  const blob=await (await fetch(url)).blob()
+  const bitmap=await createImageBitmap(blob)
+  try{
+   const scale=Math.min(1,MAX_FRAME_WIDTH/bitmap.width,MAX_FRAME_HEIGHT/bitmap.height)
+   width=Math.max(1,Math.round(bitmap.width*scale))
+   height=Math.max(1,Math.round(bitmap.height*scale))
+   if(scale<1&&typeof OffscreenCanvas!=='undefined'){
+    const canvas=new OffscreenCanvas(width,height)
+    const ctx=canvas.getContext('2d')
+    if(ctx){
+     ctx.drawImage(bitmap,0,0,width,height)
+     const resized=await canvas.convertToBlob({type:'image/jpeg',quality:0.48})
+     image=bytesToBase64(new Uint8Array(await resized.arrayBuffer()))
+    }
+   }else{
+    width=bitmap.width
+    height=bitmap.height
+   }
+  }finally{
+   bitmap.close()
+  }
+ }
+ const mid=Math.floor(image.length/2)
+ const sample=`${width}x${height}:${image.length}:${image.slice(0,2048)}:${image.slice(mid,mid+2048)}:${image.slice(-2048)}`
+ const hash=await digest(sample)
+ signal.throwIfAborted()
+ return {captureID:crypto.randomUUID(),width,height,hash,image}
 }
 
 export async function digest(v:string){

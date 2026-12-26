@@ -1135,7 +1135,7 @@ function wait(check:()=>boolean,signal:AbortSignal,timeoutMs=10000,errorCode:imp
   const tick=()=>{if(done||scheduled)return;scheduled=true;queueMicrotask(evaluate)}
   const events=['DOMContentLoaded','load','popstate','hashchange','transitionend','scroll','toggle','playing','pause','timeupdate','exp-route']
   const timer=setTimeout(()=>finish(new BrowserActionError(errorCode,errorMessage)),timeoutMs)
-  const poller=setInterval(tick,Math.max(40,Math.min(pollMs,250)))
+  const poller=setInterval(tick,Math.max(20,Math.min(pollMs,250)))
   const observer=new MutationObserver(tick)
   observer.observe(document.documentElement,{attributes:true,childList:true,characterData:true,subtree:true})
   for(const t of events)window.addEventListener(t,tick,true)
@@ -1188,7 +1188,7 @@ async function run(m:any,signal:AbortSignal){
   const beforeDlg=queryAllDeep('dialog:modal,[aria-modal="true"],[role=dialog]',20).filter(visible).length
   const targetStr=(a.target||'').toLowerCase()
   if(a.condition==='settled'){
-   await wait(()=>!!document.body&&(performance.now()-lastMutationAt>=120),signal,wMs,'page_loading','Page did not settle before timeout.')
+   await wait(()=>!!document.body&&(performance.now()-lastMutationAt>=60),signal,wMs,'page_loading','Page did not settle before timeout.')
   }else if(a.condition==='url_changed'){
    await wait(()=>location.href!==beforeUrl,signal,wMs,'page_loading','URL did not change before timeout.')
   }else if(a.condition==='text_appears'){
@@ -1727,7 +1727,16 @@ async function run(m:any,signal:AbortSignal){
    if(!text)throw new BrowserActionError('dom_element_not_found','No matching visible content')
   }else{
    const q=({article:document.querySelector('article')?'article':'main,[role=main],#dp,#centerCol,body',paragraphs:'p',tables:'th,td'} as Record<string,string>)[a.op]
-   text=q?read(q,2600,a.op==='article'):a.op==='links'?queryAllDeep<HTMLAnchorElement>('a[href]',200).filter(l=>visible(l)&&cleanUrl(l.href)).slice(0,25).map(l=>clean(l.textContent||'')+' '+cleanUrl(l.href)).join('\n'):''
+   const readLinks=()=>{
+    const mainRoot=document.querySelector('main,[role=main],#search,.s-main-slot,article,[role=article]')
+    const extract=(root:ParentNode)=>Array.from(root.querySelectorAll<HTMLAnchorElement>('a[href]')).filter(l=>visible(l)&&cleanUrl(l.href)).slice(0,35).map(l=>clean(l.textContent||'')+' '+cleanUrl(l.href)).join('\n')
+    if(mainRoot){
+     const scoped=extract(mainRoot)
+     if(scoped)return scoped
+    }
+    return queryAllDeep<HTMLAnchorElement>('a[href]',200).filter(l=>visible(l)&&cleanUrl(l.href)).slice(0,35).map(l=>clean(l.textContent||'')+' '+cleanUrl(l.href)).join('\n')
+   }
+   text=q?read(q,2600,a.op==='article'):a.op==='links'?readLinks():''
    if((q||a.op==='links')&&!text)throw new BrowserActionError('dom_element_not_found','No matching visible content')
   }
   const loadInfo=inspectLoading()

@@ -88,6 +88,7 @@ Rules:
 - If OPEN MODAL blocks an action, close/dismiss it (click Close/Dismiss, press Escape, or navigate to the site home) unless it asks for login/CAPTCHA/payment (use ask_user).
 - After selecting a profile, ignore corner profile menus and pick the requested main content.
 - Use set_playback_rate (0.25-4) when asked for playback speed (e.g. 2x).
+- Act decisively in minimal turns: once a matching control/link or answer is visible in Controls, Records, or an attached screenshot, act or finish immediately — never re-read unchanged content or navigate to the current URL.
 - Never invent missing facts; report "not listed on observed page".`
 }
 
@@ -380,8 +381,20 @@ func (b *bridge) planBrowserTurn(
 	prevSentHash string,
 	visualHint string,
 ) (browserAgentPlan, string, error) {
-	plan, prov, _, err := b.planBrowserTurnWithStats(ctx, task, world, budget, totalUsage, 1, prevSentHash, visualHint)
+	plan, prov, _, err := b.planBrowserTurnWithStats(ctx, task, world, budget, totalUsage, 1, prevSentHash, visualHint, nil)
 	return plan, prov, err
+}
+
+func sameNormalizedURL(a, b string) bool {
+	na := strings.TrimRight(strings.TrimSpace(a), "/")
+	nb := strings.TrimRight(strings.TrimSpace(b), "/")
+	if i := strings.IndexByte(na, '#'); i >= 0 {
+		na = strings.TrimRight(na[:i], "/")
+	}
+	if i := strings.IndexByte(nb, '#'); i >= 0 {
+		nb = strings.TrimRight(nb[:i], "/")
+	}
+	return na != "" && nb != "" && strings.EqualFold(na, nb)
 }
 
 func (b *bridge) planBrowserTurnWithStats(
@@ -393,6 +406,7 @@ func (b *bridge) planBrowserTurnWithStats(
 	turn int,
 	prevSentHash string,
 	visualHint string,
+	frame *browserFrameData,
 ) (browserAgentPlan, string, contextPromptStats, error) {
 	if !world.HasUsableObservation {
 		return browserAgentPlan{}, "", contextPromptStats{}, &browserPlannerError{
@@ -423,8 +437,21 @@ func (b *bridge) planBrowserTurnWithStats(
 		primaryToolSchema = respTools
 	}
 	userText, ctxStats := buildTaskAwareBrowserPrompt(world, turn, phaseBudget, primaryToolSchema)
+	if world.ActiveFocus != "" {
+		userText += "\nActive context: Focus=" + sanitizeUntrustedBrowserText(world.ActiveFocus, 80) + "\n"
+	}
 	if visualHint != "" {
 		userText += "\nVisual observation (untrusted): " + sanitizeUntrustedBrowserText(visualHint, 350) + "\n"
+	}
+	hasFrame := frame != nil && frame.Image != ""
+	imgDetail := "auto"
+	imgTokenEstimate := 700
+	if hasFrame {
+		if world.Dialogs > 0 || len(world.Controls) < 8 {
+			imgDetail = "low"
+			imgTokenEstimate = 350
+		}
+		userText += "\nLive tab screenshot attached (untrusted). Use it directly with Controls/Records to pick the exact next action.\n"
 	}
 	lastStats := ctxStats
 
@@ -440,6 +467,9 @@ func (b *bridge) planBrowserTurnWithStats(
 			estimate = estimateSerializedPlannerTokens(systemPrompt, userText, respTools)
 		} else {
 			estimate = estimateSerializedPlannerTokens(systemPrompt, userText, gemTools)
+		}
+		if hasFrame {
+			estimate += imgTokenEstimate
 		}
 		ctxStats.EstimatedInputTokens = estimate
 		lastStats = ctxStats
@@ -474,7 +504,15 @@ func (b *bridge) planBrowserTurnWithStats(
 			if err := budget.reserve(estimate, outLimit); err != nil {
 				return browserAgentPlan{}, "luna", lastStats, &browserPlannerError{Kind: "budget_exhausted", Provider: "luna", Detail: err.Error()}
 			}
-			input := []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": userText}}}}
+			userContentParts := []any{map[string]any{"type": "input_text", "text": userText}}
+			if hasFrame {
+				userContentParts = append(userContentParts, map[string]any{
+					"type":      "input_image",
+					"image_url": "data:image/jpeg;base64," + frame.Image,
+					"detail":    imgDetail,
+				})
+			}
+			input := []any{map[string]any{"role": "user", "content": userContentParts}}
 			provLabel := "luna"
 			if world.Memory.EscalatedToTerra && activeModel == cfg.escalationModel {
 				provLabel = "terra"
@@ -597,8 +635,15 @@ func (b *bridge) planBrowserTurnWithStats(
 		}
 		task.setProvider("gemini", time.Now())
 		started := time.Now()
+		userContent := textContent("user", userText)
+		if hasFrame {
+			imgPart, _ := json.Marshal(map[string]any{
+				"inlineData": map[string]string{"mimeType": "image/jpeg", "data": frame.Image},
+			})
+			userContent.Parts = append(userContent.Parts, imgPart)
+		}
 		res, model, httpStatus, err := b.ai.generateFunctionCall(
-			ctx, b.ai.model, []geminiContent{textContent("user", userText)}, systemPrompt, outLimit, 0,
+			ctx, b.ai.model, []geminiContent{userContent}, systemPrompt, outLimit, 0,
 			gemTools, "browser_next_action",
 		)
 		latencyMS := time.Since(started).Milliseconds()
@@ -1693,6 +1738,10 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	prevSentHash := ""
 	lastPreDecisionPlaybackHash := ""
 	decisionStates := map[string]bool{}
+	var pendingFrame *browserFrameData
+	consecutiveDecisionFails := 0
+	lastDecisionURL := ""
+	lastReadStateByOp := map[string]string{}
 	currentApproachNote := "initial semantic exploration"
 
 	tryVerifyPlaybackAndFinish := func(routeReason string) bool {
@@ -2082,8 +2131,13 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 
 		// General any-website Decisions-first fast action selector (saves heavy Responses tokens!).
 		// Runs when Decisions is enabled, no research synthesis/typing is forced, and clickable controls exist.
+		if world.URL != lastDecisionURL {
+			consecutiveDecisionFails = 0
+			lastDecisionURL = world.URL
+		}
 		needsFreeFormPlanner := world.Research != nil && (world.Research.Intent.IsComparison || world.Research.Intent.IsResearch)
-		if !needsFreeFormPlanner && !negativeAction.MatchString(objective) && !restrictedMediaAction.MatchString(objective) && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled() && len(world.Controls) >= 2 && world.Memory.ConsecutiveNoProgress == 0 {
+		skipDecisions := pendingFrame != nil || consecutiveDecisionFails >= 2 || (len(cp.FailedActions) > 0 && world.Memory.ConsecutiveNoProgress > 0)
+		if !skipDecisions && !needsFreeFormPlanner && !negativeAction.MatchString(objective) && !restrictedMediaAction.MatchString(objective) && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled() && len(world.Controls) >= 2 && world.Memory.ConsecutiveNoProgress == 0 {
 			intent := parseTaskIntent(objective)
 			ranked := rankBrowserControlsWithFocus(world.Controls, intent, world.Memory.ExploredControls, world.Memory.VisitedURLs, defaultContextScoringWeights(), world.ProfileDone || world.ActiveProfile != "", world.ActiveFocus)
 			var decCands []browserElementData
@@ -2106,6 +2160,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			if len(decCands) >= 2 && !decisionStates[key] {
 				decisionStates[key] = true
 				if kind, picked, ok := tryDecisionsPick("choose next browser action", decCands, true); ok {
+					consecutiveDecisionFails = 0
 					if kind == "finish" {
 						if rej := validateBrowserFinish(c, objective, world, "verified by decisions", "completed"); rej == "" {
 							finishOK("Completed "+firstNonEmpty(world.Title, objective)+".", "decisions")
@@ -2158,13 +2213,15 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 						}
 						world.Memory.ConsecutiveNoProgress++
 					}
+				} else {
+					consecutiveDecisionFails++
 				}
 			}
 		}
 
 		// Proactive change-gated visual watching: actually LOOK at the browser tab via capture_tab
 		// when a dialog is open, DOM controls are sparse, progress stalled, or right after media/search recovery.
-		if !captureUnavailable && proactiveCaptures < 2 && totalCaptures < 3 && turn-lastCaptureTurn >= 2 && lastFrameHint == "" && b.visualAICfg.terraEnabled() && world.LastCapturedHash != world.StateHash &&
+		if !captureUnavailable && proactiveCaptures < 2 && totalCaptures < 3 && turn-lastCaptureTurn >= 2 && pendingFrame == nil && lastFrameHint == "" && b.visualAICfg.terraEnabled() && world.LastCapturedHash != world.StateHash &&
 			(world.Dialogs > 0 || len(world.Controls) < 4 || world.Memory.ConsecutiveNoProgress >= 1 || (turn == 1 && len(cp.FailedActions) > 0)) {
 			proactiveCaptures++
 			totalCaptures++
@@ -2176,21 +2233,15 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					captureUnavailable = true
 				}
 			} else if capData.Frame != nil && capData.Frame.Image != "" && (capData.Changed == nil || *capData.Changed) {
-				inferenceRequests++
-				vStarted := time.Now()
-				hint, vProv, vErr := b.inspectBrowserFrame(agentCtx, task, objective, world, &budget, &totalUsage, capData.Frame)
-				aiLatencyMS += time.Since(vStarted).Milliseconds()
-				if vErr == nil && hint != "" {
-					lastFrameHint = hint
-					providerUsed = vProv
-					world.Memory.addFact("Visual: " + truncateUTF8(hint, 160))
-				}
+				pendingFrame = capData.Frame
 			}
 		}
 
+		frameToSend := pendingFrame
+		pendingFrame = nil
 		inferenceRequests++
 		planStarted := time.Now()
-		planTurn, usedProv, turnStats, planErr := b.planBrowserTurnWithStats(agentCtx, task, world, &budget, &totalUsage, turn, prevSentHash, lastFrameHint)
+		planTurn, usedProv, turnStats, planErr := b.planBrowserTurnWithStats(agentCtx, task, world, &budget, &totalUsage, turn, prevSentHash, lastFrameHint, frameToSend)
 		aiLatencyMS += time.Since(planStarted).Milliseconds()
 		if turnStats.RawObservationBytes > 0 {
 			lastCtxStats = turnStats
@@ -2297,10 +2348,25 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				break
 			}
 
-			// Duplicate observe/find_controls prevention: skip redundant browser calls on unchanged pages
+			// Block no-op navigate to the URL already loaded in the active tab.
+			if cmd.Operation == "navigate" && sameNormalizedURL(cmd.URL, world.URL) {
+				world.Memory.ConsecutiveNoProgress++
+				world.Memory.recordAction(browserActionRecord{
+					Turn: turn, Approach: world.Memory.CurrentApproach, Operation: cmd.Operation, Target: cmd.URL,
+					OK: false, ErrorCode: "duplicate_action_prevented",
+					Summary:   "Already on this URL. Click a control, read content, or finish instead of re-navigating.",
+					StateHash: world.StateHash,
+				})
+				needReplan = true
+				break
+			}
+
+			// Duplicate observe/find_controls/read_content/read_links prevention: skip redundant browser calls on unchanged pages
 			// and escalate reasoning (or P2 scoped screenshot escalation) instead of looping until budget exhaustion.
-			if (cmd.Operation == "observe" || cmd.Operation == "find_controls" || cmd.Operation == "find_elements") &&
-				!mutatedSinceObserve && lastObservedStateHash != "" && lastObservedStateHash == world.StateHash {
+			isDuplicateRead := (cmd.Operation == "read_content" || cmd.Operation == "read_links") &&
+				!mutatedSinceObserve && world.StateHash != "" && lastReadStateByOp[cmd.Operation] == world.StateHash
+			if isDuplicateRead || ((cmd.Operation == "observe" || cmd.Operation == "find_controls" || cmd.Operation == "find_elements") &&
+				!mutatedSinceObserve && lastObservedStateHash != "" && lastObservedStateHash == world.StateHash) {
 				world.Memory.DuplicateObservationsPrevented++
 				world.Memory.ConsecutiveDuplicateObserves++
 				world.Memory.ConsecutiveNoProgress++
@@ -2321,15 +2387,8 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 							captureUnavailable = true
 						}
 					} else if capData.Frame != nil && capData.Frame.Image != "" && b.visualAICfg.terraEnabled() {
-						inferenceRequests++
-						vStarted := time.Now()
-						hint, vProv, vErr := b.inspectBrowserFrame(agentCtx, task, objective, world, &budget, &totalUsage, capData.Frame)
-						aiLatencyMS += time.Since(vStarted).Milliseconds()
-						if vErr == nil && hint != "" {
-							lastFrameHint = hint
-							providerUsed = vProv
-							world.Memory.EscalationReason = "screenshot_escalation_duplicate_observe"
-						}
+						pendingFrame = capData.Frame
+						world.Memory.EscalationReason = "screenshot_escalation_duplicate_observe"
 					}
 				}
 				if world.Memory.ConsecutiveDuplicateObserves >= 3 {
@@ -2542,14 +2601,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			// Handle scoped tab capture visual escalation (change-gated, NEVER desktop capture_screen).
 			if cmd.Operation == "capture_tab" && data.Frame != nil && data.Frame.Image != "" && b.visualAICfg.lunaEnabled && b.visualAICfg.terraEnabled() {
 				if data.Changed == nil || *data.Changed {
-					inferenceRequests++
-					vStarted := time.Now()
-					hint, vProv, vErr := b.inspectBrowserFrame(agentCtx, task, objective, world, &budget, &totalUsage, data.Frame)
-					aiLatencyMS += time.Since(vStarted).Milliseconds()
-					if vErr == nil && hint != "" {
-						lastFrameHint = hint
-						providerUsed = vProv
-					}
+					pendingFrame = data.Frame
 				} else {
 					lastFrameHint = "Screenshot unchanged since previous capture; rely on DOM state."
 				}
@@ -2573,6 +2625,9 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			cp.CompletedSteps = append(cp.CompletedSteps, browserStepKey(cmd))
 			if cmd.Operation == "observe" || cmd.Operation == "find_controls" || cmd.Operation == "find_elements" {
 				lastObservedStateHash = world.StateHash
+				mutatedSinceObserve = false
+			} else if cmd.Operation == "read_content" || cmd.Operation == "read_links" {
+				lastReadStateByOp[cmd.Operation] = world.StateHash
 				mutatedSinceObserve = false
 			} else if cmd.Operation != "extract_structured" && cmd.Operation != "read_tab" {
 				mutatedSinceObserve = true

@@ -509,8 +509,8 @@ public sealed class VisualDesktopController
     private sealed record AccessibleObservationState(string ObservationId, IntPtr WindowHandle, Dictionary<string, AccessibleElement> Elements, AccessibleElement[] Ordered);
 
     private const int MaxImageBytes = 512 * 1024;
-    private const int MaxImageWidth = 1600;
-    private const int MaxImageHeight = 900;
+    private const int MaxImageWidth = 1280;
+    private const int MaxImageHeight = 720;
     private const int MaxTextLength = 1000;
     private const int MaxAccessibleElements = 120;
     private const int MaxReadOnlyTextElements = 10;
@@ -2106,7 +2106,7 @@ public sealed class VisualDesktopController
         }
 
         var encodingTimer = Stopwatch.StartNew();
-        var jpeg = EncodeJpeg(encodeSource, annotate ? 72L : 60L);
+        var jpeg = EncodeJpeg(encodeSource, annotate ? 62L : 50L);
         Bitmap? reduced = null;
         var output = encodeSource;
         try

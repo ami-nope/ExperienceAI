@@ -201,6 +201,20 @@ type visualTask struct {
 	resumeCh       chan struct{}
 	expiresAt      time.Time
 	phaseSamples   map[string][]int64
+	localContext   string
+}
+
+func (t *visualTask) setLocalContext(ctx string) {
+	t.mu.Lock()
+	t.localContext = ctx
+	t.mu.Unlock()
+}
+
+func (t *visualTask) getLocalContext() string {
+	t.mu.RLock()
+	ctx := t.localContext
+	t.mu.RUnlock()
+	return ctx
 }
 
 type visualTaskManager struct {

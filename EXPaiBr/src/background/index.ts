@@ -375,7 +375,7 @@ async function execute(a:Step,signal:AbortSignal){
   await waitForUser('Capture the visible tab locally?',signal)
   await capture(signal);return
  }else if(a.op==='capture_tab'){
-  await focusTabWindow(tab)
+  if(!t.active)await focusTabWindow(tab)
   const f=await frame(p,signal,isAutopilot())
   await boundary(signal)
   const changed=f.hash!==lastFrame

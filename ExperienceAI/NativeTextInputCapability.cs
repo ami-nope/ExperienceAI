@@ -29,6 +29,8 @@ internal interface IFocusedInputBackend
     FocusedTargetSnapshot? CaptureFocusedTarget();
     bool TryFocusEditableChild(nint windowHandle);
     bool SetElementValue(FocusedTargetSnapshot target, string text);
+    Task<bool> TryPasteTextAsync(nint expectedHwnd, string text, CancellationToken cancellationToken) =>
+        Task.FromResult(false);
     bool SendUnicodeChunk(string chunk, CancellationToken cancellationToken);
     bool SendShortcut(IReadOnlyList<ushort> virtualKeys, CancellationToken cancellationToken);
 }
@@ -38,6 +40,10 @@ internal sealed class Win32FocusedInputBackend : IFocusedInputBackend
     private const uint InputKeyboard = 1;
     private const uint KeyEventFKeyUp = 0x0002;
     private const uint KeyEventFUnicode = 0x0004;
+    private const uint CfUnicodeText = 13;
+    private const uint GmemMoveable = 0x0002;
+    private const ushort VkLControl = 0xA2;
+    private const ushort VkV = 0x56;
 
     public bool IsInputDesktopAccessible() => DesktopWindows.IsInputDesktopAccessible();
 
@@ -148,31 +154,211 @@ internal sealed class Win32FocusedInputBackend : IFocusedInputBackend
         }
     }
 
-    public bool SendUnicodeChunk(string chunk, CancellationToken cancellationToken)
+    public async Task<bool> TryPasteTextAsync(nint expectedHwnd, string text, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var events = new List<Input>(chunk.Length * 2);
+        if (GetForegroundHandle() != expectedHwnd)
+            return false;
+
+        var clipText = text.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n");
+        if (!await TryOpenClipboardWithRetryAsync(cancellationToken).ConfigureAwait(false))
+            return false;
+
+        bool wasEmpty;
+        bool hadText;
+        string? previousText = null;
+        try
+        {
+            hadText = IsClipboardFormatAvailable(CfUnicodeText);
+            var formatCount = CountClipboardFormats();
+            wasEmpty = formatCount == 0;
+            if (!hadText && formatCount > 0)
+                return false;
+
+            if (hadText)
+                previousText = ReadClipboardUnicodeText();
+
+            if (!WriteClipboardUnicodeText(clipText))
+                return false;
+        }
+        finally
+        {
+            _ = CloseClipboard();
+        }
+
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (GetForegroundHandle() != expectedHwnd)
+                return false;
+
+            if (!SendPasteShortcut(cancellationToken))
+                return false;
+
+            await Task.Delay(120, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            RestoreClipboard(wasEmpty, hadText, previousText);
+        }
+    }
+
+    public bool SendUnicodeChunk(string chunk, CancellationToken cancellationToken)
+    {
         for (var i = 0; i < chunk.Length; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var ch = chunk[i];
+            Input[] events;
             if (char.IsHighSurrogate(ch) && i + 1 < chunk.Length && char.IsLowSurrogate(chunk[i + 1]))
             {
-                events.Add(UnicodeEvent(ch, false));
-                events.Add(UnicodeEvent(chunk[i + 1], false));
-                events.Add(UnicodeEvent(ch, true));
-                events.Add(UnicodeEvent(chunk[i + 1], true));
+                var low = chunk[i + 1];
+                events =
+                [
+                    UnicodeEvent(ch, false),
+                    UnicodeEvent(low, false),
+                    UnicodeEvent(ch, true),
+                    UnicodeEvent(low, true)
+                ];
                 i++;
             }
             else
             {
-                events.Add(UnicodeEvent(ch, false));
-                events.Add(UnicodeEvent(ch, true));
+                events =
+                [
+                    UnicodeEvent(ch, false),
+                    UnicodeEvent(ch, true)
+                ];
             }
+
+            if (SendInput((uint)events.Length, events, Marshal.SizeOf<Input>()) != events.Length)
+                return false;
+
+            if (i + 1 < chunk.Length)
+                Thread.Sleep(4);
         }
-        if (events.Count == 0)
+        return true;
+    }
+
+    private static async Task<bool> TryOpenClipboardWithRetryAsync(CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (OpenClipboard(0))
+                return true;
+            await Task.Delay(15, cancellationToken).ConfigureAwait(false);
+        }
+        return false;
+    }
+
+    private static string? ReadClipboardUnicodeText()
+    {
+        var handle = GetClipboardData(CfUnicodeText);
+        if (handle == 0)
+            return null;
+        var ptr = GlobalLock(handle);
+        if (ptr == 0)
+            return null;
+        try
+        {
+            return Marshal.PtrToStringUni(ptr);
+        }
+        finally
+        {
+            _ = GlobalUnlock(handle);
+        }
+    }
+
+    private static bool WriteClipboardUnicodeText(string text)
+    {
+        if (!EmptyClipboard())
+            return false;
+
+        var chars = new char[text.Length + 1];
+        text.CopyTo(0, chars, 0, text.Length);
+        chars[text.Length] = '\0';
+
+        var byteCount = (nuint)(chars.Length * sizeof(char));
+        var hGlobal = GlobalAlloc(GmemMoveable, byteCount);
+        if (hGlobal == 0)
+            return false;
+
+        var ptr = GlobalLock(hGlobal);
+        if (ptr == 0)
+        {
+            _ = GlobalFree(hGlobal);
+            return false;
+        }
+        try
+        {
+            Marshal.Copy(chars, 0, ptr, chars.Length);
+        }
+        finally
+        {
+            _ = GlobalUnlock(hGlobal);
+        }
+
+        if (SetClipboardData(CfUnicodeText, hGlobal) == 0)
+        {
+            _ = GlobalFree(hGlobal);
+            return false;
+        }
+        return true;
+    }
+
+    private static void RestoreClipboard(bool wasEmpty, bool hadText, string? previousText)
+    {
+        if (!wasEmpty && !hadText)
+            return;
+
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            if (OpenClipboard(0))
+            {
+                try
+                {
+                    if (hadText && previousText is not null)
+                        _ = WriteClipboardUnicodeText(previousText);
+                    else if (wasEmpty)
+                        _ = EmptyClipboard();
+                }
+                finally
+                {
+                    _ = CloseClipboard();
+                }
+                return;
+            }
+            Thread.Sleep(15);
+        }
+    }
+
+    private static bool SendPasteShortcut(CancellationToken cancellationToken)
+    {
+        var ctrlPressed = false;
+        var vPressed = false;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (SendInput(1, [VirtualKeyEvent(VkLControl, false)], Marshal.SizeOf<Input>()) != 1)
+                return false;
+            ctrlPressed = true;
+
+            Thread.Sleep(10);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (SendInput(1, [VirtualKeyEvent(VkV, false)], Marshal.SizeOf<Input>()) != 1)
+                return false;
+            vPressed = true;
             return true;
-        var array = events.ToArray();
-        return SendInput((uint)array.Length, array, Marshal.SizeOf<Input>()) == array.Length;
+        }
+        finally
+        {
+            if (vPressed)
+                _ = SendInput(1, [VirtualKeyEvent(VkV, true)], Marshal.SizeOf<Input>());
+            if (ctrlPressed)
+                _ = SendInput(1, [VirtualKeyEvent(VkLControl, true)], Marshal.SizeOf<Input>());
+        }
     }
 
     public bool SendShortcut(IReadOnlyList<ushort> virtualKeys, CancellationToken cancellationToken)
@@ -265,6 +451,44 @@ internal sealed class Win32FocusedInputBackend : IFocusedInputBackend
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, Input[] inputs, int size);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenClipboard(nint hWndNewOwner);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern nint GetClipboardData(uint uFormat);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern nint SetClipboardData(uint uFormat, nint hMem);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsClipboardFormatAvailable(uint format);
+
+    [DllImport("user32.dll")]
+    private static extern int CountClipboardFormats();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GlobalAlloc(uint uFlags, nuint dwBytes);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GlobalLock(nint hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalUnlock(nint hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GlobalFree(nint hMem);
 }
 
 internal sealed class NativeTextInputCapability(
@@ -273,6 +497,7 @@ internal sealed class NativeTextInputCapability(
 {
     private const int MaxTextLength = 4000;
     private const int UnicodeChunkSize = 16;
+    private const int ClipboardPasteThreshold = 48;
 
     private static readonly HashSet<string> BlockedProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -454,6 +679,21 @@ internal sealed class NativeTextInputCapability(
             }
         }
 
+        if (!target.Window.IsCalculator && (hasNewlines || text.Length > ClipboardPasteThreshold))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_backend.GetForegroundHandle() != initialHwnd)
+                return new CommandReply(command.Id, false, "Focus changed before text could be inserted.",
+                    ErrorCode: "focus_changed", WindowActivationMs: activationMs);
+
+            if (await _backend.TryPasteTextAsync(initialHwnd, text, cancellationToken).ConfigureAwait(false))
+            {
+                return new CommandReply(command.Id, true, $"Typed {text.Length} characters.",
+                    Json(new { characters = text.Length, method = "clipboard_paste" }),
+                    WindowActivationMs: activationMs);
+            }
+        }
+
         var sentChars = 0;
         var lines = hasNewlines ? text.Split('\n') : [text];
         for (var lineIdx = 0; lineIdx < lines.Length; lineIdx++)
@@ -495,6 +735,7 @@ internal sealed class NativeTextInputCapability(
                         "Windows blocked keyboard newline input.",
                         ErrorCode: "input_blocked", WindowActivationMs: activationMs);
                 sentChars++;
+                await Task.Delay(15, cancellationToken).ConfigureAwait(false);
             }
         }
 

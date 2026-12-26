@@ -582,7 +582,7 @@ func parseCompoundWorkflow(message string, visualCfg visualAIConfig, browserCtx 
 	// Do not split if the second part is a continuation pronoun or browser sub-action
 	// belonging to the first part (e.g., "open Netflix and play it", "search for X and open the show").
 	lower1 := strings.ToLower(p1)
-	for _, cont := range []string{"play ", "watch ", "search ", "select ", "pick ", "choose ", "click ", "find ", "read ", "scroll ", "calculate ", "compute ", "type ", "press "} {
+	for _, cont := range []string{"play ", "watch ", "search ", "select ", "pick ", "choose ", "click ", "find ", "read ", "scroll ", "calculate ", "compute ", "type ", "press ", "start playing", "start watching", "begin playing", "begin watching", "resume playing", "open it", "open that", "open this"} {
 		if strings.HasPrefix(lower1, cont) {
 			return nil
 		}

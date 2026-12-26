@@ -357,7 +357,8 @@ func lookupSiteByURL(rawURL string) (siteEntry, bool) {
 }
 
 var (
-	primaryOpenPrefixRe = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:open|launch|start|go\s+to|visit|use)\s+(?:the\s+)?([^,;]+?)(?:\s+(?:and|then|to|for|search|select|click|play|watch)\b|$)`)
+	localHandoffStripRe = regexp.MustCompile(`(?s)\s*\[Local handoff:.*$`)
+	primaryOpenPrefixRe = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:open|launch|start|go\s+to|visit|use)\s+(?:the\s+)?([^,;]+?)(?:\s*[,;]|\s+(?:and|then|to|for|search|select|click|play|watch)\b|$)`)
 	primaryOnClauseRe   = regexp.MustCompile(`(?i)\b(?:on|in)\s+([a-z0-9.+() ]{2,40}?)(?:\s*$|\s*[,.!?]|\s+(?:and|then|to|report|list|show)\b)`)
 	quotedSpanRe        = regexp.MustCompile(`"[^"]*"|'[^']*'`)
 	searchClauseStripRe = regexp.MustCompile(`(?i)\bsearch\s+(?:for\s+)?[^,;.\n!?]+`)
@@ -367,7 +368,7 @@ var (
 // ignoring incidental site names mentioned inside search queries (e.g. "Open GitHub
 // and search for youtube downloader" -> GitHub, NOT YouTube).
 func matchPrimarySiteInText(text string) (siteEntry, bool) {
-	trimmed := strings.TrimSpace(text)
+	trimmed := strings.TrimSpace(localHandoffStripRe.ReplaceAllString(text, ""))
 	if trimmed == "" {
 		return siteEntry{}, false
 	}
@@ -407,31 +408,50 @@ func matchSiteInText(text string) (siteEntry, bool) {
 	bindings := globalSites.aliases
 	globalSites.mu.RUnlock()
 
+	bestPos := len(lower) + 1
+	bestLen := -1
+	var bestSite siteEntry
+	found := false
+
+	consider := func(pos, aliasLen int, site siteEntry) {
+		if pos < bestPos || (pos == bestPos && aliasLen > bestLen) {
+			bestPos = pos
+			bestLen = aliasLen
+			bestSite = site
+			found = true
+		}
+	}
+
+	aliasStart := func(rawStart int) int {
+		if rawStart < len(lower) && (lower[rawStart] < 'a' || lower[rawStart] > 'z') && (lower[rawStart] < '0' || lower[rawStart] > '9') {
+			return rawStart + 1
+		}
+		return rawStart
+	}
+
 	for _, b := range bindings {
 		// Short aliases (1-2 chars) require a leading preposition/verb so English words ("so", "x") never false-match.
 		if len(b.alias) <= 2 {
 			locs := b.re.FindAllStringIndex(lower, -1)
 			for _, loc := range locs {
 				before := strings.TrimSpace(lower[:loc[0]])
-				// Include the delimiter char just before alias if non-alnum.
-				if loc[0] < len(lower) && (lower[loc[0]] < 'a' || lower[loc[0]] > 'z') && (lower[loc[0]] < '0' || lower[loc[0]] > '9') {
-					before = strings.TrimSpace(lower[:loc[0]])
-				}
 				if shortAliasContextPattern.MatchString(before) {
-					return b.site, true
+					consider(aliasStart(loc[0]), len(b.alias), b.site)
+					break
 				}
 			}
 			continue
 		}
-		if b.re.MatchString(lower) {
+		loc := b.re.FindStringIndex(lower)
+		if loc != nil {
 			// Avoid matching "spotify" or "discord" desktop references unless "web" is explicitly present.
 			if b.site.DesktopPreferred && !strings.Contains(lower, b.alias) {
 				continue
 			}
-			return b.site, true
+			consider(aliasStart(loc[0]), len(b.alias), b.site)
 		}
 	}
-	return siteEntry{}, false
+	return bestSite, found
 }
 
 func buildSiteSearchURL(site siteEntry, query string) (string, bool) {

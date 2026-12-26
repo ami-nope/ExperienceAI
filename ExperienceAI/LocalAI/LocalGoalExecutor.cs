@@ -355,15 +355,16 @@ internal sealed class LocalGoalExecutor
         int recoveries,
         CancellationToken cancellationToken)
     {
-        var snap = _worldState.GetSnapshot();
-        var summary = _worldState.BuildCompactPromptSummary(goal, _embedder, maxControls: 8);
+        var includeWorld = reason is not ("browser_task" or "generate_and_write");
+        var snap = includeWorld ? _worldState.GetSnapshot() : null;
+        var summary = includeWorld ? _worldState.BuildCompactPromptSummary(goal, _embedder, maxControls: 8) : string.Empty;
         var ctx = new LocalEscalationContext(
             reason,
             tier,
             completed,
             summary,
-            snap.ForegroundWindow?.Process,
-            snap.ForegroundWindow?.Title);
+            snap?.ForegroundWindow?.Process,
+            snap?.ForegroundWindow?.Title);
 
         var escalatedSent = false;
         if (_escalationSink is not null)
