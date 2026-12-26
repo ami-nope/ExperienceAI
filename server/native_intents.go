@@ -17,10 +17,17 @@ var (
 
 var nativeTypeIntent = regexp.MustCompile(`(?i)^(?:(?:hey|hi|yo|ok|okay|please|pls|kindly|can\s+you|could\s+you|would\s+you|will\s+you|just)[,\s]+)*type\s+(.+)$`)
 var nativeGenerateAndTypeIntent = regexp.MustCompile(`(?i)^generate\s+(.+?)\s+and\s+type(?:\s+(?:it|that|this))?(?:\s+out)?(?:\s+(?:in|into)\s+(?:the\s+)?([A-Za-z ]+))?[.!?]*$`)
+var nativeWriteInAppIntent = regexp.MustCompile(`(?i)^(?:(?:please|can\s+you|could\s+you|just)[,\s]+)*(?:write|draft|compose|generate)\s+(.+?)\s+(?:in|into|on)\s+(?:the\s+)?(notepad|word|microsoft\s+word|ms\s+word|vs\s*code|vscode)\s*[.!?]*$`)
+var nativeOpenAndWriteIntent = regexp.MustCompile(`(?i)^(?:(?:please|can\s+you|could\s+you|just)[,\s]+)*(?:open|launch|start)\s+(?:the\s+)?(notepad|word|microsoft\s+word|ms\s+word|vs\s*code|vscode)\s+(?:and|then)\s+(?:write|draft|compose|generate)\s+(.+?)\s*[.!?]*$`)
 var nativeSpotifyPlayOpenIntent = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+spotify\s+and\s+play(?:\s+(.+))?$`)
 var nativeSpotifyPlayOnIntent = regexp.MustCompile(`(?i)^play\s+(.+?)\s+(?:on|in)\s+spotify$`)
 var nativeSpotifyPrefixPlayIntent = regexp.MustCompile(`(?i)^spotify\s+play\s+(.+)$`)
-var nativeLeadingPolite = regexp.MustCompile(`(?i)^(?:hey|hi|yo|ok|okay|jarvis|siri|experienceai|please|pls|kindly|can\s+you|could\s+you|would\s+you|will\s+you|can\s+u|could\s+u|i\s+want\s+you\s+to|i\s+need\s+you\s+to|just|go\s+ahead\s+and|help\s+me)(?:\s*,\s*|\s+)`)
+var nativeLeadingPolite = regexp.MustCompile(`(?i)^(?:hey|hi|yo|ok|okay|jarvis|siri|experienceai|please|pls|kindly|can\s+you|could\s+you|would\s+you|will\s+you|can\s+u|could\s+u|tell\s+me|show\s+me|check\s+if|how's|how\s+is|i\s+want\s+you\s+to|i\s+need\s+you\s+to|just|go\s+ahead\s+and|help\s+me)(?:\s*,\s*|\s+)`)
+var nativePcStatusNatural = regexp.MustCompile(`(?i)^(?:(?:what(?:'s|s)\s+)?(?:my\s+)?battery(?:\s+at)?|(?:my\s+)?pc(?:\s+(?:doing|status|stats?|health|info))?|computer\s+(?:status|stats?|info)|system\s+info(?:rmation)?|check\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|system)|how\s+much\s+(?:battery|charge)\s+(?:do\s+i\s+have|is\s+left)|how\s+much\s+(?:ram|memory|storage|space|disk(?:\s+space)?)\s+(?:is\s+left|do\s+i\s+have|is\s+free|free))\??$`)
+var nativeNaturalVolumeIntent = regexp.MustCompile(`(?i)^(?:turn\s+(up|down)|raise|lower)\s+(?:the\s+|my\s+)?(?:volume|sound|audio)(?:\s+by\s+(\d{1,3})\s*(?:%|percent)?)?$`)
+var nativeNaturalMuteIntent = regexp.MustCompile(`(?i)^(mute|unmute)\s+(?:my\s+|the\s+)?(?:pc|computer|laptop|system|sound|audio|speakers?)$`)
+var nativeNaturalBrightnessIntent = regexp.MustCompile(`(?i)^make\s+(?:the\s+|my\s+)?(?:screen|display)\s+(brighter|dimmer)(?:\s+by\s+(\d{1,3})\s*(?:%|percent)?)?$`)
+var nativeBringFrontIntent = regexp.MustCompile(`(?i)^(?:bring\s+(?:the\s+|my\s+)?(.+?)\s+to\s+(?:the\s+)?front|pull\s+up\s+(?:the\s+|my\s+)?(.+))$`)
 var nativeTrailingPolite = regexp.MustCompile(`(?i)(?:\s*,\s*|\s+)(?:please|pls|for\s+me|right\s+now|now|thanks|thank\s+you)$`)
 var nativeLaunchIntent = regexp.MustCompile(`(?i)^(?:open(?:\s+up)?|launch|start|bring\s+up|fire\s+up)\s+(?:the\s+|my\s+)?(.+)$`)
 var nativeAppTrailingQualifier = regexp.MustCompile(`(?i)\s+(?:app|application|program|desktop\s+app|on\s+(?:my\s+|this\s+)?(?:windows|pc|computer|laptop|desktop))$`)
@@ -66,6 +73,12 @@ var nativeApplicationPhrases = map[string]string{
 	"word":        "word", "microsoft word": "word", "ms word": "word",
 	"notepad":    "notepad",
 	"calculator": "calculator", "calc": "calculator",
+	"settings": "settings", "windows settings": "settings",
+	"explorer": "explorer", "file explorer": "explorer",
+	"task manager": "taskmgr", "taskmgr": "taskmgr",
+	"paint": "mspaint", "ms paint": "mspaint",
+	"terminal": "wt", "windows terminal": "wt",
+	"snipping tool": "snippingtool",
 }
 
 var nonAppTargets = map[string]bool{
@@ -330,8 +343,52 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 		}
 	}
 
-	if nativeDriveSpaceIntent.MatchString(text) || nativeSystemStatsIntent.MatchString(text) {
+	if nativeDriveSpaceIntent.MatchString(text) || nativeSystemStatsIntent.MatchString(text) || nativePcStatusNatural.MatchString(text) {
 		return nativeCall("get_status", map[string]any{}), true
+	}
+	if matches := nativeNaturalMuteIntent.FindStringSubmatch(text); len(matches) == 2 {
+		op := strings.ToLower(strings.TrimSpace(matches[1]))
+		return nativeCall("audio_control", map[string]any{"target": "speakers", "operation": op}), true
+	}
+	if matches := nativeNaturalVolumeIntent.FindStringSubmatch(text); len(matches) == 3 {
+		low := strings.ToLower(text)
+		op := "volume_up"
+		if strings.HasPrefix(low, "lower") || strings.EqualFold(matches[1], "down") {
+			op = "volume_down"
+		}
+		args := map[string]any{"target": "speakers", "operation": op}
+		if matches[2] != "" {
+			if delta, err := strconv.Atoi(matches[2]); err == nil && delta >= 1 && delta <= 100 {
+				args["value"] = delta
+			}
+		}
+		return nativeCall("audio_control", args), true
+	}
+	if matches := nativeNaturalBrightnessIntent.FindStringSubmatch(text); len(matches) == 3 {
+		op := "brightness_up"
+		if strings.EqualFold(matches[1], "dimmer") {
+			op = "brightness_down"
+		}
+		args := map[string]any{"operation": op, "display_index": 0}
+		if matches[2] != "" {
+			if delta, err := strconv.Atoi(matches[2]); err == nil && delta >= 1 && delta <= 100 {
+				args["value"] = delta
+			}
+		}
+		return nativeCall("display_action", args), true
+	}
+	if matches := nativeBringFrontIntent.FindStringSubmatch(text); len(matches) == 3 {
+		rawTarget := strings.TrimSpace(matches[1])
+		if rawTarget == "" {
+			rawTarget = strings.TrimSpace(matches[2])
+		}
+		target := strings.ToLower(rawTarget)
+		if app, exists := nativeApplicationPhrases[target]; exists {
+			return nativeCall("window_action", map[string]any{"operation": "focus", "app": app}), true
+		}
+		if !nonAppTargets[target] && len(strings.Fields(rawTarget)) <= 3 && safeLaunchAppName(rawTarget) {
+			return nativeCall("window_action", map[string]any{"operation": "focus", "app": rawTarget}), true
+		}
 	}
 	if matches := nativeSwitchTabIntent.FindStringSubmatch(text); len(matches) == 2 {
 		index, err := strconv.Atoi(matches[1])
@@ -609,23 +666,68 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 
 func parseGenerateAndTypeIntent(message string) (prompt string, app string, ok bool) {
 	trimmed := strings.TrimSpace(message)
-	matches := nativeGenerateAndTypeIntent.FindStringSubmatch(trimmed)
-	if len(matches) != 3 {
-		return "", "", false
-	}
-	prompt = strings.TrimSpace(matches[1])
-	if prompt == "" {
-		return "", "", false
-	}
-	appPhrase := strings.ToLower(strings.TrimSpace(matches[2]))
-	if appPhrase != "" {
-		resolved, exists := nativeApplicationPhrases[appPhrase]
-		if !exists {
+	if matches := nativeGenerateAndTypeIntent.FindStringSubmatch(trimmed); len(matches) == 3 {
+		prompt = strings.TrimSpace(matches[1])
+		if prompt == "" {
 			return "", "", false
 		}
-		app = resolved
+		appPhrase := strings.ToLower(strings.TrimSpace(matches[2]))
+		if appPhrase != "" {
+			resolved, exists := nativeApplicationPhrases[appPhrase]
+			if !exists {
+				return "", "", false
+			}
+			app = resolved
+		}
+		return prompt, app, true
 	}
-	return prompt, app, true
+	if matches := nativeWriteInAppIntent.FindStringSubmatch(trimmed); len(matches) == 3 {
+		prompt = strings.TrimSpace(matches[1])
+		appPhrase := strings.ToLower(strings.Join(strings.Fields(matches[2]), " "))
+		if resolved, exists := nativeApplicationPhrases[appPhrase]; exists && prompt != "" {
+			return prompt, resolved, true
+		}
+	}
+	if matches := nativeOpenAndWriteIntent.FindStringSubmatch(trimmed); len(matches) == 3 {
+		appPhrase := strings.ToLower(strings.Join(strings.Fields(matches[1]), " "))
+		prompt = strings.TrimSpace(matches[2])
+		if resolved, exists := nativeApplicationPhrases[appPhrase]; exists && prompt != "" {
+			return prompt, resolved, true
+		}
+	}
+	return "", "", false
+}
+
+func sanitizeMultilineGeneratedText(raw string) string {
+	clean := strings.ToValidUTF8(raw, "")
+	clean = strings.ReplaceAll(clean, "\r\n", "\n")
+	clean = strings.ReplaceAll(clean, "\r", "\n")
+	// Drop markdown code fence lines if the model ever wraps output.
+	rawLines := strings.Split(clean, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "```") {
+			continue
+		}
+		var b strings.Builder
+		b.Grow(len(line))
+		for _, r := range line {
+			if r == '\t' {
+				b.WriteRune(' ')
+			} else if r >= 0x20 {
+				b.WriteRune(r)
+			}
+		}
+		lines = append(lines, strings.TrimRight(b.String(), " "))
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return truncateUTF8(strings.Join(lines, "\n"), 4000)
 }
 
 func sanitizeGeneratedTypeText(raw string) string {

@@ -5,3 +5,33 @@ wss://experienceai.amii.lol/ws
 dotnet run --project .\ExperienceAI\ExperienceAI.csproj
 
 Start-Process "$HOME\Desktop\Experience\ExperienceAI\bin\Release\net10.0-windows10.0.19041.0\ExperienceAI.exe" 
+
+
+git push origin main
+
+Get-Process ExperienceAI -ErrorAction SilentlyContinue |
+    Stop-Process -Force
+
+dotnet build .\ExperienceAI\ExperienceAI.csproj -c Release
+
+cd .\EXPaiBr
+npm run build
+
+powershell -ExecutionPolicy Bypass -File .\native-host\Install.ps1
+
+cd ..
+
+Start-Process ".\ExperienceAI\bin\Release\net10.0-windows10.0.19041.0\ExperienceAI.exe"
+
+
+
+systemctl reset-failed experienceai-deploy.service
+systemctl start experienceai-deploy.service
+systemctl start experienceai-deploy.timer
+
+cat /var/lib/experienceai-deploy/commit
+
+curl --retry 5 --retry-connrefused \
+-fsS http://127.0.0.1:8080/healthz
+
+tail -n 0 -f /var/log/experienceai-bridge/bridge.jsonl

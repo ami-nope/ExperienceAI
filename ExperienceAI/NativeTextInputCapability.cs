@@ -393,13 +393,16 @@ internal sealed class NativeTextInputCapability(
     internal async Task<CommandReply> TypeTextAsync(RemoteCommand command, CancellationToken cancellationToken)
     {
         var text = command.Text;
+        var allowMultiline = string.Equals(command.Operation, "multiline", StringComparison.OrdinalIgnoreCase);
         if (string.IsNullOrEmpty(text))
             return Failure(command, "text must be a non-empty string.", "invalid_text");
+        if (allowMultiline)
+            text = text.Replace("\r\n", "\n").Replace("\r", "\n");
         if (text.Length > MaxTextLength)
             return Failure(command, $"text must be at most {MaxTextLength} characters.", "invalid_text");
         foreach (var ch in text)
         {
-            if (ch < 0x20)
+            if (ch < 0x20 && !(allowMultiline && ch == '\n'))
                 return Failure(command, "text must not contain control characters, tabs, or newlines.", "invalid_text");
         }
 
@@ -435,7 +438,8 @@ internal sealed class NativeTextInputCapability(
 
         var initialHwnd = target!.Window.Root.Handle;
 
-        if (target.SupportsValuePattern && !target.IsReadOnly && string.IsNullOrEmpty(target.CurrentValue))
+        var hasNewlines = allowMultiline && text.Contains('\n');
+        if (!hasNewlines && target.SupportsValuePattern && !target.IsReadOnly && string.IsNullOrEmpty(target.CurrentValue))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (_backend.GetForegroundHandle() != initialHwnd)
@@ -451,28 +455,47 @@ internal sealed class NativeTextInputCapability(
         }
 
         var sentChars = 0;
-        for (var index = 0; index < text.Length;)
+        var lines = hasNewlines ? text.Split('\n') : [text];
+        for (var lineIdx = 0; lineIdx < lines.Length; lineIdx++)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (_backend.GetForegroundHandle() != initialHwnd)
-                return new CommandReply(command.Id, false,
-                    $"Focus changed after typing {sentChars} characters; stopped immediately.",
-                    ErrorCode: "focus_changed", WindowActivationMs: activationMs);
+            var line = lines[lineIdx];
+            for (var index = 0; index < line.Length;)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_backend.GetForegroundHandle() != initialHwnd)
+                    return new CommandReply(command.Id, false,
+                        $"Focus changed after typing {sentChars} characters; stopped immediately.",
+                        ErrorCode: "focus_changed", WindowActivationMs: activationMs);
 
-            var end = Math.Min(index + UnicodeChunkSize, text.Length);
-            if (end < text.Length && char.IsHighSurrogate(text[end - 1]))
-                end--;
-            if (end == index)
-                end = Math.Min(index + 2, text.Length);
+                var end = Math.Min(index + UnicodeChunkSize, line.Length);
+                if (end < line.Length && char.IsHighSurrogate(line[end - 1]))
+                    end--;
+                if (end == index)
+                    end = Math.Min(index + 2, line.Length);
 
-            var chunk = text[index..end];
-            if (!_backend.SendUnicodeChunk(chunk, cancellationToken))
-                return new CommandReply(command.Id, false,
-                    "Windows blocked keyboard input (target may be elevated or protected).",
-                    ErrorCode: "input_blocked", WindowActivationMs: activationMs);
+                var chunk = line[index..end];
+                if (!_backend.SendUnicodeChunk(chunk, cancellationToken))
+                    return new CommandReply(command.Id, false,
+                        "Windows blocked keyboard input (target may be elevated or protected).",
+                        ErrorCode: "input_blocked", WindowActivationMs: activationMs);
 
-            sentChars += chunk.Length;
-            index = end;
+                sentChars += chunk.Length;
+                index = end;
+            }
+
+            if (lineIdx < lines.Length - 1)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_backend.GetForegroundHandle() != initialHwnd)
+                    return new CommandReply(command.Id, false,
+                        $"Focus changed after typing {sentChars} characters; stopped immediately.",
+                        ErrorCode: "focus_changed", WindowActivationMs: activationMs);
+                if (!_backend.SendShortcut([0x0D], cancellationToken))
+                    return new CommandReply(command.Id, false,
+                        "Windows blocked keyboard newline input.",
+                        ErrorCode: "input_blocked", WindowActivationMs: activationMs);
+                sentChars++;
+            }
         }
 
         return new CommandReply(command.Id, true, $"Typed {sentChars} characters.",

@@ -1391,8 +1391,13 @@ async function run(m:any,signal:AbortSignal){
     const hadInput=!!findSearchInput()
     const layers=()=>queryAllDeep(detailSelector+',[role=menu],[role=listbox],[popover]:popover-open',40).filter(visible)
     const priorLayers=new Set(layers())
-    const playing=()=>queryAllDeep<HTMLMediaElement>('video,audio',10).find(m=>!m.paused&&!m.ended)
+    const playing=()=>queryAllDeep<HTMLMediaElement>('video,audio',10).find(m=>!m.paused&&!m.ended&&m.readyState>=2)
     const hadPlaying=playing()
+    const priorMedia=readBestMedia()
+    const priorTime=priorMedia?.currentTime??0
+    const priorReady=priorMedia?.readyState??0
+    const priorMuted=priorMedia?.muted
+    const priorSrc=priorMedia?.currentSrc??''
     const beforeDetails=details?.open
     const region=el.closest('article,section,main,[role=region]')||el.parentElement
     const exposed=()=>Array.from(region?.querySelectorAll<HTMLElement>('button,a[href],[role=button],[role=tab],input,[role=option]')??[])
@@ -1407,6 +1412,8 @@ async function run(m:any,signal:AbortSignal){
         selected!==el.getAttribute('aria-selected')||checked!==el.getAttribute('aria-checked')||name(el)!==label))return true
      if(layers().some(layer=>!priorLayers.has(layer))||snapshot()!==old||detectActiveProfile()!==profile)return true
      if(!hadInput&&!!findSearchInput()||playing()!==hadPlaying)return true
+     const curMedia=readBestMedia()
+     if(curMedia&&((priorReady<2&&!curMedia.paused&&!curMedia.ended&&curMedia.readyState>=2&&curMedia.currentTime>priorTime+0.05)||(!!priorSrc&&curMedia.currentSrc!==priorSrc)||(!!priorMedia&&curMedia===priorMedia&&curMedia.muted!==priorMuted)))return true
      if(beforeFocus!==document.activeElement&&document.activeElement instanceof HTMLInputElement&&visible(document.activeElement))return true
      if(!visible(el)&&!find(label).some(c=>role(c)===origRole)&&!!region?.isConnected&&!!region.textContent?.trim())return true
      return exposed().some(key=>!priorControls.has(key))

@@ -620,19 +620,24 @@ func (b *bridge) logSiriRequest(result siriResponse, lat latencyBreakdown, outco
 	}
 	ok := result.OK
 	_ = b.logger.write(logRecord{
-		Level:              "info",
-		Event:              "siri_request",
-		DeviceID:           b.siriDeviceID,
-		Model:              result.Model,
-		OK:                 &ok,
-		LatencyMS:          result.LatencyMS,
-		IntentParseMS:      lat.IntentParseMS,
-		WebSocketMS:        lat.WebSocketMS,
-		WindowsExecutionMS: lat.WindowsExecutionMS,
-		WindowActivationMS: lat.WindowActivationMS,
-		AIInferenceMS:      lat.AIInferenceMS,
-		PersonalityMS:      lat.PersonalityMS,
-		Outcome:            outcome,
+		Level:               "info",
+		Event:               "siri_request",
+		DeviceID:            b.siriDeviceID,
+		Model:               result.Model,
+		OK:                  &ok,
+		LatencyMS:           result.LatencyMS,
+		IntentParseMS:       lat.IntentParseMS,
+		WebSocketMS:         lat.WebSocketMS,
+		WindowsExecutionMS:  lat.WindowsExecutionMS,
+		WindowActivationMS:  lat.WindowActivationMS,
+		AIInferenceMS:       lat.AIInferenceMS,
+		PersonalityMS:       lat.PersonalityMS,
+		CloudAttempts:       lat.CloudAttempts,
+		CloudRetries:        lat.CloudRetries,
+		CloudRetryWaitMS:    lat.CloudRetryWaitMS,
+		CloudLastHTTPStatus: lat.CloudLastHTTPStatus,
+		CloudFallbackUsed:   lat.CloudFallbackUsed,
+		Outcome:             outcome,
 	})
 }
 

@@ -74,19 +74,22 @@ internal sealed class TaskBorder : IDisposable
         if (args.PropertyName == nameof(SystemParameters.ClientAreaAnimation)) OnDisplayChanged(sender, args);
     }
 
+    internal static int ComputeDepthDips(Mode mode) => mode == Mode.Orchestrating ? 12 : 6;
+    internal static int ComputeEdgePixelDepth(int depthDips, double scale) => Math.Max(4, (int)Math.Round(depthDips * scale));
+
     private void Rebuild()
     {
         CloseEdges();
         if (_mode == Mode.Off) return;
         try
         {
-            var depthDips = _mode == Mode.Orchestrating ? 48 : 24;
+            var depthDips = ComputeDepthDips(_mode);
             foreach (var screen in Screen.AllScreens)
             {
                 var b = screen.Bounds;
                 var (scaleX, scaleY) = GetMonitorScale(b);
-                var depthX = Math.Max(16, (int)Math.Round(depthDips * scaleX));
-                var depthY = Math.Max(16, (int)Math.Round(depthDips * scaleY));
+                var depthX = ComputeEdgePixelDepth(depthDips, scaleX);
+                var depthY = ComputeEdgePixelDepth(depthDips, scaleY);
                 AddEdge(new Rectangle(b.Left, b.Top, b.Width, depthY), scaleX, scaleY, true, false);
                 AddEdge(new Rectangle(b.Left, b.Bottom - depthY, b.Width, depthY), scaleX, scaleY, true, true);
                 AddEdge(new Rectangle(b.Left, b.Top, depthX, b.Height), scaleX, scaleY, false, false);
@@ -153,15 +156,15 @@ internal sealed class TaskBorder : IDisposable
         if (_mode == Mode.Orchestrating)
         {
             fade.GradientStops.Add(new GradientStop(Color.FromArgb(255, 0, 0, 0), 0.00));
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(225, 0, 0, 0), 0.16));
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(115, 0, 0, 0), 0.45));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(215, 0, 0, 0), 0.28));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(100, 0, 0, 0), 0.62));
             fade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 1.00));
         }
         else
         {
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(245, 0, 0, 0), 0.00));
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(205, 0, 0, 0), 0.12));
-            fade.GradientStops.Add(new GradientStop(Color.FromArgb(85, 0, 0, 0), 0.28));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(235, 0, 0, 0), 0.00));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(185, 0, 0, 0), 0.24));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(80, 0, 0, 0), 0.58));
             fade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 1.00));
         }
 
@@ -192,6 +195,7 @@ internal sealed class TaskBorder : IDisposable
         };
         _edges.Add(edge);
         var hwnd = new WindowInteropHelper(edge).EnsureHandle();
+        _ = SetWindowDisplayAffinity(hwnd, 0x00000011); // WDA_EXCLUDEFROMCAPTURE
         const int extendedStyle = -20;
         const int transparent = 0x20, toolWindow = 0x80, noActivate = 0x08000000;
         var required = transparent | toolWindow | noActivate;
@@ -272,5 +276,6 @@ internal sealed class TaskBorder : IDisposable
     [DllImport("user32.dll", EntryPoint = "SetWindowLongW")] private static extern int SetWindowLong(nint hwnd, int index, int value);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, int flags);
     [DllImport("user32.dll")] private static extern nint MonitorFromPoint(NativePoint pt, uint flags);
+    [DllImport("user32.dll")] private static extern bool SetWindowDisplayAffinity(nint hwnd, uint affinity);
     [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(nint hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 }

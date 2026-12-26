@@ -44,7 +44,8 @@ public sealed class WebSocketConnection
         string action,
         string? message = null,
         string? taskId = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ExperienceAI.LocalAI.LocalEscalationContext? escalation = null)
     {
         var sender = Volatile.Read(ref _sendRaw);
         if (sender is null) return false;
@@ -55,7 +56,8 @@ public sealed class WebSocketConnection
                 request_id = requestId,
                 action,
                 message,
-                task_id = taskId
+                task_id = taskId,
+                escalation
             }
         }, JsonOptions);
         return await sender(payload, cancellationToken).ConfigureAwait(false);

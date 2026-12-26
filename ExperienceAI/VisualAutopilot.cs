@@ -543,6 +543,7 @@ public sealed class VisualDesktopController
     private readonly VisualAutopilotGate _gate;
     private readonly Func<string, CancellationToken, Task<bool>> _approve;
     private readonly Func<RemoteCommand, CancellationToken, Task<CommandReply>> _launchVisualApp;
+    private IAgentCursorPresenter _cursor;
     private readonly Dictionary<string, Rectangle> _captureRegions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Size> _imageSizes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ScreenCapture> _screenCaptures = new(StringComparer.Ordinal);
@@ -566,12 +567,25 @@ public sealed class VisualDesktopController
         VisualAutopilotGate gate,
         Func<string, CancellationToken, Task<bool>> approve,
         Func<RemoteCommand, CancellationToken, Task<CommandReply>> launchVisualApp)
+        : this(gate, approve, launchVisualApp, null)
+    {
+    }
+
+    internal VisualDesktopController(
+        VisualAutopilotGate gate,
+        Func<string, CancellationToken, Task<bool>> approve,
+        Func<RemoteCommand, CancellationToken, Task<CommandReply>> launchVisualApp,
+        IAgentCursorPresenter? cursorPresenter)
     {
         _gate = gate;
         _approve = approve;
         _launchVisualApp = launchVisualApp;
+        _cursor = cursorPresenter ?? NullAgentCursorPresenter.Instance;
         _gate.TaskChanged += OnTaskChanged;
     }
+
+    internal void SetCursorPresenter(IAgentCursorPresenter? presenter) =>
+        _cursor = presenter ?? NullAgentCursorPresenter.Instance;
 
     public static void EnablePerMonitorDpiAwareness()
     {
@@ -1082,8 +1096,8 @@ public sealed class VisualDesktopController
             bool succeeded = command.Action switch
             {
                 "click" or "double_click" or "right_click" => SendMouseClick(command, rawX, rawY, x, y, target, token, out pointerDiagnostic),
-                "drag" => SendDrag(x, y, toX, toY, token),
-                "scroll" => SendScroll(x, y, command.ScrollX, command.ScrollY, token),
+                "drag" => SendDrag(command.TaskId!, x, y, toX, toY, token),
+                "scroll" => SendScroll(command.TaskId!, x, y, command.ScrollX, command.ScrollY, token),
                 "type_text" => SendText(command.Text, token),
                 "key_press" => SendKey(command.Key, token),
                 "minimize_window" => SetWindowState(command, WindowCommand.Minimize, token),
@@ -1230,30 +1244,35 @@ public sealed class VisualDesktopController
             else if (isEdit)
             {
                 interactionUsed = "focus";
+                await GlideCursorToElementAsync(target, token).ConfigureAwait(false);
                 target.SetFocus();
             }
             else if (target.TryGetCurrentPattern(InvokePattern.Pattern, out var pattern) &&
                      pattern is InvokePattern invoke)
             {
                 interactionUsed = "invoke";
+                await GlideCursorToElementAsync(target, token, animateClick: true).ConfigureAwait(false);
                 activationStarted = true;
                 invoke.Invoke();
             }
             else if (target.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern) && pattern is SelectionItemPattern selection)
             {
                 interactionUsed = "selection_item";
+                await GlideCursorToElementAsync(target, token, animateClick: true).ConfigureAwait(false);
                 activationStarted = true;
                 selection.Select();
             }
             else if (target.TryGetCurrentPattern(TogglePattern.Pattern, out pattern) && pattern is TogglePattern toggle)
             {
                 interactionUsed = "toggle";
+                await GlideCursorToElementAsync(target, token, animateClick: true).ConfigureAwait(false);
                 activationStarted = true;
                 toggle.Toggle();
             }
             else if (target.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern) && pattern is ExpandCollapsePattern expandCollapse)
             {
                 interactionUsed = "expand_collapse";
+                await GlideCursorToElementAsync(target, token, animateClick: true).ConfigureAwait(false);
                 activationStarted = true;
                 if (expandCollapse.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
                     expandCollapse.Expand();
@@ -1572,17 +1591,42 @@ public sealed class VisualDesktopController
         controlType is "ControlType.Button" or "ControlType.Hyperlink" or
             "ControlType.MenuItem" or "ControlType.SplitButton";
 
+    private async Task GlideCursorToElementAsync(AutomationElement element, CancellationToken token, bool animateClick = false)
+    {
+        try
+        {
+            var rect = element.Current.BoundingRectangle;
+            if (rect.IsEmpty || rect.Width < 2 || rect.Height < 2)
+                return;
+            var cx = (int)Math.Round(rect.Left + rect.Width / 2.0);
+            var cy = (int)Math.Round(rect.Top + rect.Height / 2.0);
+            var glideMs = _cursor.MoveTo(cx, cy);
+            if (glideMs > 0)
+                await Task.Delay(Math.Min(glideMs, 110), token).ConfigureAwait(false);
+            if (animateClick)
+                _cursor.AnimateClick(cx, cy, "click");
+        }
+        catch (ElementNotAvailableException)
+        {
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
     private void OnTaskChanged(VisualTaskUpdate update)
     {
         if (update.Active)
         {
             if (_gate.IsTaskPaused(update.TaskId))
             {
+                _cursor.Hide();
                 InvalidateObservation(update.TaskId);
                 lock (_captureRegions) _needsObservation.Add(update.TaskId);
             }
             return;
         }
+        _cursor.Hide();
         InvalidateObservation(update.TaskId);
         ClearSelectedWindow(update.TaskId);
         lock (_captureRegions)
@@ -2412,6 +2456,109 @@ public sealed class VisualDesktopController
     private static string SanitizeLabel(string? value) =>
         (value ?? string.Empty).ReplaceLineEndings(" ").Trim();
 
+    private bool TryInvokeCursorlessAtPoint(int x, int y, out UiTarget invokedTarget)
+    {
+        invokedTarget = default;
+        try
+        {
+            var element = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+            if (element is null)
+                return false;
+            var current = element.Current;
+            if (!current.IsEnabled || current.IsPassword)
+                return false;
+            var rect = current.BoundingRectangle;
+            if (rect.IsEmpty || rect.Width < 2 || rect.Height < 2 ||
+                x < rect.Left || x > rect.Right || y < rect.Top || y > rect.Bottom)
+                return false;
+
+            var controlType = current.ControlType;
+            var eligibleType =
+                controlType == ControlType.Button ||
+                controlType == ControlType.CheckBox ||
+                controlType == ControlType.RadioButton ||
+                controlType == ControlType.MenuItem ||
+                controlType == ControlType.TabItem ||
+                controlType == ControlType.Hyperlink;
+            if (!eligibleType)
+                return false;
+
+            invokedTarget = new UiTarget(
+                SanitizeLabel(current.Name),
+                controlType.ProgrammaticName,
+                current.AutomationId ?? string.Empty,
+                new Rectangle((int)rect.X, (int)rect.Y, (int)rect.Width, (int)rect.Height));
+
+            if (element.TryGetCurrentPattern(InvokePattern.Pattern, out var pattern) && pattern is InvokePattern invoke)
+            {
+                _cursor.AnimateClick(x, y, "click");
+                invoke.Invoke();
+                return true;
+            }
+            if (element.TryGetCurrentPattern(TogglePattern.Pattern, out pattern) && pattern is TogglePattern toggle)
+            {
+                _cursor.AnimateClick(x, y, "click");
+                toggle.Toggle();
+                return true;
+            }
+            if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern) && pattern is SelectionItemPattern selection)
+            {
+                _cursor.AnimateClick(x, y, "click");
+                selection.Select();
+                return true;
+            }
+        }
+        catch (ElementNotAvailableException)
+        {
+        }
+        catch (InvalidOperationException)
+        {
+        }
+        catch (COMException)
+        {
+        }
+        return false;
+    }
+
+    private void RecordPointerDiagnostics(
+        string taskId,
+        int imageX,
+        int imageY,
+        int x,
+        int y,
+        int cursorX,
+        int cursorY,
+        UiTarget liveTarget,
+        out PointerDispatchDiagnostic diagnostic)
+    {
+        ScreenCapture? capture;
+        byte[]? jpegBytes;
+        lock (_captureRegions)
+        {
+            _screenCaptures.TryGetValue(taskId, out capture);
+            _latestScreenshotJpeg.TryGetValue(taskId, out jpegBytes);
+        }
+        var safeHitName = ContainsCredentialLabel(liveTarget.Name) ? "[redacted]" : liveTarget.Name;
+        diagnostic = new PointerDispatchDiagnostic(
+            imageX, imageY, x, y, cursorX, cursorY,
+            safeHitName, liveTarget.ControlType, liveTarget.AutomationId,
+            liveTarget.Bounds.X, liveTarget.Bounds.Y, liveTarget.Bounds.Width, liveTarget.Bounds.Height,
+            capture?.CaptureId ?? string.Empty, capture?.DpiX ?? 96, capture?.DpiY ?? 96);
+
+        if (jpegBytes is { Length: > 0 } && capture is not null)
+        {
+            var snapshot = new VisualGroundingSnapshot(
+                jpegBytes, capture.ImageWidth, capture.ImageHeight,
+                capture.ScreenLeft, capture.ScreenTop, capture.ScreenWidth, capture.ScreenHeight,
+                capture.CropLeft, capture.CropTop, capture.CropWidth, capture.CropHeight,
+                imageX, imageY, x, y, cursorX, cursorY,
+                safeHitName, liveTarget.ControlType, liveTarget.AutomationId, liveTarget.Bounds,
+                capture.CaptureId, capture.WindowTitle, capture.DpiX, capture.DpiY, DateTimeOffset.UtcNow);
+            LatestGroundingDiagnostic = snapshot;
+            GroundingDiagnosticChanged?.Invoke(snapshot);
+        }
+    }
+
     private bool SendMouseClick(
         RemoteCommand command,
         int imageX,
@@ -2434,64 +2581,86 @@ public sealed class VisualDesktopController
             throw new InvalidOperationException("Cannot click ExperienceAI's own window or an unavailable target.");
         if (!isDesktop && (window is null || !window.SameWindow(pointWindow)))
             throw new InvalidOperationException("Another window covers the click position. Capture the target again.");
-        if (!SetCursorPos(x, y))
-            throw new InvalidOperationException("Windows declined the cursor move.");
 
-        var afterMoveWindow = DesktopWindows.Read(WindowFromPoint(point));
-        if (afterMoveWindow is null || !pointWindow.SameWindow(afterMoveWindow) ||
-            (!bypassScreenshotFreshCheck && !IsObservationCurrent(command.TaskId!)) ||
-            !GetCursorPos(out var cursor) ||
-            Math.Abs(cursor.X - point.X) > 2 || Math.Abs(cursor.Y - point.Y) > 2)
+        var glideMs = _cursor.MoveTo(x, y);
+        if (glideMs > 0)
+            Thread.Sleep(Math.Min(glideMs, 110));
+        token.ThrowIfCancellationRequested();
+
+        if (!bypassScreenshotFreshCheck && !IsObservationCurrent(command.TaskId!))
             throw new InvalidOperationException("The pointer or target changed before the click. A fresh capture is required.");
 
-        var liveTarget = GetElementAt(x, y);
-        if (command.ExpectedLabel is { } expected &&
-            (!string.Equals(liveTarget.ControlType, "ControlType.Button", StringComparison.OrdinalIgnoreCase) ||
-             !(string.Equals(liveTarget.Name, expected, StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(liveTarget.Name, expected + " by", StringComparison.OrdinalIgnoreCase))))
+        var preClickTarget = GetElementAt(x, y);
+        if (command.ExpectedLabel is { } preExpected &&
+            (!string.Equals(preClickTarget.ControlType, "ControlType.Button", StringComparison.OrdinalIgnoreCase) ||
+             !(string.Equals(preClickTarget.Name, preExpected, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(preClickTarget.Name, preExpected + " by", StringComparison.OrdinalIgnoreCase))))
             throw new InvalidOperationException("The button changed before input. Capture the target again.");
-        if (RequiresApproval(command, liveTarget.Name, liveTarget.ControlType))
+        if (RequiresApproval(command, preClickTarget.Name, preClickTarget.ControlType))
             throw new InvalidOperationException("A sensitive control appeared under the cursor before clicking; capture again.");
 
-        ScreenCapture? capture;
-        byte[]? jpegBytes;
-        lock (_captureRegions)
+        // Tier 1: Cursorless UI Automation upgrade for single left clicks (never moves the user's OS cursor).
+        if (command.Action == "click" && TryInvokeCursorlessAtPoint(x, y, out var invokedTarget))
         {
-            _screenCaptures.TryGetValue(command.TaskId!, out capture);
-            _latestScreenshotJpeg.TryGetValue(command.TaskId!, out jpegBytes);
-        }
-        var safeHitName = ContainsCredentialLabel(liveTarget.Name) ? "[redacted]" : liveTarget.Name;
-        diagnostic = new PointerDispatchDiagnostic(
-            imageX, imageY, x, y, cursor.X, cursor.Y,
-            safeHitName, liveTarget.ControlType, liveTarget.AutomationId,
-            liveTarget.Bounds.X, liveTarget.Bounds.Y, liveTarget.Bounds.Width, liveTarget.Bounds.Height,
-            capture?.CaptureId ?? string.Empty, capture?.DpiX ?? 96, capture?.DpiY ?? 96);
-
-        if (jpegBytes is { Length: > 0 } && capture is not null)
-        {
-            var snapshot = new VisualGroundingSnapshot(
-                jpegBytes, capture.ImageWidth, capture.ImageHeight,
-                capture.ScreenLeft, capture.ScreenTop, capture.ScreenWidth, capture.ScreenHeight,
-                capture.CropLeft, capture.CropTop, capture.CropWidth, capture.CropHeight,
-                imageX, imageY, x, y, cursor.X, cursor.Y,
-                safeHitName, liveTarget.ControlType, liveTarget.AutomationId, liveTarget.Bounds,
-                capture.CaptureId, capture.WindowTitle, capture.DpiX, capture.DpiY, DateTimeOffset.UtcNow);
-            LatestGroundingDiagnostic = snapshot;
-            GroundingDiagnosticChanged?.Invoke(snapshot);
+            RecordPointerDiagnostics(command.TaskId!, imageX, imageY, x, y, x, y, invokedTarget, out var uiaDiag);
+            diagnostic = uiaDiag;
+            if (isDesktop)
+            {
+                lock (_captureRegions)
+                    _selectedWindows[command.TaskId!] = pointWindow;
+                var settleDeadline = Environment.TickCount64 + 120;
+                while (Environment.TickCount64 < settleDeadline && !DesktopWindows.IsForeground(pointWindow))
+                    Thread.Sleep(20);
+            }
+            return true;
         }
 
-        var right = command.Action == "right_click";
-        var down = new Input { Union = new InputUnion { Mouse = new MouseInput { Flags = right ? 0x0008u : 0x0002u } } };
-        var up = new Input { Union = new InputUnion { Mouse = new MouseInput { Flags = right ? 0x0010u : 0x0004u } } };
-        Input[] events = command.Action == "double_click" ? [down, up, down, up] : [down, up];
-        token.ThrowIfCancellationRequested();
-        var sent = SendInput((uint)events.Length, events, Marshal.SizeOf<Input>());
-        if (sent == 0)
-            throw new InvalidOperationException("Windows blocked the click. Check that the app is running at the same privilege level.");
-        if (sent != events.Length)
+        // Tier 3: Micro-blink fallback — save user cursor, click, and restore immediately.
+        var hadUserCursor = GetCursorPos(out var savedUserCursor);
+        try
         {
-            if (sent % 2 == 1) SendInput(1, [up], Marshal.SizeOf<Input>());
-            throw new InvalidOperationException("The partial click result is unknown. Stop without retry.");
+            if (!SetCursorPos(x, y))
+                throw new InvalidOperationException("Windows declined the cursor move.");
+
+            var afterMoveWindow = DesktopWindows.Read(WindowFromPoint(point));
+            if (afterMoveWindow is null || !pointWindow.SameWindow(afterMoveWindow) ||
+                (!bypassScreenshotFreshCheck && !IsObservationCurrent(command.TaskId!)) ||
+                !GetCursorPos(out var cursor) ||
+                Math.Abs(cursor.X - point.X) > 2 || Math.Abs(cursor.Y - point.Y) > 2)
+                throw new InvalidOperationException("The pointer or target changed before the click. A fresh capture is required.");
+
+            var liveTarget = GetElementAt(x, y);
+            if (command.ExpectedLabel is { } expected &&
+                (!string.Equals(liveTarget.ControlType, "ControlType.Button", StringComparison.OrdinalIgnoreCase) ||
+                 !(string.Equals(liveTarget.Name, expected, StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(liveTarget.Name, expected + " by", StringComparison.OrdinalIgnoreCase))))
+                throw new InvalidOperationException("The button changed before input. Capture the target again.");
+            if (RequiresApproval(command, liveTarget.Name, liveTarget.ControlType))
+                throw new InvalidOperationException("A sensitive control appeared under the cursor before clicking; capture again.");
+
+            RecordPointerDiagnostics(command.TaskId!, imageX, imageY, x, y, cursor.X, cursor.Y, liveTarget, out var ptrDiag);
+            diagnostic = ptrDiag;
+
+            _cursor.AnimateClick(x, y, command.Action ?? "click");
+            var right = command.Action == "right_click";
+            var down = new Input { Union = new InputUnion { Mouse = new MouseInput { Flags = right ? 0x0008u : 0x0002u } } };
+            var up = new Input { Union = new InputUnion { Mouse = new MouseInput { Flags = right ? 0x0010u : 0x0004u } } };
+            Input[] events = command.Action == "double_click" ? [down, up, down, up] : [down, up];
+            token.ThrowIfCancellationRequested();
+            var sent = SendInput((uint)events.Length, events, Marshal.SizeOf<Input>());
+            if (sent == 0)
+                throw new InvalidOperationException("Windows blocked the click. Check that the app is running at the same privilege level.");
+            if (sent != events.Length)
+            {
+                if (sent % 2 == 1) SendInput(1, [up], Marshal.SizeOf<Input>());
+                throw new InvalidOperationException("The partial click result is unknown. Stop without retry.");
+            }
+            Thread.Sleep(10);
+        }
+        finally
+        {
+            if (hadUserCursor && !_gate.IsTaskPaused(command.TaskId!))
+                _ = SetCursorPos(savedUserCursor.X, savedUserCursor.Y);
         }
 
         if (isDesktop)
@@ -2505,72 +2674,118 @@ public sealed class VisualDesktopController
         return true;
     }
 
-    private static bool SendDrag(int x, int y, int toX, int toY, CancellationToken token)
+    private bool SendDrag(string taskId, int x, int y, int toX, int toY, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!SetCursorPos(x, y)) return false;
-        token.ThrowIfCancellationRequested();
-        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+        var hadUserCursor = GetCursorPos(out var savedUserCursor);
+        _cursor.AnimateDrag(x, y, toX, toY, 220);
         try
         {
-            const int steps = 8;
-            for (var step = 1; step <= steps; step++)
+            if (!SetCursorPos(x, y)) return false;
+            token.ThrowIfCancellationRequested();
+            mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+            try
+            {
+                const int steps = 8;
+                for (var step = 1; step <= steps; step++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var nextX = x + (toX - x) * step / steps;
+                    var nextY = y + (toY - y) * step / steps;
+                    SetCursorPos(nextX, nextY);
+                    Thread.Sleep(20);
+                }
+                return true;
+            }
+            finally
+            {
+                mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+            }
+        }
+        finally
+        {
+            if (hadUserCursor && !_gate.IsTaskPaused(taskId))
+                _ = SetCursorPos(savedUserCursor.X, savedUserCursor.Y);
+        }
+    }
+
+    private bool SendScroll(string taskId, int x, int y, int horizontal, int vertical, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (vertical is < -1200 or > 1200 || horizontal is < -1200 or > 1200)
+            return false;
+        var hadUserCursor = GetCursorPos(out var savedUserCursor);
+        _cursor.AnimateScroll(x, y, horizontal, vertical);
+        try
+        {
+            if (!SetCursorPos(x, y)) return false;
+            if (vertical != 0)
             {
                 token.ThrowIfCancellationRequested();
-                var nextX = x + (toX - x) * step / steps;
-                var nextY = y + (toY - y) * step / steps;
-                SetCursorPos(nextX, nextY);
-                Thread.Sleep(20);
+                mouse_event(0x0800, 0, 0, unchecked((uint)vertical), UIntPtr.Zero);
+            }
+            if (horizontal != 0)
+            {
+                token.ThrowIfCancellationRequested();
+                mouse_event(0x1000, 0, 0, unchecked((uint)horizontal), UIntPtr.Zero);
+            }
+            Thread.Sleep(10);
+            return true;
+        }
+        finally
+        {
+            if (hadUserCursor && !_gate.IsTaskPaused(taskId))
+                _ = SetCursorPos(savedUserCursor.X, savedUserCursor.Y);
+        }
+    }
+
+    private bool SendText(string? text, CancellationToken token)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length > MaxTextLength) return false;
+        int? focusX = null;
+        int? focusY = null;
+        try
+        {
+            var focusedRect = AutomationElement.FocusedElement?.Current.BoundingRectangle ?? RectEmpty;
+            if (!focusedRect.IsEmpty && focusedRect.Width >= 2 && focusedRect.Height >= 2)
+            {
+                focusX = (int)Math.Round(focusedRect.Left + Math.Min(focusedRect.Width / 2.0, 48.0));
+                focusY = (int)Math.Round(focusedRect.Top + focusedRect.Height / 2.0);
+            }
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
+        {
+        }
+
+        _cursor.SetTyping(true, focusX, focusY);
+        try
+        {
+            foreach (var character in text)
+            {
+                token.ThrowIfCancellationRequested();
+                var down = new Input
+                {
+                    Type = 1,
+                    Union = new InputUnion
+                    {
+                        Keyboard = new KeyboardInput { VirtualKey = 0, ScanCode = character, Flags = 0x0004 }
+                    }
+                };
+                var up = down;
+                up.Union.Keyboard.Flags |= 0x0002;
+                if (SendInput(1, new[] { down }, Marshal.SizeOf<Input>()) != 1 ||
+                    SendInput(1, new[] { up }, Marshal.SizeOf<Input>()) != 1)
+                    return false;
             }
             return true;
         }
         finally
         {
-            mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+            _cursor.SetTyping(false);
         }
     }
 
-    private static bool SendScroll(int x, int y, int horizontal, int vertical, CancellationToken token)
-    {
-        token.ThrowIfCancellationRequested();
-        if (!SetCursorPos(x, y)) return false;
-        if (vertical is < -1200 or > 1200 || horizontal is < -1200 or > 1200)
-            return false;
-        if (vertical != 0)
-        {
-            token.ThrowIfCancellationRequested();
-            mouse_event(0x0800, 0, 0, unchecked((uint)vertical), UIntPtr.Zero);
-        }
-        if (horizontal != 0)
-        {
-            token.ThrowIfCancellationRequested();
-            mouse_event(0x1000, 0, 0, unchecked((uint)horizontal), UIntPtr.Zero);
-        }
-        return true;
-    }
-
-    private static bool SendText(string? text, CancellationToken token)
-    {
-        if (string.IsNullOrEmpty(text) || text.Length > MaxTextLength) return false;
-        foreach (var character in text)
-        {
-            token.ThrowIfCancellationRequested();
-            var down = new Input
-            {
-                Type = 1,
-                Union = new InputUnion
-                {
-                    Keyboard = new KeyboardInput { VirtualKey = 0, ScanCode = character, Flags = 0x0004 }
-                }
-            };
-            var up = down;
-            up.Union.Keyboard.Flags |= 0x0002;
-            if (SendInput(1, new[] { down }, Marshal.SizeOf<Input>()) != 1 ||
-                SendInput(1, new[] { up }, Marshal.SizeOf<Input>()) != 1)
-                return false;
-        }
-        return true;
-    }
+    private static readonly System.Windows.Rect RectEmpty = System.Windows.Rect.Empty;
 
     private static bool SendKey(string? keySequence, CancellationToken token)
     {

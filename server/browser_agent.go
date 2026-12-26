@@ -1691,8 +1691,38 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	}
 
 	prevSentHash := ""
+	lastPreDecisionPlaybackHash := ""
 	decisionStates := map[string]bool{}
 	currentApproachNote := "initial semantic exploration"
+
+	tryVerifyPlaybackAndFinish := func(routeReason string) bool {
+		if !c.WantsPlay || (c.TargetSite != "" && !originHostMatches(world.URL, c.TargetSite)) {
+			return false
+		}
+		plRep, plData, _, plErr := execStep(command{Operation: "check_playback"}, routeReason, "none")
+		if plErr != nil || !plRep.OK || plData.Playback == nil || !plData.Playback.Playing || !plData.Playback.Advancing || plData.Playback.Paused {
+			return false
+		}
+		p := plData.Playback
+		if c.PlaybackRate > 0 && math.Abs(p.PlaybackRate-c.PlaybackRate) > 0.005 {
+			srRep, srData, _, srErr := execStep(command{Operation: "set_playback_rate", Rate: c.PlaybackRate}, routeReason+"_rate", "none")
+			sp := srData.Playback
+			if srErr != nil || !srRep.OK || sp == nil || !sp.Playing || !sp.Advancing || sp.Paused || math.Abs(sp.PlaybackRate-c.PlaybackRate) > 0.005 {
+				return false
+			}
+			p = sp
+			setMilestone(cp, "playback_rate", "verified", fmt.Sprintf("Verified %gx speed", p.PlaybackRate))
+			cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:set_playback_rate")
+		}
+		setMilestone(cp, "playback_started", "verified", "Playback advancing")
+		cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:check_playback")
+		msg := "Playing " + firstNonEmpty(c.SearchQuery, firstNonEmpty(world.Title, "media"))
+		if c.PlaybackRate > 0 {
+			msg += fmt.Sprintf(" at %gx", p.PlaybackRate)
+		}
+		finishOK(msg+".", firstNonEmpty(providerUsed, "none"))
+		return true
+	}
 
 	// Helper: ask Luna Decisions API (compact ~120-200 tokens, zero reasoning output)
 	// to pick one observed control ref (eN), finish, or fall back to full planner.
@@ -2030,6 +2060,26 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			world.Memory.EscalationReason = escReason
 		}
 
+		// Before letting Decisions click a player control, verify whether media is already advancing.
+		if c.WantsPlay && world.StateHash != lastPreDecisionPlaybackHash &&
+			(world.LastPlayback == nil || !world.LastPlayback.Playing || !world.LastPlayback.Advancing || world.LastPlayback.Paused) {
+			shouldCheckPlayback := strings.Contains(strings.ToLower(world.URL), "/watch")
+			if !shouldCheckPlayback && len(world.Memory.RecentActions) > 0 {
+				lastAct := world.Memory.RecentActions[len(world.Memory.RecentActions)-1]
+				lowTarget := strings.ToLower(lastAct.Target + " " + lastAct.Summary)
+				if lastAct.Operation == "wait_for_condition" ||
+					(lastAct.Operation == "click_element" && (strings.Contains(lowTarget, "play") || strings.Contains(lowTarget, "resume") || strings.Contains(lowTarget, "watch"))) {
+					shouldCheckPlayback = true
+				}
+			}
+			if shouldCheckPlayback {
+				lastPreDecisionPlaybackHash = world.StateHash
+				if tryVerifyPlaybackAndFinish("verify_player_before_decisions") {
+					return
+				}
+			}
+		}
+
 		// General any-website Decisions-first fast action selector (saves heavy Responses tokens!).
 		// Runs when Decisions is enabled, no research synthesis/typing is forced, and clickable controls exist.
 		needsFreeFormPlanner := world.Research != nil && (world.Research.Intent.IsComparison || world.Research.Intent.IsResearch)
@@ -2088,6 +2138,9 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 						}
 						if dErr != nil || dRep.ErrorCode == "action_outcome_unknown" {
 							_, _, _, _ = execStep(command{Operation: "observe"}, "reconcile_after_unknown", "none")
+							if tryVerifyPlaybackAndFinish("reconcile_playback_after_unknown") {
+								return
+							}
 							finishPartialOrFail("partially_completed", "Could not confirm the browser action. It was not repeated.", "action_outcome_unknown")
 							return
 						}
@@ -2458,6 +2511,9 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				case "action_outcome_unknown":
 					// Reconcile once with read-only observe; do not retry the mutating action blindly.
 					_, _, _, _ = execStep(command{Operation: "observe"}, "reconcile_after_unknown", "none")
+					if tryVerifyPlaybackAndFinish("reconcile_playback_after_unknown") {
+						return
+					}
 					finishPartialOrFail("partially_completed", reply.Message, "action_outcome_unknown")
 					return
 				case "stale_observation":

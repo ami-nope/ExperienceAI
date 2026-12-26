@@ -775,3 +775,157 @@ func TestCheckPlaybackAutoAppliesRequestedRate(t *testing.T) {
 		t.Fatalf("expected applied playback rate 2.0, got %v", r)
 	}
 }
+
+func TestClassifierStripsSiteTailFromSearchQuery(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"search for the vampire diaries on Netflix and play it", "the vampire diaries"},
+		{"play the vampire diaries on Netflix at 1.5x", "the vampire diaries"},
+		{"play the vampire diaries at 1.5x on Netflix", "the vampire diaries"},
+	}
+	for _, tc := range cases {
+		got := classifyTaskWithContext(tc.input, defaultVisualAIConfig(), browserServiceContext{})
+		if got.SearchQuery != tc.want {
+			t.Fatalf("input %q: expected SearchQuery %q, got %q (full=%+v)", tc.input, tc.want, got.SearchQuery, got)
+		}
+	}
+}
+
+func TestBrowserAgentVerifiesPlaybackBeforeDecisionsOnWatchPage(t *testing.T) {
+	decisionsCalled := atomic.Bool{}
+	plannerCalled := atomic.Bool{}
+	decisionsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		decisionsCalled.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"d1","choice":"e1","confidence":0.99}`))
+	}))
+	defer decisionsSrv.Close()
+
+	plannerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plannerCalled.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"p1","output":[{"type":"message","content":[{"type":"output_text","text":"{}"}]}]}`))
+	}))
+	defer plannerSrv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = plannerSrv.URL
+	b.visualAICfg.decisionsEnabled = true
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+	_ = decisionsSrv
+
+	var clickCalls atomic.Int32
+	var checkCalls atomic.Int32
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "observe":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-watch",
+				"page_url":       "https://www.netflix.com/watch/800001",
+				"page_title":     "The Vampire Diaries - Netflix",
+				"world":          map[string]any{"stateHash": "h-watch"},
+				"elements": []map[string]any{
+					{"name": "Pause", "role": "button", "automationId": "e1", "enabled": true},
+					{"name": "Mute", "role": "button", "automationId": "e2", "enabled": true},
+				},
+			})}, true, nil
+		case "play_media":
+			return commandReply{OK: false, ErrorCode: "dom_element_not_found", Message: "no deterministic play button"}, true, nil
+		case "check_playback":
+			checkCalls.Add(1)
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-chk",
+				"page_url":       "https://www.netflix.com/watch/800001",
+				"page_title":     "The Vampire Diaries - Netflix",
+				"playback":       map[string]any{"playing": true, "paused": false, "advancing": true, "playbackRate": 1.0, "currentTime": 10, "duration": 2500},
+				"world":          map[string]any{"stateHash": "h-watch-chk"},
+			})}, true, nil
+		case "click_element":
+			clickCalls.Add(1)
+			return commandReply{OK: true}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-watch-check", "Open Netflix and play The Vampire Diaries", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status != "completed" {
+		t.Fatalf("expected completed status, got %s reason=%s err=%s", st.Status, st.TerminationReason, st.Error)
+	}
+	if checkCalls.Load() == 0 {
+		t.Fatalf("expected check_playback before decisions")
+	}
+	if clickCalls.Load() != 0 || decisionsCalled.Load() {
+		t.Fatalf("expected no click/decisions call on advancing /watch/ player (clicks=%d, decisions=%v)", clickCalls.Load(), decisionsCalled.Load())
+	}
+}
+
+func TestBrowserAgentReconcilesPlaybackAfterActionOutcomeUnknown(t *testing.T) {
+	plannerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"p1","output":[{"type":"function_call","name":"browser_dom_action","arguments":"{\"operation\":\"click_element\",\"element_id\":\"e1\",\"target\":\"Play\"}"}]}`))
+	}))
+	defer plannerSrv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = plannerSrv.URL
+	b.visualAICfg.decisionsEnabled = false
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	var obsCalls atomic.Int32
+	var checkCalls atomic.Int32
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "observe":
+			n := obsCalls.Add(1)
+			url := "https://www.netflix.com/browse"
+			if n >= 3 {
+				url = "https://www.netflix.com/watch/800001"
+			}
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": fmt.Sprintf("obs-%d", n),
+				"page_url":       url,
+				"page_title":     "The Vampire Diaries - Netflix",
+				"world":          map[string]any{"stateHash": fmt.Sprintf("h-%d", n)},
+				"elements": []map[string]any{
+					{"name": "Play", "role": "button", "automationId": "e1", "enabled": true},
+				},
+			})}, true, nil
+		case "play_media":
+			return commandReply{OK: false, ErrorCode: "dom_element_not_found", Message: "no deterministic play button"}, true, nil
+		case "click_element":
+			return commandReply{OK: false, ErrorCode: "action_outcome_unknown", Message: "No verified change after click."}, true, nil
+		case "check_playback":
+			checkCalls.Add(1)
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-chk-rec",
+				"page_url":       "https://www.netflix.com/watch/800001",
+				"page_title":     "The Vampire Diaries - Netflix",
+				"playback":       map[string]any{"playing": true, "paused": false, "advancing": true, "playbackRate": 1.0, "currentTime": 4, "duration": 2500},
+				"world":          map[string]any{"stateHash": "h-chk-rec"},
+			})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-rec-play", "Open Netflix and play The Vampire Diaries", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status != "completed" {
+		t.Fatalf("expected completed after playback reconciliation, got %s reason=%s err=%s", st.Status, st.TerminationReason, st.Error)
+	}
+	if checkCalls.Load() == 0 {
+		t.Fatalf("expected check_playback during reconcile_after_unknown")
+	}
+}

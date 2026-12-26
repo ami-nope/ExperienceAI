@@ -1,0 +1,109 @@
+<Window x:Class="ExperienceAI.AgentCursorOverlay"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="120" Height="120"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        Topmost="True" ShowInTaskbar="False" ShowActivated="False"
+        Focusable="False" IsHitTestVisible="False" ResizeMode="NoResize"
+        UseLayoutRounding="True">
+    <Canvas x:Name="RootCanvas" Width="120" Height="120" Opacity="0" IsHitTestVisible="False">
+        <!-- Click ripple rings centered at hotspot (40, 40) -->
+        <Ellipse x:Name="RipplePrimary"
+                 Canvas.Left="20" Canvas.Top="20"
+                 Width="40" Height="40"
+                 Stroke="#C49BFF" StrokeThickness="2"
+                 Opacity="0" RenderTransformOrigin="0.5,0.5">
+            <Ellipse.Effect>
+                <DropShadowEffect Color="#9E7BFF" BlurRadius="6" ShadowDepth="0" Opacity="0.8"/>
+            </Ellipse.Effect>
+            <Ellipse.RenderTransform>
+                <ScaleTransform x:Name="RipplePrimaryScale" ScaleX="0.25" ScaleY="0.25"/>
+            </Ellipse.RenderTransform>
+        </Ellipse>
+
+        <Ellipse x:Name="RippleSecondary"
+                 Canvas.Left="20" Canvas.Top="20"
+                 Width="40" Height="40"
+                 Stroke="#7AEBFF" StrokeThickness="1.75"
+                 Opacity="0" RenderTransformOrigin="0.5,0.5">
+            <Ellipse.Effect>
+                <DropShadowEffect Color="#6CE6FF" BlurRadius="5" ShadowDepth="0" Opacity="0.75"/>
+            </Ellipse.Effect>
+            <Ellipse.RenderTransform>
+                <ScaleTransform x:Name="RippleSecondaryScale" ScaleX="0.25" ScaleY="0.25"/>
+            </Ellipse.RenderTransform>
+        </Ellipse>
+
+        <!-- Scroll direction pulse indicator -->
+        <Border x:Name="ScrollPulse"
+                Canvas.Left="48" Canvas.Top="48"
+                Width="10" Height="10" CornerRadius="5"
+                Background="#99C49BFF" BorderBrush="#DDF0E6FF" BorderThickness="1"
+                Opacity="0">
+            <Border.RenderTransform>
+                <TranslateTransform x:Name="ScrollPulseShift" X="0" Y="0"/>
+            </Border.RenderTransform>
+            <Border.Effect>
+                <DropShadowEffect Color="#B88CFF" BlurRadius="5" ShadowDepth="0" Opacity="0.85"/>
+            </Border.Effect>
+        </Border>
+
+        <!-- Cute Windows-sized curved purplish pointer with tip at (40, 40) -->
+        <Canvas x:Name="CursorHolder" Canvas.Left="39" Canvas.Top="39" Width="18" Height="22"
+                RenderTransformOrigin="0.06,0.05">
+            <Canvas.RenderTransform>
+                <TransformGroup>
+                    <ScaleTransform x:Name="CursorScale" ScaleX="1" ScaleY="1"/>
+                    <RotateTransform x:Name="CursorTilt" Angle="0"/>
+                    <TranslateTransform x:Name="CursorBob" X="0" Y="0"/>
+                </TransformGroup>
+            </Canvas.RenderTransform>
+            <Path x:Name="CursorPath"
+                  Data="M 1.2,1.6 C 1.0,0.4 2.1,-0.1 3.1,0.7 L 14.3,10.2 C 15.5,11.2 14.9,13.0 13.3,13.0 L 8.9,13.1 C 8.1,13.1 7.6,13.6 7.3,14.3 L 5.1,19.4 C 4.5,20.7 2.6,20.5 2.4,19.0 L 1.2,1.6 Z"
+                  Stroke="#F6EEFF" StrokeThickness="1.3"
+                  StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round">
+                <Path.Fill>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0.9,1">
+                        <GradientStop Color="#DFC2FF" Offset="0.0"/>
+                        <GradientStop Color="#9F7BFF" Offset="0.45"/>
+                        <GradientStop Color="#734EE8" Offset="1.0"/>
+                    </LinearGradientBrush>
+                </Path.Fill>
+                <Path.Effect>
+                    <DropShadowEffect Color="#B88CFF" BlurRadius="4.5" ShadowDepth="0" Opacity="0.9"/>
+                </Path.Effect>
+            </Path>
+        </Canvas>
+
+        <!-- Cute mini typing pill -->
+        <Border x:Name="TypingPill"
+                Canvas.Left="58" Canvas.Top="56"
+                CornerRadius="9"
+                Background="#CC16132B"
+                BorderBrush="#77B89BFF"
+                BorderThickness="1"
+                Padding="6,4"
+                Opacity="0">
+            <Border.Effect>
+                <DropShadowEffect Color="#0B071A" BlurRadius="8" ShadowDepth="2" Opacity="0.45"/>
+            </Border.Effect>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Ellipse Width="4" Height="4" Fill="#8BE9FD" Margin="0,0,3,0">
+                    <Ellipse.RenderTransform>
+                        <TranslateTransform x:Name="TypingDot1" Y="0"/>
+                    </Ellipse.RenderTransform>
+                </Ellipse>
+                <Ellipse Width="4" Height="4" Fill="#C19EFF" Margin="0,0,3,0">
+                    <Ellipse.RenderTransform>
+                        <TranslateTransform x:Name="TypingDot2" Y="0"/>
+                    </Ellipse.RenderTransform>
+                </Ellipse>
+                <Ellipse Width="4" Height="4" Fill="#F59BE8">
+                    <Ellipse.RenderTransform>
+                        <TranslateTransform x:Name="TypingDot3" Y="0"/>
+                    </Ellipse.RenderTransform>
+                </Ellipse>
+            </StackPanel>
+        </Border>
+    </Canvas>
+</Window>

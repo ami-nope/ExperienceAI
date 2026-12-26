@@ -55,6 +55,7 @@ type aiConfig struct {
 	fallbackModel        string
 	endpoint             string
 	requestTimeout       time.Duration
+	maxRetryWait         time.Duration
 	maxOutputTokens      int
 	maxConcurrent        int
 	historyTurns         int
@@ -81,10 +82,15 @@ func loadAIConfig() (aiConfig, error) {
 	if cfg.requestTimeout, err = envSeconds("AI_REQUEST_TIMEOUT_SECONDS", 35, 5, 120); err != nil {
 		return aiConfig{}, err
 	}
+	retryWaitMS, err := envBoundedInt("GEMINI_MAX_RETRY_WAIT_MS", 2500, 250, 15000)
+	if err != nil {
+		return aiConfig{}, err
+	}
+	cfg.maxRetryWait = time.Duration(retryWaitMS) * time.Millisecond
 	if cfg.maxOutputTokens, err = envBoundedInt("AI_MAX_OUTPUT_TOKENS", 4096, 256, 8192); err != nil {
 		return aiConfig{}, err
 	}
-	if cfg.maxConcurrent, err = envBoundedInt("AI_MAX_CONCURRENT_REQUESTS", 2, 1, 32); err != nil {
+	if cfg.maxConcurrent, err = envBoundedInt("AI_MAX_CONCURRENT_REQUESTS", 4, 1, 32); err != nil {
 		return aiConfig{}, err
 	}
 	if cfg.historyTurns, err = envBoundedInt("AI_HISTORY_TURNS", 8, 1, 100); err != nil {
@@ -148,8 +154,9 @@ func defaultAIConfig() aiConfig {
 		model:                defaultAIModel,
 		endpoint:             "https://generativelanguage.googleapis.com/v1beta",
 		requestTimeout:       35 * time.Second,
+		maxRetryWait:         2500 * time.Millisecond,
 		maxOutputTokens:      4096,
-		maxConcurrent:        2,
+		maxConcurrent:        4,
 		historyTurns:         8,
 		sessionTTL:           time.Hour,
 		maxSessions:          64,
@@ -487,6 +494,15 @@ type geminiClient struct {
 	model           string
 	fallbackModel   string
 	maxOutputTokens int
+	maxRetryWait    time.Duration
+}
+
+type cloudRetryStats struct {
+	Attempts       int
+	Retries        int
+	RetryWaitMS    int64
+	LastHTTPStatus int
+	FallbackUsed   bool
 }
 
 type providerError struct {
@@ -546,6 +562,7 @@ func newGeminiClient(cfg aiConfig) *geminiClient {
 		model:           cfg.model,
 		fallbackModel:   cfg.fallbackModel,
 		maxOutputTokens: cfg.maxOutputTokens,
+		maxRetryWait:    cfg.maxRetryWait,
 	}
 }
 
@@ -830,6 +847,30 @@ func (c *geminiClient) generateTextForTyping(ctx context.Context, prompt string,
 	return text, usedModel, elapsedMS, nil
 }
 
+func (c *geminiClient) generateMultilineTextForTyping(ctx context.Context, prompt string, detailed bool) (string, string, int64, error) {
+	maxTokens := 384
+	if detailed {
+		maxTokens = 768
+	}
+	instruction := "Generate ONLY the exact plain text ready to type directly into the user's document or editor. Bullet lists and normal line breaks are allowed. Do not include any preamble, explanation, outro, or markdown code fences."
+	started := time.Now()
+	response, usedModel, err := c.generateToolFree(
+		ctx, c.model, []geminiContent{textContent("user", prompt)}, instruction, maxTokens, 0.7,
+	)
+	elapsedMS := time.Since(started).Milliseconds()
+	if err != nil {
+		return "", usedModel, elapsedMS, err
+	}
+	if len(response.Candidates) == 0 {
+		return "", usedModel, elapsedMS, errors.New("Gemini returned no candidate text to type")
+	}
+	text := sanitizeMultilineGeneratedText(visibleText(response.Candidates[0].Content))
+	if text == "" {
+		return "", usedModel, elapsedMS, errors.New("Gemini returned empty text to type")
+	}
+	return text, usedModel, elapsedMS, nil
+}
+
 func (c *geminiClient) generateWithToolSet(
 	ctx context.Context,
 	model string,
@@ -929,25 +970,69 @@ func (c *geminiClient) generateWithToolSetMeasuredOptions(
 		return result, err
 	}
 
+	maxWait := c.maxRetryWait
+	if maxWait <= 0 {
+		maxWait = 2500 * time.Millisecond
+	}
+	var lastRetryStats cloudRetryStats
+	_ = lastRetryStats
+
 	for attempt := 0; attempt < 2; attempt++ {
 		result, err := generate(activeModel)
+		lastRetryStats.Attempts++
 		if err == nil {
+			lastRetryStats.LastHTTPStatus = http.StatusOK
 			return result, activeModel, diagnostics, nil
 		}
 		var apiErr *providerError
-		if !errors.As(err, &apiErr) || (apiErr.status != http.StatusTooManyRequests && apiErr.status != http.StatusServiceUnavailable) {
+		if !errors.As(err, &apiErr) {
+			return geminiResponse{}, activeModel, diagnostics, err
+		}
+		lastRetryStats.LastHTTPStatus = apiErr.status
+		if apiErr.status != http.StatusTooManyRequests && apiErr.status != http.StatusServiceUnavailable {
 			return geminiResponse{}, activeModel, diagnostics, err
 		}
 		if attempt == 0 {
-			if waitErr := waitForRetry(ctx, apiErr.retryAfter); waitErr != nil {
+			// If Retry-After exceeds our cap and we have a fallback model, skip waiting and fail over right away.
+			if apiErr.retryAfter > maxWait && c.fallbackModel != "" && activeModel != c.fallbackModel {
+				lastRetryStats.Retries++
+				lastRetryStats.FallbackUsed = true
+				fallbackResult, fallbackErr := generate(c.fallbackModel)
+				lastRetryStats.Attempts++
+				if fallbackErr == nil {
+					lastRetryStats.LastHTTPStatus = http.StatusOK
+					return fallbackResult, c.fallbackModel, diagnostics, nil
+				}
+				var fbErr *providerError
+				if errors.As(fallbackErr, &fbErr) {
+					lastRetryStats.LastHTTPStatus = fbErr.status
+				}
+				return geminiResponse{}, c.fallbackModel, diagnostics, fallbackErr
+			}
+			waitDelay := apiErr.retryAfter
+			if waitDelay > maxWait {
+				waitDelay = maxWait
+			}
+			lastRetryStats.Retries++
+			waitStarted := time.Now()
+			if waitErr := waitForRetry(ctx, waitDelay); waitErr != nil {
+				lastRetryStats.RetryWaitMS += time.Since(waitStarted).Milliseconds()
 				return geminiResponse{}, activeModel, diagnostics, waitErr
 			}
+			lastRetryStats.RetryWaitMS += time.Since(waitStarted).Milliseconds()
 			continue
 		}
 		if c.fallbackModel != "" && activeModel != c.fallbackModel {
+			lastRetryStats.FallbackUsed = true
 			fallbackResult, fallbackErr := generate(c.fallbackModel)
+			lastRetryStats.Attempts++
 			if fallbackErr == nil {
+				lastRetryStats.LastHTTPStatus = http.StatusOK
 				return fallbackResult, c.fallbackModel, diagnostics, nil
+			}
+			var fbErr *providerError
+			if errors.As(fallbackErr, &fbErr) {
+				lastRetryStats.LastHTTPStatus = fbErr.status
 			}
 			return geminiResponse{}, c.fallbackModel, diagnostics, fallbackErr
 		}
@@ -1305,10 +1390,28 @@ func (c *geminiClient) runChatWithInstruction(
 	for generation := 0; generation < maxFunctionRounds+2; generation++ {
 		useTools := generation < maxFunctionRounds && toolCallCount < maxCalls
 		inferStarted := time.Now()
-		providerResponse, usedModel, err := c.generateWithInstructionLimit(
-			ctx, activeModel, contents, useTools, instruction, maxOutputTokens,
+		providerResponse, usedModel, diags, err := c.generateWithToolSetMeasuredLimit(
+			ctx, activeModel, contents, useTools, instruction, nativeGeminiTools(), maxOutputTokens, nil, nil,
 		)
 		run.latency.AIInferenceMS += time.Since(inferStarted).Milliseconds()
+		run.latency.CloudAttempts += len(diags)
+		if len(diags) > 1 {
+			run.latency.CloudRetries += len(diags) - 1
+			var reqSum int64
+			for _, d := range diags {
+				reqSum += d.LatencyMS
+			}
+			waitMS := time.Since(inferStarted).Milliseconds() - reqSum
+			if waitMS > 0 {
+				run.latency.CloudRetryWaitMS += waitMS
+			}
+		}
+		if len(diags) > 0 {
+			run.latency.CloudLastHTTPStatus = diags[len(diags)-1].ProviderHTTPStatus
+		}
+		if usedModel != activeModel && usedModel != "" {
+			run.latency.CloudFallbackUsed = true
+		}
 		run.model = usedModel
 		activeModel = usedModel
 		if err != nil {
@@ -1725,14 +1828,31 @@ func commandForFunction(call geminiFunctionCall) (command, json.RawMessage, erro
 		}
 		return requested, args, nil
 	case "type_text":
-		if err := validateKeys([]string{"text"}, "app", "window_title"); err != nil {
+		if err := validateKeys([]string{"text"}, "app", "window_title", "operation"); err != nil {
 			return command{}, args, err
 		}
+		var op string
+		if _, exists := call.Args["operation"]; exists {
+			op, err = stringValue("operation", "multiline")
+			if err != nil {
+				return command{}, args, err
+			}
+		}
 		text, err := readRawString("text")
-		if err != nil || text == "" || len(text) > 4000 || hasControlChar(text) {
+		invalidCtrl := hasControlChar(text)
+		if op == "multiline" {
+			invalidCtrl = false
+			for _, ch := range text {
+				if ch < 0x20 && ch != '\n' {
+					invalidCtrl = true
+					break
+				}
+			}
+		}
+		if err != nil || text == "" || len(text) > 4000 || invalidCtrl {
 			return command{}, args, errors.New("text must be 1-4000 characters without control characters")
 		}
-		requested := command{Command: call.Name, Text: text}
+		requested := command{Command: call.Name, Text: text, Operation: op}
 		if _, exists := call.Args["app"]; exists {
 			requested.App, err = stringValue("app", mapKeys(nativeApps)...)
 			if err != nil {

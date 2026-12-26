@@ -649,7 +649,7 @@ internal sealed class NativeApplicationCapability(
             return ListFolderContents(command, folder);
         try
         {
-            var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "explorer.exe"))
+            var startInfo = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"))
             {
                 UseShellExecute = false
             };
@@ -676,7 +676,7 @@ internal sealed class NativeApplicationCapability(
             return Failure(command, "operation must be open or list.", "invalid_folder_operation");
         try
         {
-            var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "explorer.exe"))
+            var startInfo = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"))
             {
                 UseShellExecute = false
             };
@@ -851,7 +851,7 @@ internal sealed class NativeApplicationCapability(
 
         if (application.IsPackaged)
         {
-            var packageInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "explorer.exe"))
+            var packageInfo = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"))
             {
                 UseShellExecute = true
             };

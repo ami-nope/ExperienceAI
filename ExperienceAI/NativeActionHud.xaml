@@ -4,47 +4,120 @@
         xmlns:local="clr-namespace:ExperienceAI"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ShowActivated="False"
-        ResizeMode="NoResize" SizeToContent="WidthAndHeight">
-    <Border x:Name="OuterFrame" CornerRadius="17" Padding="1.5" Margin="8" Opacity="0"
+        ResizeMode="NoResize" SizeToContent="WidthAndHeight" UseLayoutRounding="True">
+    <Window.Resources>
+        <Style x:Key="CapsuleCancelButton" TargetType="Button">
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Foreground" Value="#FFE5EC"/>
+            <Setter Property="Background" Value="#36F26D8B"/>
+            <Setter Property="BorderBrush" Value="#6EFF9DB5"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="11,5"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Pill"
+                                CornerRadius="14"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <Path Data="M1,1 L7,7 M7,1 L1,7"
+                                      Stroke="{TemplateBinding Foreground}"
+                                      StrokeThickness="1.6"
+                                      StrokeStartLineCap="Round"
+                                      StrokeEndLineCap="Round"
+                                      Width="8" Height="8"
+                                      Margin="0,0,5,0"
+                                      VerticalAlignment="Center"/>
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Pill" Property="Background" Value="#52F26D8B"/>
+                                <Setter TargetName="Pill" Property="BorderBrush" Value="#9EFFB0C3"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Pill" Property="Background" Value="#6BF26D8B"/>
+                                <Setter TargetName="Pill" Property="Opacity" Value="0.9"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Pill" Property="Opacity" Value="0.5"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Border x:Name="OuterFrame" CornerRadius="26" Padding="1.25" Margin="14,0,14,16" Opacity="0"
             RenderTransformOrigin="0.5,0.5">
         <Border.RenderTransform>
-            <TranslateTransform x:Name="SlideTransform" Y="12"/>
+            <TranslateTransform x:Name="SlideTransform" Y="-14"/>
         </Border.RenderTransform>
+        <Border.Effect>
+            <DropShadowEffect Color="#080514" BlurRadius="18" ShadowDepth="5" Opacity="0.42"/>
+        </Border.Effect>
         <Border.Background>
             <LinearGradientBrush x:Name="SpectrumBorder" StartPoint="0,0" EndPoint="1,1"
                                  SpreadMethod="Reflect">
                 <LinearGradientBrush.RelativeTransform>
                     <TranslateTransform x:Name="BorderShift" X="0" Y="0"/>
                 </LinearGradientBrush.RelativeTransform>
-                <GradientStop Color="#4EEBFF" Offset="0.0"/>
-                <GradientStop Color="#9E8CFF" Offset="0.33"/>
-                <GradientStop Color="#F08CE8" Offset="0.66"/>
-                <GradientStop Color="#63F0E3" Offset="1.0"/>
+                <GradientStop Color="#B84EEBFF" Offset="0.0"/>
+                <GradientStop Color="#CC9E8CFF" Offset="0.33"/>
+                <GradientStop Color="#C8F08CE8" Offset="0.66"/>
+                <GradientStop Color="#B863F0E3" Offset="1.0"/>
             </LinearGradientBrush>
         </Border.Background>
-        <Border Background="#EB0F1B2B" CornerRadius="15.5" ClipToBounds="True">
+        <Border CornerRadius="24.75" ClipToBounds="True" BorderBrush="#24FFFFFF" BorderThickness="1">
+            <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#A816142C" Offset="0.0"/>
+                    <GradientStop Color="#980D1122" Offset="1.0"/>
+                </LinearGradientBrush>
+            </Border.Background>
             <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="2.5"/>
-                </Grid.RowDefinitions>
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="12,9,12,8">
-                    <local:AnimatedLogo x:Name="Logo" Width="34" Height="34" Margin="0,0,11,0"
-                                        IsOrchestrating="True"/>
-                    <StackPanel Margin="0,0,14,0" MaxWidth="250" VerticalAlignment="Center">
-                        <TextBlock x:Name="ActionText" Text="Working..." Foreground="#F5F3FF"
-                                   FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                        <TextBlock x:Name="TargetText" Text="" Foreground="#B4C7DC"
-                                   FontSize="11" TextTrimming="CharacterEllipsis"/>
+                <!-- Subtle top glass specular highlight -->
+                <Rectangle Height="1" VerticalAlignment="Top" HorizontalAlignment="Stretch"
+                           Margin="26,0,26,0" RadiusX="0.5" RadiusY="0.5" Opacity="0.22"
+                           IsHitTestVisible="False">
+                    <Rectangle.Fill>
+                        <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                            <GradientStop Color="#00FFFFFF" Offset="0.0"/>
+                            <GradientStop Color="#FFFFFFFF" Offset="0.5"/>
+                            <GradientStop Color="#00FFFFFF" Offset="1.0"/>
+                        </LinearGradientBrush>
+                    </Rectangle.Fill>
+                </Rectangle>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="10,7,10,7">
+                    <Border CornerRadius="15" Background="#22A88BFF" Width="30" Height="30"
+                            Margin="0,0,10,0" VerticalAlignment="Center">
+                        <local:AnimatedLogo x:Name="Logo" Width="30" Height="30" IsOrchestrating="True"/>
+                    </Border>
+                    <StackPanel Margin="0,0,12,0" MaxWidth="270" VerticalAlignment="Center">
+                        <TextBlock x:Name="ActionText" Text="Working..." Foreground="#F6F3FF"
+                                   FontSize="12.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="TargetText" Text="" Foreground="#C7C1E6" Opacity="0.88"
+                                   FontSize="11" Margin="0,1,0,0" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
-                    <Button Content="Cancel" Click="Cancel_Click" Focusable="False"
-                            VerticalAlignment="Center"
-                            Background="#342631" Foreground="#FFC4C7" BorderBrush="#764C5B"
-                            BorderThickness="1" Padding="10,4" FontSize="12" FontWeight="SemiBold"
-                            Cursor="Hand"/>
+                    <Border Width="1" Height="20" CornerRadius="0.5" Background="#26FFFFFF"
+                            Margin="0,0,10,0" VerticalAlignment="Center"/>
+                    <Button Content="Cancel" Click="Cancel_Click" VerticalAlignment="Center"
+                            Style="{StaticResource CapsuleCancelButton}"/>
                 </StackPanel>
-                <!-- Subtle Click-to-Do-style AI light sweep bar -->
-                <Rectangle Grid.Row="1" Height="2.5">
+
+                <!-- Subtle rounded AI light sweep shimmer -->
+                <Rectangle Height="2" VerticalAlignment="Bottom" Margin="20,0,20,0"
+                           RadiusX="1" RadiusY="1" IsHitTestVisible="False">
                     <Rectangle.Fill>
                         <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5" SpreadMethod="Reflect">
                             <LinearGradientBrush.RelativeTransform>

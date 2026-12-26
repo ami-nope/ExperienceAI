@@ -195,6 +195,7 @@ public sealed class RestrictedCommandDispatcher
     private int _activeVisualCount;
 
     internal VisualDesktopController Desktop => _visualDesktop;
+    internal void SetCursorPresenter(IAgentCursorPresenter presenter) => _visualDesktop.SetCursorPresenter(presenter);
     public event Action<NativeActionStatus>? NativeActionChanged;
 
     public RestrictedCommandDispatcher(
@@ -218,7 +219,8 @@ public sealed class RestrictedCommandDispatcher
         Func<string, bool>? executePowerAction = null,
         IBluetoothBackend? bluetoothBackend = null,
         ICalculatorBackend? calculatorBackend = null,
-        IBrowserAutomationBackend? browserBackend = null)
+        IBrowserAutomationBackend? browserBackend = null,
+        IAgentCursorPresenter? cursorPresenter = null)
     {
         _visualGate = visualGate ?? new VisualAutopilotGate();
         _log = log ?? (_ => { });
@@ -231,7 +233,8 @@ public sealed class RestrictedCommandDispatcher
         _visualDesktop = new VisualDesktopController(
             _visualGate,
             localApproval,
-            _nativeCapabilities.LaunchVisualAppAsync);
+            _nativeCapabilities.LaunchVisualAppAsync,
+            cursorPresenter);
     }
 
     public bool CancelActiveNativeAction(string? commandId = null)

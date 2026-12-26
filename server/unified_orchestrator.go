@@ -166,7 +166,7 @@ func defaultCapabilityRegistry() []capabilitySpec {
 			Timeout: nativeRoutineDeadline, CancellationBehavior: "cancel_before_dispatch", VerificationMethod: "reply_ok",
 		},
 		{
-			Name: "type_text", SupportedArgs: []string{"text", "app"}, Backend: execUIAutomation,
+			Name: "type_text", SupportedArgs: []string{"text", "app", "operation"}, Backend: execUIAutomation,
 			RequiredAuth: "device_token", Preconditions: []string{"editable_non_sensitive_focus"},
 			ExpectedPostconditions: []string{"state_change_verified"}, MutatesState: true, RetryAllowed: false,
 			Timeout: nativeCommandDeadline, CancellationBehavior: "stop_on_focus_change", VerificationMethod: "uia_or_input_verified",

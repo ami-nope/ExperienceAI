@@ -30,20 +30,24 @@
                 </Rectangle.RenderTransform>
             </Rectangle>
 
-            <!-- Subtle orbiting spark visible when orchestrating -->
+            <!-- Subtle orbiting sparks visible when orchestrating -->
             <Canvas x:Name="OrbitCanvas" Width="100" Height="100" RenderTransformOrigin="0.5,0.5" Opacity="0">
                 <Canvas.RenderTransform>
                     <RotateTransform x:Name="OrbitRotation" Angle="0"/>
                 </Canvas.RenderTransform>
                 <Ellipse Canvas.Left="46" Canvas.Top="1" Width="8" Height="8" Fill="#8879F0FF"/>
                 <Ellipse Canvas.Left="48" Canvas.Top="3" Width="4" Height="4" Fill="#FFFFFF"/>
+                <Ellipse Canvas.Left="47" Canvas.Top="93" Width="5" Height="5" Fill="#99F08CE8"/>
             </Canvas>
 
             <!-- Luminous 4-point center star -->
             <Grid Width="34" Height="34" HorizontalAlignment="Center" VerticalAlignment="Center"
                   RenderTransformOrigin="0.5,0.5">
                 <Grid.RenderTransform>
-                    <ScaleTransform x:Name="StarScale" ScaleX="1" ScaleY="1"/>
+                    <TransformGroup>
+                        <ScaleTransform x:Name="StarScale" ScaleX="1" ScaleY="1"/>
+                        <RotateTransform x:Name="StarTwist" Angle="0"/>
+                    </TransformGroup>
                 </Grid.RenderTransform>
                 <Ellipse Fill="#66DCCBFF" Margin="-4"/>
                 <Path Data="M17,1 Q18.5,14 33,17 Q18.5,20 17,33 Q15.5,20 1,17 Q15.5,14 17,1 Z"

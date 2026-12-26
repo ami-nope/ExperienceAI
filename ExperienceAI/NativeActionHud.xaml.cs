@@ -4,6 +4,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace ExperienceAI;
 
@@ -14,6 +15,7 @@ public partial class NativeActionHud : Window
     private const int WsExNoActivate = 0x08000000;
     private const int WmMouseActivate = 0x0021;
     private const int MaNoActivate = 3;
+    private const uint WdaExcludeFromCapture = 0x00000011;
 
     private readonly DispatcherTimer _holdTimer;
     private bool _animating;
@@ -31,7 +33,18 @@ public partial class NativeActionHud : Window
             HideSmooth();
         };
         SourceInitialized += (_, _) => ApplyNoActivateStyle();
-        SizeChanged += (_, _) => PositionBottomRight();
+        SizeChanged += (_, _) => PositionTopCenter();
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        Closed += (_, _) => SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+    }
+
+    internal static (double Left, double Top) ComputeTopCenterPosition(
+        Rect workArea, double width, double height, double topMargin = 10.0)
+    {
+        _ = height;
+        var left = workArea.Left + Math.Max(8, (workArea.Width - width) / 2.0);
+        var top = workArea.Top + topMargin;
+        return (left, top);
     }
 
     public void UpdateStatus(NativeActionStatus status, bool immediateHide = false)
@@ -64,13 +77,13 @@ public partial class NativeActionHud : Window
         ActionText.Text = status.Action;
         TargetText.Text = status.Target;
         TargetText.Visibility = string.IsNullOrWhiteSpace(status.Target) ? Visibility.Collapsed : Visibility.Visible;
-        PositionBottomRight();
+        PositionTopCenter();
 
         if (!IsVisible)
         {
             Show();
             UpdateLayout();
-            PositionBottomRight();
+            PositionTopCenter();
             StartMotion();
         }
         else
@@ -81,12 +94,25 @@ public partial class NativeActionHud : Window
             SlideTransform.Y = 0;
             if (!_animating)
                 StartMotion();
+            else
+                Logo.EnsureAnimating();
         }
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.BeginInvoke(PositionTopCenter);
+            return;
+        }
+        PositionTopCenter();
     }
 
     private void StartMotion()
     {
         Logo.IsOrchestrating = true;
+        Logo.EnsureAnimating();
         if (!SystemParameters.ClientAreaAnimation)
         {
             OuterFrame.Opacity = 1;
@@ -102,7 +128,7 @@ public partial class NativeActionHud : Window
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             });
         SlideTransform.BeginAnimation(TranslateTransform.YProperty,
-            new DoubleAnimation(12, 0, TimeSpan.FromMilliseconds(220))
+            new DoubleAnimation(-14, 0, TimeSpan.FromMilliseconds(220))
             {
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             });
@@ -132,7 +158,11 @@ public partial class NativeActionHud : Window
             return;
         }
 
-        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(240))
+        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(220))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        var slideOut = new DoubleAnimation(-8, TimeSpan.FromMilliseconds(220))
         {
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
         };
@@ -145,6 +175,7 @@ public partial class NativeActionHud : Window
             }
         };
         OuterFrame.BeginAnimation(OpacityProperty, fade);
+        SlideTransform.BeginAnimation(TranslateTransform.YProperty, slideOut);
     }
 
     private void StopMotion()
@@ -154,13 +185,14 @@ public partial class NativeActionHud : Window
         SweepShift.BeginAnimation(TranslateTransform.XProperty, null);
         OuterFrame.BeginAnimation(OpacityProperty, null);
         SlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+        Logo.PauseAnimations();
     }
 
-    private void PositionBottomRight()
+    private void PositionTopCenter()
     {
-        var area = SystemParameters.WorkArea;
-        Left = Math.Max(area.Left + 8, area.Right - ActualWidth - 16);
-        Top = Math.Max(area.Top + 8, area.Bottom - ActualHeight - 16);
+        var (left, top) = ComputeTopCenterPosition(SystemParameters.WorkArea, ActualWidth, ActualHeight, 10.0);
+        Left = left;
+        Top = top;
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e)
@@ -175,6 +207,7 @@ public partial class NativeActionHud : Window
         if (hwnd == 0) return;
         var style = GetWindowLong(hwnd, GwlExStyle);
         _ = SetWindowLong(hwnd, GwlExStyle, style | WsExToolWindow | WsExNoActivate);
+        _ = SetWindowDisplayAffinity(hwnd, WdaExcludeFromCapture);
         HwndSource.FromHwnd(hwnd)?.AddHook(WndProc);
     }
 
@@ -193,4 +226,7 @@ public partial class NativeActionHud : Window
 
     [DllImport("user32.dll")]
     private static extern int SetWindowLong(nint hwnd, int index, int newStyle);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowDisplayAffinity(nint hwnd, uint affinity);
 }

@@ -19,6 +19,12 @@ public partial class MainWindow : Window
     private readonly ActivityLogger _activityLogger = new();
     private readonly TaskBorder _taskBorder = new();
     private readonly NativeActionHud _actionHud = new();
+    private readonly AgentCursorOverlay _agentCursor = new();
+    private readonly ExperienceAI.LocalAI.DesktopWorldState _desktopWorld = new();
+    private readonly ExperienceAI.LocalAI.MiniLmEmbedder _miniLm;
+    private readonly ExperienceAI.LocalAI.LocalLlamaRuntime _llamaRuntime;
+    private readonly ExperienceAI.LocalAI.LocalGoalExecutor _localGoalExecutor;
+    private CancellationTokenSource? _localGoalCts;
     private readonly DispatcherTimer _borderHoldTimer;
     private bool _nativeActionActive;
     private readonly RestrictedCommandDispatcher _dispatcher;
@@ -76,6 +82,16 @@ public partial class MainWindow : Window
         };
         _dispatcher = new RestrictedCommandDispatcher(
             _visualGate, RequestSensitiveApprovalAsync, LogActivity, _nativeSettings);
+        _dispatcher.SetCursorPresenter(_agentCursor);
+        var localAiPaths = ExperienceAI.LocalAI.LocalAiAssetPaths.Resolve();
+        _miniLm = ExperienceAI.LocalAI.MiniLmEmbedder.TryCreate(localAiPaths);
+        _llamaRuntime = new ExperienceAI.LocalAI.LocalLlamaRuntime(localAiPaths);
+        _desktopWorld.StartWatching();
+        _ = Task.Run(async () =>
+        {
+            if (localAiPaths.HasQwenLlama)
+                await _llamaRuntime.EnsureReadyAsync().ConfigureAwait(false);
+        });
         _dispatcher.NativeActionChanged += status => Dispatcher.BeginInvoke(() =>
         {
             _nativeActionActive = status.Active;
@@ -119,9 +135,11 @@ public partial class MainWindow : Window
             else if (browserActive) BrowserCompanion.Stop();
             _borderHoldTimer.Stop();
             _nativeActionActive = false;
+            _agentCursor.Hide(immediate: true);
             _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty), immediateHide: true);
             if (_activeTask is { } activeTaskId && _visualGate.CancelTask(activeTaskId))
                 LogActivity("Active visual task cancelled from feedback overlay.");
+            _localGoalCts?.Cancel();
             if (_dispatcher.CancelActiveNativeAction())
                 LogActivity("Active native action cancelled from feedback overlay.");
             UpdateTaskBorder();
@@ -131,6 +149,21 @@ public partial class MainWindow : Window
             _dispatcher,
             LogActivity,
             LogCommandActivity);
+        _localGoalExecutor = new ExperienceAI.LocalAI.LocalGoalExecutor(
+            _dispatcher,
+            _desktopWorld,
+            _miniLm,
+            new ExperienceAI.LocalAI.LocalQwenPlanner(_llamaRuntime),
+            _agentCursor,
+            new ExperienceAI.LocalAI.WebSocketCloudEscalationSink(_connection),
+            status => Dispatcher.BeginInvoke(() =>
+            {
+                if (_activeTask is null && _activeBrowserTaskId is null && !_nativeActionActive)
+                {
+                    _actionHud.UpdateStatus(status);
+                    _taskBorder.Show(status.Active ? TaskBorder.Mode.Orchestrating : TaskBorder.Mode.Off);
+                }
+            }));
         _connection.AppTaskUpdated += update => Dispatcher.BeginInvoke(() => HandleAppTaskUpdate(update));
         _connection.AppTaskReplied += reply => Dispatcher.BeginInvoke(() => HandleAppTaskReply(reply));
         _taskBorder.Failed += () => LogActivity("Windows could not display the task border.");
@@ -164,11 +197,14 @@ public partial class MainWindow : Window
             if (update.Active)
             {
                 _borderHoldTimer.Stop();
+                if (paused)
+                    _agentCursor.Hide();
                 var hudTarget = string.IsNullOrWhiteSpace(update.Progress) ? update.Objective : update.Progress;
                 _actionHud.UpdateStatus(new NativeActionStatus(true, stateLabel, hudTarget, update.TaskId));
             }
             else if (!_nativeActionActive)
             {
+                _agentCursor.Hide();
                 _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty));
             }
         });
@@ -180,6 +216,12 @@ public partial class MainWindow : Window
         {
             SystemParameters.StaticPropertyChanged -= MotionPreferenceChanged;
             _actionHud.Close();
+            _agentCursor.Dispose();
+            _localGoalCts?.Cancel();
+            _localGoalCts?.Dispose();
+            _desktopWorld.Dispose();
+            _miniLm.Dispose();
+            _llamaRuntime.Dispose();
             _taskBorder.Dispose();
             _manualInputMonitor.Dispose();
         };
@@ -450,6 +492,8 @@ public partial class MainWindow : Window
         _borderHoldTimer.Stop();
         _nativeActionActive = false;
         _dispatcher.CancelActiveNativeAction();
+        _localGoalCts?.Cancel();
+        _agentCursor.Hide(immediate: true);
         _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty), immediateHide: true);
         _taskBorder.Show(TaskBorder.Mode.Off);
         ResolveSensitiveApproval(false);
@@ -628,17 +672,48 @@ public partial class MainWindow : Window
     private async Task SubmitInAppTaskAsync()
     {
         var text = InAppTaskInput.Text.Trim();
-        if (string.IsNullOrEmpty(text) || !_connection.IsConnected) return;
+        if (string.IsNullOrEmpty(text)) return;
         InAppTaskInput.Clear();
         RunInAppTaskButton.IsEnabled = false;
+        _localGoalCts?.Cancel();
+        _localGoalCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _localGoalCts = cts;
         try
         {
+            var now = DateTimeOffset.Now;
+            var localResult = await _localGoalExecutor.ExecuteAsync(text, cts.Token);
+            if (localResult.CompletedLocally)
+            {
+                var details = $"Tier: {localResult.TierUsed} · Total: {localResult.TotalMs} ms (embed {localResult.EmbedMs} ms, llm {localResult.LlmMs} ms, exec {localResult.ExecutionMs} ms, recoveries {localResult.RecoveryCount})\nSteps: {string.Join(" -> ", localResult.Steps)}";
+                PrependActivity(now, $"Local [{localResult.TierUsed}]: {localResult.Reply}",
+                    new ActivityEntry(now.ToString("HH:mm:ss"), text, "LOCAL", true, details));
+                TaskStateText.Text = "Completed locally";
+                TaskObjectiveText.Text = text;
+                TaskProgressText.Text = $"{localResult.Reply} · {localResult.TotalMs} ms";
+                return;
+            }
+            if (localResult.Escalated)
+            {
+                PrependActivity(now, $"Escalated [{localResult.EscalateTier}]: {text}",
+                    new ActivityEntry(now.ToString("HH:mm:ss"), text, (localResult.EscalateTier ?? "LUNA").ToUpperInvariant(), true, localResult.Reply));
+                return;
+            }
+            if (!_connection.IsConnected)
+            {
+                LogActivity("Could not send command — connection is not active.");
+                return;
+            }
             var sent = await _connection.SendAppTaskAsync(Guid.NewGuid().ToString("N"), "run", message: text);
             if (!sent)
                 LogActivity("Could not send command — connection is not active.");
             else
-                PrependActivity(DateTimeOffset.Now, "In-app task: " + text,
-                    new ActivityEntry(DateTimeOffset.Now.ToString("HH:mm:ss"), "In-app: " + text, "RUN", true, "Sent to ExperienceAI bridge."));
+                PrependActivity(now, "In-app task: " + text,
+                    new ActivityEntry(now.ToString("HH:mm:ss"), "In-app: " + text, "RUN", true, "Sent to ExperienceAI bridge."));
+        }
+        catch (OperationCanceledException)
+        {
+            LogActivity("Local task cancelled.");
         }
         catch (Exception ex)
         {
@@ -646,7 +721,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            RunInAppTaskButton.IsEnabled = _state == ConnectionState.Connected;
+            RunInAppTaskButton.IsEnabled = _state == ConnectionState.Connected || _miniLm.IsReady || _llamaRuntime.IsReady;
         }
     }
 

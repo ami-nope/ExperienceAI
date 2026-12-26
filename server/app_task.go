@@ -6,11 +6,21 @@ import (
 	"time"
 )
 
+type appTaskEscalation struct {
+	Reason          string   `json:"reason,omitempty"`
+	PreferredTier   string   `json:"preferred_tier,omitempty"` // "luna" | "terra"
+	CompletedSteps  []string `json:"completed_steps,omitempty"`
+	WorldSummary    string   `json:"world_summary,omitempty"`
+	ForegroundApp   string   `json:"foreground_app,omitempty"`
+	ForegroundTitle string   `json:"foreground_title,omitempty"`
+}
+
 type appTaskRequest struct {
-	RequestID string `json:"request_id"`
-	Action    string `json:"action"` // "run" | "cancel"
-	Message   string `json:"message,omitempty"`
-	TaskID    string `json:"task_id,omitempty"`
+	RequestID  string             `json:"request_id"`
+	Action     string             `json:"action"` // "run" | "cancel"
+	Message    string             `json:"message,omitempty"`
+	TaskID     string             `json:"task_id,omitempty"`
+	Escalation *appTaskEscalation `json:"escalation,omitempty"`
 }
 
 type appTaskReply struct {
@@ -150,11 +160,37 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 		return
 	}
 
-	// Compound, complex browser, or visual task: execute asynchronously inside ExperienceAI and stream live updates.
-	if len(classified.CompoundSteps) >= 2 || classified.Kind == taskKindComplexBrowser || classified.Kind == taskKindVisualAutopilot {
+	// Natural "write/draft/compose/generate <topic> in <app>" path:
+	// Launch the target app in parallel with Gemini generation, then type multiline directly into it.
+	if genPrompt, genApp, ok := parseGenerateAndTypeIntent(message); ok && (req.Escalation == nil || req.Escalation.Reason == "generate_and_write") {
+		reply(b.runGenerateAndWriteTask(session.deviceID, message, genPrompt, genApp))
+		return
+	}
+
+	// Compound, complex browser, visual task, or escalated local Windows task: execute asynchronously and stream live updates.
+	if req.Escalation != nil || len(classified.CompoundSteps) >= 2 || classified.Kind == taskKindComplexBrowser || classified.Kind == taskKindVisualAutopilot {
 		callerID := callerFingerprint(b.token)
 		key := "app-" + fingerprintChatRequest(reqID+"|"+message, session.deviceID, "in-app")
-		task, created, err := b.visualTasks.create(callerID, session.deviceID, key, message, time.Now())
+		taskMessage := message
+		if req.Escalation != nil {
+			var parts []string
+			if len(req.Escalation.CompletedSteps) > 0 {
+				parts = append(parts, "Completed locally: "+strings.Join(req.Escalation.CompletedSteps, "; "))
+			}
+			if req.Escalation.ForegroundTitle != "" {
+				parts = append(parts, "Foreground: "+req.Escalation.ForegroundTitle)
+			}
+			if req.Escalation.WorldSummary != "" {
+				parts = append(parts, truncateUTF8(req.Escalation.WorldSummary, 500))
+			}
+			if len(parts) > 0 {
+				taskMessage = message + "\n[Local handoff: " + strings.Join(parts, " | ") + "]"
+				if len(taskMessage) > maxVisualObjectiveBytes {
+					taskMessage = truncateUTF8(taskMessage, maxVisualObjectiveBytes)
+				}
+			}
+		}
+		task, created, err := b.visualTasks.create(callerID, session.deviceID, key, taskMessage, time.Now())
 		if err != nil {
 			reply(appTaskReply{OK: false, Error: "unable to reserve task: " + err.Error()})
 			return
@@ -163,6 +199,13 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 		if classified.Kind == taskKindComplexBrowser {
 			task.setTaskKind(string(taskKindComplexBrowser), time.Now())
 			task.setBackend("expaibr_dom", "in_app_complex_browser", time.Now())
+		} else if req.Escalation != nil {
+			tier := strings.ToLower(strings.TrimSpace(req.Escalation.PreferredTier))
+			if tier != "terra" {
+				tier = "luna"
+			}
+			task.setBackend("visual_autopilot", "local_escalation_"+tier, time.Now())
+			task.setProvider(tier, time.Now())
 		}
 		if created {
 			if err := b.visualTasks.enqueue(task, b.runVisualTask); err != nil {
@@ -179,6 +222,8 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 			if classified.SiteName != "" {
 				ack = "Running " + classified.SiteName + " task in ExperienceAI."
 			}
+		} else if req.Escalation != nil {
+			ack = "Escalated to " + firstNonEmpty(req.Escalation.PreferredTier, "luna") + " in ExperienceAI."
 		}
 		if classified.Kind == taskKindComplexBrowser || len(classified.CompoundSteps) >= 2 {
 			b.notifyBrowserTask(session.deviceID, taskID, "queued", message, ack, "")
@@ -209,4 +254,54 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 		return
 	}
 	reply(appTaskReply{OK: true, Backend: "gemini", Reply: truncateUTF8(text, 1200)})
+}
+
+func (b *bridge) runGenerateAndWriteTask(deviceID, message, genPrompt, genApp string) appTaskReply {
+	if b.ai == nil || strings.TrimSpace(b.ai.apiKey) == "" {
+		return appTaskReply{OK: false, Backend: "gemini", Error: "AI provider is not configured on the server; direct site/native commands still work."}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), geminiTaskDeadline)
+	defer cancel()
+	execFn := b.aiExecutor
+	if execFn == nil {
+		execFn = func(cCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
+			return b.sendCommand(cCtx, devID, cmd, nativeCommandDeadline)
+		}
+	}
+
+	type launchRes struct {
+		ok  bool
+		err string
+	}
+	var launchCh chan launchRes
+	if genApp != "" {
+		launchCh = make(chan launchRes, 1)
+		go func() {
+			lOut, _, _ := b.executeUnifiedNativeCall(ctx, deviceID, nativeCall("launch_application", map[string]any{"app": genApp}), execFn)
+			okVal := lOut.action.OK != nil && *lOut.action.OK
+			launchCh <- launchRes{ok: okVal, err: lOut.action.Result}
+		}()
+	}
+
+	generated, _, _, genErr := b.ai.generateMultilineTextForTyping(ctx, genPrompt, siriDetailedRequestPattern.MatchString(message))
+	if launchCh != nil {
+		lr := <-launchCh
+		if genErr == nil && !lr.ok {
+			return appTaskReply{OK: false, Backend: "native", Error: firstNonEmpty(lr.err, "Could not open "+genApp+".")}
+		}
+	}
+	if genErr != nil {
+		return appTaskReply{OK: false, Backend: "gemini", Error: genErr.Error()}
+	}
+
+	typeArgs := map[string]any{"text": generated, "operation": "multiline"}
+	if genApp != "" {
+		typeArgs["app"] = genApp
+	}
+	tOut, tCls, _ := b.executeUnifiedNativeCall(ctx, deviceID, nativeCall("type_text", typeArgs), execFn)
+	if tOut.action.OK == nil || !*tOut.action.OK {
+		return appTaskReply{OK: false, Backend: "native", Error: firstNonEmpty(tOut.action.Result, string(tCls))}
+	}
+	targetName := firstNonEmpty(genApp, "active window")
+	return appTaskReply{OK: true, Backend: "gemini+native", Reply: "Wrote into " + targetName + ":\n" + truncateUTF8(generated, 900)}
 }

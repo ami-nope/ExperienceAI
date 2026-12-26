@@ -859,8 +859,12 @@ func validCommand(requested command) bool {
 		if requested.Text == "" || len(requested.Text) > 4000 {
 			return false
 		}
+		allowMultiline := strings.EqualFold(requested.Operation, "multiline")
+		if requested.Operation != "" && !allowMultiline {
+			return false
+		}
 		for _, ch := range requested.Text {
-			if ch < 0x20 {
+			if ch < 0x20 && !(allowMultiline && ch == '\n') {
 				return false
 			}
 		}

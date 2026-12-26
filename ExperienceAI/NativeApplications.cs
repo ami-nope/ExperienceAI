@@ -106,7 +106,8 @@ internal sealed class NativeApplicationCatalog
              Path.Combine(ProgramFilesX86, "Microsoft Office", "root", "Office16", "WINWORD.EXE"),
              Path.Combine(ProgramFiles, "Microsoft Office", "Office16", "WINWORD.EXE")]),
         new("notepad", "Notepad", "notepad.exe", "Notepad",
-            [Path.Combine(Environment.SystemDirectory, "notepad.exe")]),
+            [Path.Combine(Environment.SystemDirectory, "notepad.exe")],
+            "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
         new("calculator", "Calculator", "calc.exe", "CalculatorApp",
             [Path.Combine(Environment.SystemDirectory, "calc.exe")],
             "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
@@ -330,6 +331,8 @@ internal sealed class NativeApplicationCatalog
             }
         }
 
+        if (definition.AppUserModelId is not null && IsPackagedAppInstalled(definition.AppUserModelId))
+            return new ResolvedApplication(definition, null, true, LaunchViaShell: true);
         foreach (var candidate in definition.Candidates)
         {
             if (File.Exists(candidate))
@@ -338,8 +341,6 @@ internal sealed class NativeApplicationCatalog
                 return new ResolvedApplication(definition, candidate, false, LaunchViaShell: isAlias);
             }
         }
-        if (definition.AppUserModelId is not null && IsPackagedAppInstalled(definition.AppUserModelId))
-            return new ResolvedApplication(definition, null, true, LaunchViaShell: true);
         if (definition.Id == "spotify" && IsProtocolRegistered("spotify"))
             return new ResolvedApplication(definition, null, false, LaunchViaShell: true, ProtocolUri: "spotify:");
         return null;

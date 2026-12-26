@@ -42,6 +42,10 @@ public partial class AnimatedLogo : System.Windows.Controls.UserControl
             Dispatcher.InvokeAsync(UpdateAnimation);
     }
 
+    public void EnsureAnimating() => UpdateAnimation();
+
+    public void PauseAnimations() => StopAnimations();
+
     private void UpdateAnimation()
     {
         StopAnimations();
@@ -49,7 +53,7 @@ public partial class AnimatedLogo : System.Windows.Controls.UserControl
             return;
 
         var active = IsOrchestrating;
-        var rotateDuration = TimeSpan.FromSeconds(active ? 2.4 : 16);
+        var rotateDuration = TimeSpan.FromSeconds(active ? 2.2 : 14);
         var spin = new DoubleAnimation(0, 360, rotateDuration)
         {
             RepeatBehavior = RepeatBehavior.Forever
@@ -57,8 +61,8 @@ public partial class AnimatedLogo : System.Windows.Controls.UserControl
         Timeline.SetDesiredFrameRate(spin, active ? 30 : 20);
         VortexRotation.BeginAnimation(RotateTransform.AngleProperty, spin);
 
-        var pulseDuration = TimeSpan.FromSeconds(active ? 0.95 : 2.8);
-        var starPulse = new DoubleAnimation(active ? 0.90 : 0.96, active ? 1.18 : 1.04, pulseDuration)
+        var pulseDuration = TimeSpan.FromSeconds(active ? 0.9 : 2.8);
+        var starPulse = new DoubleAnimation(active ? 0.86 : 0.96, active ? 1.18 : 1.04, pulseDuration)
         {
             AutoReverse = true,
             RepeatBehavior = RepeatBehavior.Forever,
@@ -78,6 +82,15 @@ public partial class AnimatedLogo : System.Windows.Controls.UserControl
 
         if (active)
         {
+            var starTwist = new DoubleAnimation(-14, 14, TimeSpan.FromSeconds(1.8))
+            {
+                AutoReverse = true,
+                RepeatBehavior = RepeatBehavior.Forever,
+                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
+            };
+            Timeline.SetDesiredFrameRate(starTwist, 30);
+            StarTwist.BeginAnimation(RotateTransform.AngleProperty, starTwist);
+
             var haloBreath = new DoubleAnimation(0.95, 1.16, pulseDuration)
             {
                 AutoReverse = true,
@@ -88,7 +101,7 @@ public partial class AnimatedLogo : System.Windows.Controls.UserControl
             HaloScale.BeginAnimation(ScaleTransform.ScaleYProperty, haloBreath);
 
             OrbitCanvas.Opacity = 1;
-            var orbit = new DoubleAnimation(360, 0, TimeSpan.FromSeconds(1.8))
+            var orbit = new DoubleAnimation(360, 0, TimeSpan.FromSeconds(1.6))
             {
                 RepeatBehavior = RepeatBehavior.Forever
             };
@@ -107,6 +120,7 @@ public partial class AnimatedLogo : System.Windows.Controls.UserControl
         OrbitRotation.BeginAnimation(RotateTransform.AngleProperty, null);
         StarScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
         StarScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        StarTwist.BeginAnimation(RotateTransform.AngleProperty, null);
         HaloScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
         HaloScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
         Halo.BeginAnimation(OpacityProperty, null);

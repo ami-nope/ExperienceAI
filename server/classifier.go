@@ -219,6 +219,8 @@ func extractSearchQuery(objective string) string {
 	q := strings.TrimSpace(sm[1])
 	q = searchTailPattern.ReplaceAllString(q, "")
 	q = playbackRateTailRe.ReplaceAllString(q, "")
+	q = playSiteTailRe.ReplaceAllString(q, "")
+	q = playbackRateTailRe.ReplaceAllString(q, "")
 	q = strings.TrimSpace(strings.TrimRight(q, ",;:.!?\"'"))
 	if idx := strings.Index(strings.ToLower(q), " for "); idx > 0 {
 		prefix := strings.TrimSpace(q[:idx])
@@ -523,6 +525,10 @@ func classifyTaskNoCompound(message string, visualCfg visualAIConfig, browserCtx
 	// 2c. Explicit service-qualified browser media commands override generic media routing (e.g. "Play Breaking Bad on Netflix", "Play live cricket on JioHotstar").
 	if em := explicitBrowserMediaPattern.FindStringSubmatch(trimmed); len(em) == 3 {
 		query := strings.TrimSpace(em[1])
+		query = playbackRateTailRe.ReplaceAllString(query, "")
+		query = playSiteTailRe.ReplaceAllString(query, "")
+		query = playbackRateTailRe.ReplaceAllString(query, "")
+		query = strings.TrimSpace(strings.TrimRight(query, ",;:.!?\"'"))
 		service := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(em[2]))), " ")
 		if site, ok := lookupSite(service); ok && (site.MediaStreaming || site.ID == "wikipedia") && query != "" && !containsCredentialKeyword(query) {
 			lowerVerb := strings.ToLower(trimmed)
@@ -547,7 +553,10 @@ func classifyTaskNoCompound(message string, visualCfg visualAIConfig, browserCtx
 	_, hasExplicitSite := matchPrimarySiteInText(trimmed)
 	if browserCtx.SiteURL != "" && !hasExplicitSite && !strings.Contains(lowerTrimmed, "spotify") && !complexBrowserPattern.MatchString(trimmed) {
 		if pm := contextPlayPattern.FindStringSubmatch(trimmed); len(pm) == 2 {
-			mediaTitle := strings.TrimSpace(playbackRateTailRe.ReplaceAllString(pm[1], ""))
+			mediaTitle := playbackRateTailRe.ReplaceAllString(pm[1], "")
+			mediaTitle = playSiteTailRe.ReplaceAllString(mediaTitle, "")
+			mediaTitle = playbackRateTailRe.ReplaceAllString(mediaTitle, "")
+			mediaTitle = strings.TrimSpace(strings.TrimRight(mediaTitle, ",;:.!?\"'"))
 			lowerTitle := strings.ToLower(mediaTitle)
 			isBareTransport := lowerTitle == "" || lowerTitle == "it" || lowerTitle == "this" || lowerTitle == "music" ||
 				lowerTitle == "song" || lowerTitle == "track" || lowerTitle == "resume" || lowerTitle == "pause" ||

@@ -3,3 +3,8 @@
 .vs/
 /server/.env
 /server/logs/
+ExperienceAI/LocalModels/
+ExperienceAI/LocalRuntime/
+*.gguf
+*.onnx
+benchmark_results.json

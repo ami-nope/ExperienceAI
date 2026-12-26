@@ -11,12 +11,17 @@ import (
 )
 
 type latencyBreakdown struct {
-	IntentParseMS      int64 `json:"intent_parse_ms,omitempty"`
-	WebSocketMS        int64 `json:"websocket_ms,omitempty"`
-	WindowsExecutionMS int64 `json:"windows_execution_ms,omitempty"`
-	WindowActivationMS int64 `json:"window_activation_ms,omitempty"`
-	AIInferenceMS      int64 `json:"ai_inference_ms,omitempty"`
-	PersonalityMS      int64 `json:"personality_ms,omitempty"`
+	IntentParseMS       int64 `json:"intent_parse_ms,omitempty"`
+	WebSocketMS         int64 `json:"websocket_ms,omitempty"`
+	WindowsExecutionMS  int64 `json:"windows_execution_ms,omitempty"`
+	WindowActivationMS  int64 `json:"window_activation_ms,omitempty"`
+	AIInferenceMS       int64 `json:"ai_inference_ms,omitempty"`
+	PersonalityMS       int64 `json:"personality_ms,omitempty"`
+	CloudAttempts       int   `json:"cloud_attempts,omitempty"`
+	CloudRetries        int   `json:"cloud_retries,omitempty"`
+	CloudRetryWaitMS    int64 `json:"cloud_retry_wait_ms,omitempty"`
+	CloudLastHTTPStatus int   `json:"cloud_last_http_status,omitempty"`
+	CloudFallbackUsed   bool  `json:"cloud_fallback_used,omitempty"`
 }
 
 func (l *latencyBreakdown) add(other latencyBreakdown) {
@@ -26,6 +31,15 @@ func (l *latencyBreakdown) add(other latencyBreakdown) {
 	l.WindowActivationMS += other.WindowActivationMS
 	l.AIInferenceMS += other.AIInferenceMS
 	l.PersonalityMS += other.PersonalityMS
+	l.CloudAttempts += other.CloudAttempts
+	l.CloudRetries += other.CloudRetries
+	l.CloudRetryWaitMS += other.CloudRetryWaitMS
+	if other.CloudLastHTTPStatus != 0 {
+		l.CloudLastHTTPStatus = other.CloudLastHTTPStatus
+	}
+	if other.CloudFallbackUsed {
+		l.CloudFallbackUsed = true
+	}
 }
 
 type logRecord struct {
@@ -45,8 +59,13 @@ type logRecord struct {
 	WebSocketMS        int64                      `json:"websocket_ms,omitempty"`
 	WindowsExecutionMS int64                      `json:"windows_execution_ms,omitempty"`
 	WindowActivationMS int64                      `json:"window_activation_ms,omitempty"`
-	AIInferenceMS      int64                      `json:"ai_inference_ms,omitempty"`
-	PersonalityMS      int64                      `json:"personality_ms,omitempty"`
+	AIInferenceMS              int64                      `json:"ai_inference_ms,omitempty"`
+	PersonalityMS              int64                      `json:"personality_ms,omitempty"`
+	CloudAttempts              int                        `json:"cloud_attempts,omitempty"`
+	CloudRetries               int                        `json:"cloud_retries,omitempty"`
+	CloudRetryWaitMS           int64                      `json:"cloud_retry_wait_ms,omitempty"`
+	CloudLastHTTPStatus        int                        `json:"cloud_last_http_status,omitempty"`
+	CloudFallbackUsed          bool                       `json:"cloud_fallback_used,omitempty"`
 	PromptTokens       int                        `json:"prompt_tokens,omitempty"`
 	CandidateTokens    int                        `json:"candidate_tokens,omitempty"`
 	TotalTokens        int                        `json:"total_tokens,omitempty"`
