@@ -84,6 +84,7 @@ Call browser_next_action with one decision:
 Rules:
 - For multi-item comparisons, use op="investigate_links" with up to 3 observed urls.
 - Prefer global search; never repeat an already-run search or unchanged observe.
+- If OPEN MODAL blocks an action, close/dismiss it (click Close/Dismiss, press Escape, or navigate to the site home) unless it asks for login/CAPTCHA/payment (use ask_user).
 - After selecting a profile, ignore corner profile menus and pick the requested main content.
 - Use set_playback_rate (0.25-4) when asked for playback speed (e.g. 2x).
 - Never invent missing facts; report "not listed on observed page".`
@@ -1709,6 +1710,8 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			finishPartialOrFail("partially_completed", "Unable to refresh the player safely.", "media_unverified")
 			return
 		}
+		lastObservedStateHash = world.StateHash
+		mutatedSinceObserve = false
 		if c.WantsPlay && mse.Step == "play_media" &&
 			(c.TargetSite == "" || originHostMatches(world.URL, c.TargetSite)) &&
 			(c.SearchQuery == "" || mediaMatch(c.SearchQuery, strings.SplitN(world.Title, " - ", 2)[0]) > 0) {

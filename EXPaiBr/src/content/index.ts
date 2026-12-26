@@ -233,6 +233,11 @@ function activeModalRoot():Document|Element{
  let root:Document|Element=document
  for(const el of queryAllDeep<HTMLElement>('dialog:modal,[aria-modal="true"]:is(dialog,[role=dialog],[role=alertdialog])',20)){
   if(!visible(el))continue
+  if(!el.matches('dialog:modal')){
+   try{if(getComputedStyle(el).pointerEvents==='none')continue}catch{}
+   const r=el.getBoundingClientRect()
+   if(r.width<80||r.height<40)continue
+  }
   if(root instanceof Document||root.contains(el))root=el
  }
  return root
@@ -252,6 +257,45 @@ function extractDialogText(el:Element):string|undefined{
  }
  const joined=parts.filter(Boolean).join(' ')
  return joined||undefined
+}
+const protectedDialogRe=/\b(?:sign\s*in|log\s*in|password|passcode|captcha|verify\s+you\s+are\s+human|payment|billing|credit\s*card|delete\s+account|are\s+you\s+sure|confirm\s+(?:purchase|order|delete|payment))\b/i
+const safeModalCloseRe=/^(?:close|dismiss|not now|no thanks|skip|cancel|back|exit|close modal|close dialog|close preview|got it|ok)$/i
+function isProtectedDialog(modal:Element):boolean{
+ if(isProfileChooserActive())return true
+ if(modal.querySelector('input[type="password"]'))return true
+ const txt=extractDialogText(modal)||''
+ return protectedDialogRe.test(txt)
+}
+function findSafeModalClose(modal:Element):HTMLElement|undefined{
+ const btns=Array.from(modal.querySelectorAll<HTMLElement>('button,[role=button]'))
+ for(const btn of btns){
+  if(!visible(btn)||btn.matches(':disabled,[aria-disabled=true]'))continue
+  const label=name(btn)
+  const uia=(btn.getAttribute('data-uia')||'').toLowerCase()
+  const aria=(btn.getAttribute('aria-label')||'').toLowerCase()
+  if(sensitive.test(label)||danger.test(label))continue
+  if(safeModalCloseRe.test(label)||uia.includes('close')||aria.includes('close'))return btn
+ }
+ return undefined
+}
+async function dismissStaleModal(modal:Element,signal:AbortSignal):Promise<boolean>{
+ if(isProtectedDialog(modal))return false
+ if(modal instanceof HTMLDialogElement&&modal.open){
+  modal.close()
+ }else{
+  const closeBtn=findSafeModalClose(modal)
+  if(closeBtn){
+   const r=closeBtn.getBoundingClientRect()
+   dispatch(closeBtn,'click',{clientX:r.left+r.width/2,clientY:r.top+r.height/2,detail:1})
+  }else{
+   for(const tgt of [modal,document] as EventTarget[]){
+    tgt.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}))
+    tgt.dispatchEvent(new KeyboardEvent('keyup',{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true}))
+   }
+  }
+ }
+ try{await wait(()=>activeModalRoot()!==modal,signal,1200)}catch{}
+ return !(activeModalRoot() instanceof Element)
 }
 function readControlState(e:HTMLElement):ControlState|undefined{
  const st:ControlState={}
@@ -1253,6 +1297,17 @@ async function run(m:any,signal:AbortSignal){
   let outcomeSummary:string|undefined=a.op==='wait_condition'&&a.condition==='media_ready'?'Playback available for '+a.target:undefined
   let el=target as HTMLElement
   if(a.op==='search'&&!el){
+   const openModal=activeModalRoot()
+   if(openModal instanceof Element){
+    const modalInput=findSearchInput()
+    const modalTrigger=findSearchTrigger()
+    const searchInsideModal=(!!modalInput&&openModal.contains(modalInput))||(!!modalTrigger&&openModal.contains(modalTrigger))
+    if(!searchInsideModal){
+     if(isProtectedDialog(openModal))
+      throw new BrowserActionError('region_loading','A sign-in, profile, or confirmation dialog is open. Handle it first.')
+     await dismissStaleModal(openModal,signal)
+    }
+   }
    // MutationObserver-driven search discovery: wait for either an editable search input
    // or an icon-only expandable search trigger, then activate the trigger if needed.
    try{
@@ -1411,7 +1466,21 @@ async function run(m:any,signal:AbortSignal){
    targetEl.dispatchEvent(new KeyboardEvent('keydown',{key:keyStr,code:meta.code,keyCode:meta.vk,which:meta.vk,bubbles:true,cancelable:true}))
    if(a.key==='Escape'){
     const modal=activeModalRoot()
-    if(modal instanceof HTMLDialogElement&&modal.open)modal.close()
+    if(modal instanceof Element){
+     for(const tgt of [modal,document] as EventTarget[]){
+      tgt.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}))
+      tgt.dispatchEvent(new KeyboardEvent('keyup',{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true}))
+     }
+     if(modal instanceof HTMLDialogElement&&modal.open){
+      modal.close()
+     }else if(!isProtectedDialog(modal)){
+      const closeBtn=findSafeModalClose(modal)
+      if(closeBtn){
+       const r=closeBtn.getBoundingClientRect()
+       dispatch(closeBtn,'click',{clientX:r.left+r.width/2,clientY:r.top+r.height/2,detail:1})
+      }
+     }
+    }
    }
    targetEl.dispatchEvent(new KeyboardEvent('keyup',{key:keyStr,code:meta.code,keyCode:meta.vk,which:meta.vk,bubbles:true}))
    try{await wait(()=>domVersion!==beforeVer,signal,350)}catch{}

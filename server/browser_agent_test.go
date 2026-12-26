@@ -306,3 +306,132 @@ func TestUnifiedBrowserAgentNavigatesWhenOnlyBlankNewTabIsOpen(t *testing.T) {
 		t.Fatalf("expected navigate to netflix.com even when list_tabs had no HTTP/HTTPS tab, got %q (status=%+v)", navigatedURL, task.snapshot())
 	}
 }
+
+func TestMediaRunDismissesStaleOpenDialogBeforeSearch(t *testing.T) {
+	var closedDialog, searched atomic.Bool
+	var searchedQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"md1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"ask_user\":\"done\"}"}]}],"usage":{"input_tokens":20,"output_tokens":10,"total_tokens":30}}`))
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"tabs": []map[string]any{{"id": 5, "origin": "https://www.netflix.com", "active": true}},
+			})}, true, nil
+		case "observe":
+			if !closedDialog.Load() {
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"observation_id": "obs-modal",
+					"page_url":       "https://www.netflix.com/browse",
+					"page_title":     "Home - Netflix",
+					"world":          map[string]any{"dialogs": 1, "dialogText": "Breaking Bad Season 1", "stateHash": "h-modal"},
+					"elements": []map[string]any{
+						{"name": "Close", "role": "button", "automationId": "e1", "layer": "dialog", "enabled": true},
+					},
+				})}, true, nil
+			}
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-clean",
+				"page_url":       "https://www.netflix.com/browse",
+				"page_title":     "Home - Netflix",
+				"world":          map[string]any{"dialogs": 0, "stateHash": "h-clean"},
+			})}, true, nil
+		case "click_element":
+			if cmd.ElementID == "e1" {
+				closedDialog.Store(true)
+				return commandReply{OK: true, Data: mustMarshal(map[string]any{
+					"observation_id": "obs-after-close",
+					"page_url":       "https://www.netflix.com/browse",
+					"page_title":     "Home - Netflix",
+					"world":          map[string]any{"dialogs": 0, "stateHash": "h-clean"},
+				})}, true, nil
+			}
+		case "search":
+			if !closedDialog.Load() {
+				return commandReply{OK: false, ErrorCode: "region_loading", Message: "Handle the open dialog first."}, true, nil
+			}
+			searched.Store(true)
+			searchedQuery = cmd.Query
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-search",
+				"page_url":       "https://www.netflix.com/search?q=June%20part%20two",
+				"page_title":     "Netflix",
+				"observed_query": cmd.Query,
+				"world":          map[string]any{"dialogs": 0, "stateHash": "h-search"},
+				"elements": []map[string]any{
+					{"name": "June part two", "role": "link", "automationId": "e2", "enabled": true},
+				},
+			})}, true, nil
+		}
+		return commandReply{OK: false, ErrorCode: "dom_element_not_found", Message: "stop"}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-modal", "Play June part two on Netflix", time.Now())
+	b.runVisualTask(task)
+	if !closedDialog.Load() || !searched.Load() || !strings.EqualFold(searchedQuery, "June part two") {
+		t.Fatalf("expected stale preview modal dismissed before search: closed=%v searched=%v query=%q status=%+v",
+			closedDialog.Load(), searched.Load(), searchedQuery, task.snapshot())
+	}
+}
+
+func TestMediaRunDoesNotAutoDismissProtectedLoginDialog(t *testing.T) {
+	var clickedClose atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"md2","output":[{"type":"message","content":[{"type":"output_text","text":"{\"ask_user\":\"Please sign in to Netflix.\"}"}]}],"usage":{"input_tokens":20,"output_tokens":10,"total_tokens":30}}`))
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"tabs": []map[string]any{{"id": 6, "origin": "https://www.netflix.com", "active": true}},
+			})}, true, nil
+		case "observe":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-login",
+				"page_url":       "https://www.netflix.com/login",
+				"page_title":     "Netflix",
+				"world":          map[string]any{"dialogs": 1, "dialogText": "Sign in to Netflix", "stateHash": "h-login"},
+				"elements": []map[string]any{
+					{"name": "Close", "role": "button", "automationId": "e1", "layer": "dialog", "enabled": true},
+				},
+			})}, true, nil
+		case "click_element":
+			if cmd.ElementID == "e1" {
+				clickedClose.Store(true)
+			}
+			return commandReply{OK: true}, true, nil
+		case "search":
+			return commandReply{OK: false, ErrorCode: "region_loading", Message: "A sign-in, profile, or confirmation dialog is open. Handle it first."}, true, nil
+		}
+		return commandReply{OK: false, ErrorCode: "region_loading", Message: "protected"}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-login-modal", "Play June part two on Netflix", time.Now())
+	b.runVisualTask(task)
+	if clickedClose.Load() {
+		t.Fatalf("must NOT auto-dismiss protected sign-in dialog")
+	}
+}

@@ -10,6 +10,12 @@ import (
 
 var restrictedMediaAction = regexp.MustCompile(`(?i)\b(?:read.only|stop before|(?:never|don['’]?t|do not|without|no)\s+(?:click|press|select|search|submit|play|watch|change|interact))`)
 var mediaChrome = regexp.MustCompile(`(?i)\b(?:profiles?|account|settings|manage|kids|locked|pin|add|delete|payment|buy|rent|subscribe|trailer|preview)\b`)
+var protectedModalTextRe = regexp.MustCompile(`(?i)\b(?:sign\s*in|log\s*in|password|captcha|verify\s+you\s+are\s+human|payment|billing|who'?s\s+watching|manage\s+profiles|are\s+you\s+sure|confirm\s+(?:purchase|order|delete|payment))\b`)
+var safeModalCloseLabelRe = regexp.MustCompile(`(?i)^(?:close|dismiss|not now|no thanks|skip|back|exit|close modal|close dialog|close preview)$`)
+
+func isProtectedModalText(text string) bool {
+	return protectedModalTextRe.MatchString(text)
+}
 
 // Compare whole labels only. A dropped final g (e.g. "runnin" vs "running")
 // is allowed on a multi-word title with all other words intact. Never rewrite
@@ -164,6 +170,31 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 		}
 		if !onTitle() {
 			if !isSearchResultsPage(browserReplyData{PageTitle: w.Title, PageURL: w.URL}) || !strings.EqualFold(w.ObservedQuery, title) {
+				// Dismiss any stale non-sensitive preview/details modal or leave a player page before searching.
+				onWatch := strings.Contains(strings.ToLower(w.URL), "/watch/")
+				if w.Dialogs > 0 && !isProtectedModalText(w.DialogText) && !strings.Contains(strings.ToLower(w.DialogText), mediaLabel(title)) {
+					var closeEl *browserElementData
+					for i := range w.Controls {
+						el := &w.Controls[i]
+						if !el.Enabled || el.Layer != "dialog" || containsCredentialKeyword(el.Name) || mediaChrome.MatchString(el.Name) {
+							continue
+						}
+						if safeModalCloseLabelRe.MatchString(strings.TrimSpace(el.Name)) {
+							closeEl = el
+							break
+						}
+					}
+					if closeEl != nil {
+						_, _ = call(command{Operation: "click_element", Target: closeEl.Name, ElementID: closeEl.AutomationID, ObservationID: w.ObservationID}, "none")
+					} else {
+						_, _ = call(command{Operation: "press_allowed_key", Key: "Escape"}, "none")
+					}
+					if (w.Dialogs > 0 || onWatch) && c.TargetSite != "" {
+						_, _ = call(command{Operation: "navigate", URL: c.TargetSite}, "none")
+					}
+				} else if w.Dialogs == 0 && onWatch && c.TargetSite != "" {
+					_, _ = call(command{Operation: "navigate", URL: c.TargetSite}, "none")
+				}
 				d, err := call(command{Operation: "search", Query: title}, "none")
 				if err != nil {
 					return "", err
