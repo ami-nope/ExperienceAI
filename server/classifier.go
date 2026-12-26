@@ -147,13 +147,14 @@ type taskClassification struct {
 }
 
 var (
-	playbackRateNumRe    = regexp.MustCompile(`(?i)\b(?:in|at|with|to)?\s*(\d+(?:\.\d{1,2})?)\s*x\s*(?:speed|playback)?\b`)
-	playbackRateWordRe   = regexp.MustCompile(`(?i)\b(double|half|normal|regular)\s+speed\b`)
-	playbackRateTailRe   = regexp.MustCompile(`(?i)\s*(?:,\s*|\s+)(?:and\s+)?(?:then\s+)?(?:play(?:\s+it)?|watch(?:\s+it)?|at|in|on)\s+\d+(?:\.\d{1,2})?\s*x(?:\s+speed)?\s*$|\s*(?:in|at)\s+\d+(?:\.\d{1,2})?\s*x(?:\s+speed)?\s*$`)
+	playbackRateNumRe      = regexp.MustCompile(`(?i)\b(?:in|at|with|to)?\s*(\d+(?:\.\d{1,2})?)\s*x\s*(?:speed|playback)?\b`)
+	playbackRateWordRe     = regexp.MustCompile(`(?i)\b(double|half|normal|regular)\s+speed\b`)
+	playbackRateBareTailRe = regexp.MustCompile(`(?i)\b(?:in|at)\s+(\d+(?:\.\d{1,2})?)(?:\s*(?:x|speed|times))?[.!?]*\s*$`)
+	playbackRateTailRe     = regexp.MustCompile(`(?i)\s*(?:,\s*|\s+)(?:and\s+)?(?:then\s+)?(?:play(?:\s+it)?|watch(?:\s+it)?|at|in|on)\s+\d+(?:\.\d{1,2})?\s*x(?:\s+speed)?[.!?]*\s*$|\s*(?:in|at)\s+\d+(?:\.\d{1,2})?(?:\s*(?:x|speed|times))?[.!?]*\s*$|\s+into\s+(?:x|it|two|2x?)(?:\s+speed)?[.!?]*\s*$`)
 )
 
 func extractPlaybackRate(objective string) float64 {
-	if spokenDoubleSpeed.MatchString(objective) {
+	if browserPlayPattern.MatchString(objective) && spokenDoubleSpeed.MatchString(objective) {
 		return 2
 	}
 	if m := playbackRateNumRe.FindStringSubmatch(objective); len(m) == 2 {
@@ -172,10 +173,18 @@ func extractPlaybackRate(objective string) float64 {
 			return 1.0
 		}
 	}
+	if browserPlayPattern.MatchString(objective) {
+		if m := playbackRateBareTailRe.FindStringSubmatch(objective); len(m) == 2 {
+			var rate float64
+			if _, err := fmt.Sscanf(m[1], "%f", &rate); err == nil && rate >= 0.25 && rate <= 4.0 {
+				return rate
+			}
+		}
+	}
 	return 0
 }
 
-var spokenDoubleSpeed = regexp.MustCompile(`(?i)\b(?:play|watch)\s+(?:it\s+)?into\s+x(?:\s+speed)?[.!?]*\s*$`)
+var spokenDoubleSpeed = regexp.MustCompile(`(?i)\b(?:(?:play|watch)\s+(?:it\s+)?)?into\s+(?:x|it|two|2x?)(?:\s+speed)?[.!?]*\s*$`)
 var playTargetRe = regexp.MustCompile(`(?i)\b(?:play|watch)\s+([^,;.\n!?]{1,100})`)
 var playSiteTailRe = regexp.MustCompile(`(?i)\s+(?:on|in)\s+(?:netflix|prime\s+video|youtube(?:\s+music)?|hotstar|jiohotstar|hulu|disney\+|brave|chrome|edge|browser)\s*$`)
 

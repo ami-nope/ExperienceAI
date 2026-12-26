@@ -1221,6 +1221,9 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	providerUsed := "expaibr_dom"
 	var lastFrameHint string
 	captureUnavailable := false
+	proactiveCaptures := 0
+	totalCaptures := 0
+	lastCaptureTurn := -10
 	lastObservedStateHash := ""
 	mutatedSinceObserve := true
 
@@ -2108,8 +2111,11 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 
 		// Proactive change-gated visual watching: actually LOOK at the browser tab via capture_tab
 		// when a dialog is open, DOM controls are sparse, progress stalled, or right after media/search recovery.
-		if !captureUnavailable && lastFrameHint == "" && b.visualAICfg.terraEnabled() && world.LastCapturedHash != world.StateHash &&
+		if !captureUnavailable && proactiveCaptures < 2 && totalCaptures < 3 && turn-lastCaptureTurn >= 2 && lastFrameHint == "" && b.visualAICfg.terraEnabled() && world.LastCapturedHash != world.StateHash &&
 			(world.Dialogs > 0 || len(world.Controls) < 4 || world.Memory.ConsecutiveNoProgress >= 1 || (turn == 1 && len(cp.FailedActions) > 0)) {
+			proactiveCaptures++
+			totalCaptures++
+			lastCaptureTurn = turn
 			capReply, capData, _, capErr := execStep(command{Operation: "capture_tab"}, "proactive_visual_watch", "luna")
 			world.LastCapturedHash = world.StateHash
 			if capErr != nil || !capReply.OK {
@@ -2252,7 +2258,9 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					StateHash: world.StateHash,
 				})
 				// P2 Screenshot escalation once per unchanged state if stuck with ambiguous controls.
-				if !captureUnavailable && world.Memory.ConsecutiveDuplicateObserves >= 2 && world.LastCapturedHash != world.StateHash {
+				if !captureUnavailable && totalCaptures < 3 && world.Memory.ConsecutiveDuplicateObserves >= 2 && world.LastCapturedHash != world.StateHash {
+					totalCaptures++
+					lastCaptureTurn = turn
 					capReply, capData, _, capErr := execStep(command{Operation: "capture_tab"}, "screenshot_escalation", "terra")
 					world.LastCapturedHash = world.StateHash
 					if capErr != nil || !capReply.OK {
@@ -2375,6 +2383,21 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				break
 			}
 
+			if cmd.Operation == "capture_tab" {
+				if totalCaptures >= 3 {
+					world.Memory.recordAction(browserActionRecord{
+						Turn: turn, Approach: world.Memory.CurrentApproach, Operation: "capture_tab",
+						OK: false, ErrorCode: "capture_limit_reached",
+						Summary:   "Visual capture limit reached (3/3); act directly on observed Controls or find_in_page refs.",
+						StateHash: world.StateHash,
+					})
+					needReplan = true
+					break
+				}
+				totalCaptures++
+				lastCaptureTurn = turn
+			}
+
 			prevStateBeforeAct, priorURL, priorObs := world.StateHash, world.URL, world.ObservationID
 			stepRoute := "agent_" + cmd.Operation
 			reply, data, attempted, err := execStep(cmd, stepRoute, usedProv)
@@ -2473,6 +2496,21 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					}
 				} else {
 					lastFrameHint = "Screenshot unchanged since previous capture; rely on DOM state."
+				}
+			}
+			// Auto-apply requested playback rate once check_playback confirms active advancing playback.
+			if cmd.Operation == "check_playback" && data.Playback != nil && data.Playback.Playing && data.Playback.Advancing &&
+				c.PlaybackRate > 0 && math.Abs(data.Playback.PlaybackRate-c.PlaybackRate) > 0.005 {
+				srRep, srData, _, srErr := execStep(command{Operation: "set_playback_rate", Rate: c.PlaybackRate}, "agent_apply_playback_rate", "none")
+				if srErr == nil && srRep.OK {
+					if srData.Playback != nil {
+						data.Playback = srData.Playback
+					}
+					if srData.OutcomeSummary != "" {
+						data.OutcomeSummary = srData.OutcomeSummary
+					}
+					cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:set_playback_rate")
+					world.Memory.addFact(fmt.Sprintf("Playback speed set to %.2gx", c.PlaybackRate))
 				}
 			}
 

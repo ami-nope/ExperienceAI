@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -598,5 +600,178 @@ func TestCaptureTabPermissionDeniedDoesNotKillTask(t *testing.T) {
 	st := task.snapshot()
 	if st.Status != "completed" {
 		t.Fatalf("expected capture_tab permission_denied to NOT kill task, got status=%s reason=%s err=%s", st.Status, st.TerminationReason, st.Error)
+	}
+}
+
+func TestPlayBareAndSpokenPlaybackRatesDoNotLeakIntoSearchQuery(t *testing.T) {
+	vCfg := defaultVisualAIConfig()
+	cases := []struct {
+		input string
+		query string
+		rate  float64
+	}{
+		{"open netflix and play breaking bad in 1.5", "breaking bad", 1.5},
+		{"open netflix and play breaking bad into it", "breaking bad", 2.0},
+		{"open netflix and play breaking bad in 1", "breaking bad", 1.0},
+	}
+	for _, tc := range cases {
+		got := classifyTask(tc.input, vCfg)
+		if got.Kind != taskKindComplexBrowser {
+			t.Fatalf("%q: expected taskKindComplexBrowser, got %v", tc.input, got.Kind)
+		}
+		if got.SearchQuery != tc.query {
+			t.Fatalf("%q: expected SearchQuery=%q, got %q", tc.input, tc.query, got.SearchQuery)
+		}
+		if got.PlaybackRate != tc.rate {
+			t.Fatalf("%q: expected PlaybackRate=%v, got %v", tc.input, tc.rate, got.PlaybackRate)
+		}
+	}
+}
+
+func TestProactiveVisualWatchCappedAcrossChangingDialogs(t *testing.T) {
+	var plannerTurn atomic.Int32
+	var captureCount atomic.Int32
+	var obsCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := json.Marshal(body)
+		w.Header().Set("Content-Type", "application/json")
+		// Visual inspection request (has input_image)
+		if strings.Contains(string(raw), "input_image") {
+			_, _ = w.Write([]byte(`{"id":"vis-cap","output":[{"type":"message","content":[{"type":"output_text","text":"dialog visible"}]}],"usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60}}`))
+			return
+		}
+		n := plannerTurn.Add(1)
+		if n <= 5 {
+			// Scroll each turn so the mock page keeps reporting a new dialog StateHash.
+			_, _ = w.Write([]byte(`{"id":"pl-s","output":[{"type":"message","content":[{"type":"output_text","text":"{\"actions\":[{\"op\":\"scroll\",\"direction\":\"down\"}]}"}]}],"usage":{"input_tokens":40,"output_tokens":15,"total_tokens":55}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"pl-fin","output":[{"type":"message","content":[{"type":"output_text","text":"{\"finish\":{\"result\":\"Done inspecting\",\"evidence\":\"observed dialog\",\"verified\":true}}"}]}],"usage":{"input_tokens":40,"output_tokens":15,"total_tokens":55}}`))
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "observe", "scroll":
+			n := obsCount.Add(1)
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": fmt.Sprintf("obs-%d", n),
+				"page_url":       "https://unfamiliar.example/",
+				"page_title":     "Dialog Page",
+				"visible_text":   "Preview modal content",
+				"world":          map[string]any{"stateHash": fmt.Sprintf("h-%d", n), "dialogs": 1},
+				"elements": []map[string]any{
+					{"name": "Item 1", "role": "button", "automationId": "e1", "enabled": true},
+					{"name": "Item 2", "role": "button", "automationId": "e2", "enabled": true},
+					{"name": "Item 3", "role": "button", "automationId": "e3", "enabled": true},
+					{"name": "Item 4", "role": "button", "automationId": "e4", "enabled": true},
+				},
+			})}, true, nil
+		case "capture_tab":
+			n := captureCount.Add(1)
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"frame":   map[string]any{"captureID": fmt.Sprintf("cap-%d", n), "width": 800, "height": 600, "hash": fmt.Sprintf("fh-%d", n), "image": "aGVsbG8="},
+				"changed": true,
+			})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-cap-limit", "On https://unfamiliar.example/ inspect the page", time.Now())
+	b.runVisualTask(task)
+	if got := captureCount.Load(); got != 2 {
+		t.Fatalf("expected proactive_visual_watch capped at 2 capture_tab calls across changing dialogs, got %d", got)
+	}
+}
+
+func TestCheckPlaybackAutoAppliesRequestedRate(t *testing.T) {
+	var plannerTurn atomic.Int32
+	var appliedRate atomic.Value
+	var setRateCalled atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := plannerTurn.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"id":"pr1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"actions\":[{\"op\":\"check_playback\"}]}"}]}],"usage":{"input_tokens":40,"output_tokens":15,"total_tokens":55}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"pr2","output":[{"type":"message","content":[{"type":"output_text","text":"{\"finish\":{\"result\":\"Playing Breaking Bad at 2x\",\"evidence\":\"Playing (12s / 2800s, 2x)\",\"verified\":true}}"}]}],"usage":{"input_tokens":40,"output_tokens":15,"total_tokens":55}}`))
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+	b.visualAICfg.decisionsEnabled = false
+
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"tabs": []map[string]any{{"id": 1, "origin": "https://www.netflix.com", "url": "https://www.netflix.com/watch/123", "title": "Breaking Bad", "active": true}},
+			})}, true, nil
+		case "observe":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-nf",
+				"page_url":       "https://www.netflix.com/watch/123",
+				"page_title":     "Breaking Bad",
+				"world":          map[string]any{"stateHash": "h-nf"},
+				"elements": []map[string]any{
+					{"name": "Pause", "role": "button", "automationId": "e1", "enabled": true},
+					{"name": "Next", "role": "button", "automationId": "e2", "enabled": true},
+					{"name": "Audio", "role": "button", "automationId": "e3", "enabled": true},
+					{"name": "Fullscreen", "role": "button", "automationId": "e4", "enabled": true},
+				},
+			})}, true, nil
+		case "play_media":
+			// Force fallback from deterministic media path into unified planner.
+			return commandReply{OK: false, ErrorCode: "dom_element_not_found", Message: "no deterministic play button"}, true, nil
+		case "check_playback":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-chk",
+				"page_url":       "https://www.netflix.com/watch/123",
+				"page_title":     "Breaking Bad",
+				"playback":       map[string]any{"playing": true, "advancing": true, "playbackRate": 1.0, "currentTime": 12, "duration": 2800},
+				"world":          map[string]any{"stateHash": "h-chk"},
+			})}, true, nil
+		case "set_playback_rate":
+			setRateCalled.Store(true)
+			appliedRate.Store(cmd.Rate)
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id":  "obs-rate",
+				"page_url":        "https://www.netflix.com/watch/123",
+				"page_title":      "Breaking Bad",
+				"outcome_summary": "Playback speed set to 2x",
+				"playback":        map[string]any{"playing": true, "advancing": true, "playbackRate": cmd.Rate, "currentTime": 13, "duration": 2800},
+				"world":           map[string]any{"stateHash": "h-rate"},
+			})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-rate-auto", "Open Netflix and play Breaking Bad in 2x", time.Now())
+	b.runVisualTask(task)
+	if !setRateCalled.Load() {
+		st := task.snapshot()
+		t.Fatalf("expected set_playback_rate to be auto-applied after check_playback, status=%s reason=%s err=%s", st.Status, st.TerminationReason, st.Error)
+	}
+	if r, _ := appliedRate.Load().(float64); r != 2.0 {
+		t.Fatalf("expected applied playback rate 2.0, got %v", r)
 	}
 }

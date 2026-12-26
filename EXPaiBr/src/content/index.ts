@@ -229,10 +229,19 @@ function detectGroup(e:Element):string|undefined{
  }
  return undefined
 }
+function isHoverPreviewCard(el:Element):boolean{
+ if(el.matches('.bob-card,[class*="mini-modal" i],[data-uia*="mini-modal" i]'))return true
+ if(el.matches('[class*="previewModal" i]')&&!el.matches('[class*="detail-modal" i]')&&!el.querySelector('[class*="detail-modal" i]'))return true
+ if(!el.matches('dialog:modal')){
+  const r=el.getBoundingClientRect()
+  if(r.width<window.innerWidth*0.45&&r.height<window.innerHeight*0.55&&!!el.querySelector('button[aria-label*="expand" i],button[aria-label*="More info" i],button[data-uia*="expand" i]'))return true
+ }
+ return false
+}
 function activeModalRoot():Document|Element{
  let root:Document|Element=document
  for(const el of queryAllDeep<HTMLElement>('dialog:modal,[aria-modal="true"]:is(dialog,[role=dialog],[role=alertdialog])',20)){
-  if(!visible(el))continue
+  if(!visible(el)||isHoverPreviewCard(el))continue
   if(!el.matches('dialog:modal')){
    try{if(getComputedStyle(el).pointerEvents==='none')continue}catch{}
    const r=el.getBoundingClientRect()
@@ -1647,6 +1656,10 @@ async function run(m:any,signal:AbortSignal){
    if(a.op==='observe'){
     const obsRoot=modalRoot instanceof Element?'dialog,[role=dialog],main,[role=main],#dp,#centerCol,#search,.s-main-slot,article,body':'main,[role=main],#dp,#centerCol,#search,.s-main-slot,article,body'
     text=read(obsRoot,1800,true)
+    if(modalRoot instanceof Element&&text.length<120){
+     const mainText=read('main,[role=main],#dp,#centerCol,#search,.s-main-slot,article,body',1800,true)
+     if(mainText.length>text.length)text=text?`${text}\n${mainText}`.slice(0,1800):mainText
+    }
     if(!text)text=read('body',1200,false)
    }else{
     text=pageTitle
@@ -1716,8 +1729,9 @@ async function run(m:any,signal:AbortSignal){
   const observationComplete=document.readyState==='complete'&&!loadInfo.docLoading
   const observationId=crypto.randomUUID()
   const safeUrl=location.origin+location.pathname.slice(0,160)
-  const dialogsCount=queryAllDeep('dialog[open],[role=dialog],[aria-modal=true]',50).filter(visible).length
-  const stateHash=hashSummary([safeUrl,pageTitle,dialogsCount,dialogText||'',activeProfile||'',controls.map(c=>c.role+':'+c.name+':'+(c.state?.expanded??'')).join('|')].join('\n'))
+  const dialogsCount=queryAllDeep('dialog[open],[role=dialog],[aria-modal=true]',50).filter(el=>visible(el)&&!isHoverPreviewCard(el)).length
+  const interactiveRoles=new Set(['button','link','textbox','searchbox','menuitem','tab','option','combobox','checkbox','radio','switch'])
+  const stateHash=hashSummary([safeUrl,pageTitle,dialogsCount,dialogsCount>0?(dialogText||''):'',activeProfile||'',controls.filter(c=>interactiveRoles.has(c.role)).map(c=>c.role+':'+c.name+':'+(c.state?.expanded??'')).join('|')].join('\n'))
   lastObs={id:observationId,url:location.href,domVersion}
   const worldState:WorldStateSummary={
    observationId,
