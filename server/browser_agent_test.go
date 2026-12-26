@@ -522,3 +522,81 @@ func TestUnifiedBrowserAgentProactivelyCapturesAndInspectsFrame(t *testing.T) {
 		t.Fatalf("expected visual inspection hint passed into planner prompt")
 	}
 }
+
+func TestPlayInComplexBrowserExtractsTitleAndAmazonDoesNotHijackWikipedia(t *testing.T) {
+	vCfg := defaultVisualAIConfig()
+	nf := classifyTask("Open Brave, open Netflix and play BB in 2x", vCfg)
+	if nf.Kind != taskKindComplexBrowser || nf.TargetSite != "https://www.netflix.com/" || nf.SearchQuery != "BB" || !nf.WantsPlay || nf.PlaybackRate != 2 {
+		t.Fatalf("expected Netflix play BB in 2x, got %+v", nf)
+	}
+
+	wikiCtx := browserServiceContext{SiteURL: "https://en.wikipedia.org/", Service: "wikipedia", UpdatedAt: time.Now()}
+	amz := classifyTaskWithContext("Search Amazon India for RTX 4060 graphics cards and compare three products", vCfg, wikiCtx)
+	if amz.Kind != taskKindComplexBrowser || !strings.Contains(amz.TargetSite, "amazon.in") || amz.SearchQuery != "RTX 4060 graphics cards" {
+		t.Fatalf("expected Amazon India search without Wikipedia hijack, got %+v", amz)
+	}
+}
+
+func TestLevel0NativeIntentsCoverCpuRamPercentAndSpokenInto(t *testing.T) {
+	vCfg := defaultVisualAIConfig()
+	st := classifyTask("What's my CPU and RAM usage?", vCfg)
+	if st.Kind != taskKindNativeCommand || st.NativeCall.Name != "get_status" {
+		t.Fatalf("expected Level-0 get_status for CPU and RAM usage, got %+v", st)
+	}
+
+	vol := classifyTask("Set volume to 40 percent", vCfg)
+	if vol.Kind != taskKindNativeCommand || vol.NativeCall.Name != "audio_control" {
+		t.Fatalf("expected Level-0 audio_control for 40 percent, got %+v", vol)
+	}
+
+	calc := classifyTask("Open Calculator and calculate 7 into 8", vCfg)
+	if calc.Kind != taskKindCalculator || calc.Expression != "7 * 8" {
+		t.Fatalf("expected Level-0 calculator 7 * 8 for spoken 'into', got %+v", calc)
+	}
+}
+
+func TestCaptureTabPermissionDeniedDoesNotKillTask(t *testing.T) {
+	var plannerTurn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := plannerTurn.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"id":"cp1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"actions\":[{\"op\":\"capture_tab\"}]}"}]}],"usage":{"input_tokens":40,"output_tokens":15,"total_tokens":55}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"cp2","output":[{"type":"message","content":[{"type":"output_text","text":"{\"finish\":{\"result\":\"Read page via DOM\",\"evidence\":\"DOM content available\",\"verified\":true}}"}]}],"usage":{"input_tokens":40,"output_tokens":15,"total_tokens":55}}`))
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "observe":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-cap",
+				"page_url":       "https://unfamiliar.example/",
+				"page_title":     "Example",
+				"visible_text":   "DOM content available",
+				"world":          map[string]any{"stateHash": "h-cap"},
+				"elements":       []map[string]any{{"name": "Docs", "role": "link", "automationId": "e1", "enabled": true}},
+			})}, true, nil
+		case "capture_tab":
+			return commandReply{OK: false, ErrorCode: "permission_denied", Message: "Browser tab capture requires host permissions for this tab."}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-cap-nonfatal", "On https://unfamiliar.example/ read the page", time.Now())
+	b.runVisualTask(task)
+	st := task.snapshot()
+	if st.Status != "completed" {
+		t.Fatalf("expected capture_tab permission_denied to NOT kill task, got status=%s reason=%s err=%s", st.Status, st.TerminationReason, st.Error)
+	}
+}

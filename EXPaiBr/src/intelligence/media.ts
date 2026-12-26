@@ -28,14 +28,44 @@ export function mediaPlan(text:string){
  ])
 }
 
+const mediaPunctRe=/[:\-–—'’!?.,]+/g
+const mediaNumWord:Record<string,string>={
+ one:'1',two:'2',three:'3',four:'4',five:'5',six:'6',seven:'7',eight:'8',nine:'9',ten:'10',
+ ii:'2',iii:'3',iv:'4',v:'5',vi:'6',vii:'7',viii:'8',ix:'9'
+}
+function normTitleWords(s:string):string[]{
+ const parts=s.trim().toLowerCase().replace(mediaPunctRe,' ').replace(/\s+/g,' ').trim().split(' ').filter(Boolean)
+ return parts.map(w=>mediaNumWord[w]??w)
+}
+function editDistOne(a:string,b:string):boolean{
+ if(a===b)return false
+ const la=a.length,lb=b.length
+ if(Math.abs(la-lb)>1)return false
+ if(la===lb){
+  const pos:number[]=[]
+  for(let i=0;i<la;i++)if(a[i]!==b[i]){pos.push(i);if(pos.length>2)return false}
+  return pos.length===1||(pos.length===2&&pos[1]===pos[0]+1&&a[pos[0]]===b[pos[1]]&&a[pos[1]]===b[pos[0]])
+ }
+ const [short,long]=la<lb?[a,b]:[b,a]
+ let i=0,j=0,edits=0
+ while(i<short.length&&j<long.length){
+  if(short[i]===long[j]){i++;j++;continue}
+  if(++edits>1)return false
+  j++
+ }
+ return true
+}
 export function titleScore(query:string,label:string){
- const words=(s:string)=>s.trim().toLowerCase().replace(/\s+/g,' ')
- const q=words(query), parts=q.split(' ')
- if(words(label)===q)return 2
- const actual=words(label).split(' ')
+ const parts=normTitleWords(query),actual=normTitleWords(label)
+ if(!parts.length||!actual.length)return 0
+ if(parts.join(' ')===actual.join(' '))return 2
+ // Exact multi-word initialism (e.g. "BB" -> "Breaking Bad", never extra-word titles).
+ if(parts.length===1&&parts[0].length>=2&&parts[0].length===actual.length&&actual.length>=2){
+  if(actual.every((w,i)=>w[0]===parts[0][i]))return 1
+ }
  if(parts.length<2||actual.length!==parts.length)return 0
  const diff=parts.filter((v,i)=>v!==actual[i])
- return diff.length===1&&parts.every((v,i)=>v===actual[i]||v.length>=4&&v.endsWith('in')&&actual[i]===v+'g')?1:0
+ return diff.length===1&&parts.every((v,i)=>v===actual[i]||(v.length>=4&&v.endsWith('in')&&actual[i]===v+'g')||(v.length>=4&&actual[i].length>=4&&editDistOne(v,actual[i])))?1:0
 }
 export function matchingTitles(query:string,controls:Control[]){
  const safe=controls.filter(c=>c.region!=='chrome'&&!c.state?.disabled&&!c.kind&&!/textbox|searchbox/.test(c.role)&&!danger.test(c.name)&&!/\b(?:trailer|preview|rent)\b/i.test(c.name))

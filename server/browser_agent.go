@@ -1220,6 +1220,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	inferenceRequests := 0
 	providerUsed := "expaibr_dom"
 	var lastFrameHint string
+	captureUnavailable := false
 	lastObservedStateHash := ""
 	mutatedSinceObserve := true
 
@@ -2107,11 +2108,15 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 
 		// Proactive change-gated visual watching: actually LOOK at the browser tab via capture_tab
 		// when a dialog is open, DOM controls are sparse, progress stalled, or right after media/search recovery.
-		if lastFrameHint == "" && b.visualAICfg.terraEnabled() && world.LastCapturedHash != world.StateHash &&
+		if !captureUnavailable && lastFrameHint == "" && b.visualAICfg.terraEnabled() && world.LastCapturedHash != world.StateHash &&
 			(world.Dialogs > 0 || len(world.Controls) < 4 || world.Memory.ConsecutiveNoProgress >= 1 || (turn == 1 && len(cp.FailedActions) > 0)) {
 			capReply, capData, _, capErr := execStep(command{Operation: "capture_tab"}, "proactive_visual_watch", "luna")
 			world.LastCapturedHash = world.StateHash
-			if capErr == nil && capReply.OK && capData.Frame != nil && capData.Frame.Image != "" && (capData.Changed == nil || *capData.Changed) {
+			if capErr != nil || !capReply.OK {
+				if capReply.ErrorCode == "permission_denied" || capReply.ErrorCode == "unsupported_operation" {
+					captureUnavailable = true
+				}
+			} else if capData.Frame != nil && capData.Frame.Image != "" && (capData.Changed == nil || *capData.Changed) {
 				inferenceRequests++
 				vStarted := time.Now()
 				hint, vProv, vErr := b.inspectBrowserFrame(agentCtx, task, objective, world, &budget, &totalUsage, capData.Frame)
@@ -2247,10 +2252,14 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					StateHash: world.StateHash,
 				})
 				// P2 Screenshot escalation once per unchanged state if stuck with ambiguous controls.
-				if world.Memory.ConsecutiveDuplicateObserves >= 2 && world.LastCapturedHash != world.StateHash {
+				if !captureUnavailable && world.Memory.ConsecutiveDuplicateObserves >= 2 && world.LastCapturedHash != world.StateHash {
 					capReply, capData, _, capErr := execStep(command{Operation: "capture_tab"}, "screenshot_escalation", "terra")
 					world.LastCapturedHash = world.StateHash
-					if capErr == nil && capReply.OK && capData.Frame != nil && capData.Frame.Image != "" && b.visualAICfg.terraEnabled() {
+					if capErr != nil || !capReply.OK {
+						if capReply.ErrorCode == "permission_denied" || capReply.ErrorCode == "unsupported_operation" {
+							captureUnavailable = true
+						}
+					} else if capData.Frame != nil && capData.Frame.Image != "" && b.visualAICfg.terraEnabled() {
 						inferenceRequests++
 						vStarted := time.Now()
 						hint, vProv, vErr := b.inspectBrowserFrame(agentCtx, task, objective, world, &budget, &totalUsage, capData.Frame)
@@ -2411,7 +2420,16 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					OK: false, ErrorCode: reply.ErrorCode, Summary: reply.Message, StateHash: world.StateHash,
 				})
 				switch reply.ErrorCode {
-				case "extension_disconnected", "browser_authorization_missing", "permission_denied":
+				case "extension_disconnected", "browser_authorization_missing":
+					finishPartialOrFail("failed", reply.Message, reply.ErrorCode)
+					return
+				case "permission_denied":
+					if cmd.Operation == "capture_tab" {
+						captureUnavailable = true
+						lastFrameHint = "capture_tab unavailable on this tab; continue with DOM controls, find_in_page, and read_content."
+						needReplan = true
+						break
+					}
 					finishPartialOrFail("failed", reply.Message, reply.ErrorCode)
 					return
 				case "action_outcome_unknown":

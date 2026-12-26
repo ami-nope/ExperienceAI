@@ -413,7 +413,7 @@ const noiseTextRe=/^(?:skip to (?:main )?content|keyboard shortcuts?|shift\s*\+\
 const shortcutLineRe=/(?:shift\s*\+\s*alt\s*\+|press\s+(?:alt|ctrl|shift)\s*\+\s*[a-z]|keyboard\s+shortcuts?\s*(?:help|menu|opt))/i
 const chromeRegionSel='header,nav,footer,[role=banner],[role=navigation],[role=contentinfo],#navbar,#navFooter,#shortcut-menu,.nav-a11y-shortcut,[data-component-type="s-header"]'
 const mainRegionSel='main,[role=main],#search,.s-main-slot,[data-component-type="s-search-result"],#dp,#centerCol,#productDescription,#prodDetails,#technicalSpecifications_section_1,#productDetails_techSpec_section_1,.markdown-body,article,[role=article]'
-const asideRegionSel='aside,[role=complementary]'
+const asideRegionSel='aside,[role=complementary],#ewc-content,#nav-flyout-ewc,#ewc-compact-body,[id*="ewc-"]'
 const dialogRegionSel='dialog:modal,[aria-modal="true"],[role=dialog],[role=alertdialog]'
 const alertRegionSel='[role=alert],[aria-invalid="true"],.error,.validation-error,.alert-danger,[data-testid*="error" i]'
 
@@ -452,6 +452,7 @@ function cleanUrl(raw:string):string{
 
 function classifyRegion(el:Element):ControlRegion{
  if(el.closest(dialogRegionSel)||el.closest(alertRegionSel))return 'dialog'
+ if(el.closest('#ewc-content,#nav-flyout-ewc,#ewc-compact-body,[id*="ewc-"]'))return 'aside'
  if(el.closest('[data-component-type="s-search-result"],#dp,#centerCol,#search,.s-main-slot,article,[role=article],main,[role=main],.markdown-body'))return 'main'
  if(el.closest(asideRegionSel))return 'aside'
  if(el.closest(chromeRegionSel))return 'chrome'
@@ -1294,7 +1295,7 @@ async function run(m:any,signal:AbortSignal){
   let playback:PlaybackState|undefined
   let alreadyCompleted=false
   let inspected:Record<string,unknown>|undefined
-  let findMatches:Array<{el:HTMLElement,text:string,score:number}>=[]
+  let findMatches:Array<{el:HTMLElement,text:string,context?:string,score:number}>=[]
   let findQuery=''
   let outcomeSummary:string|undefined=a.op==='wait_condition'&&a.condition==='media_ready'?'Playback available for '+a.target:undefined
   let el=target as HTMLElement
@@ -1519,7 +1520,13 @@ async function run(m:any,signal:AbortSignal){
     scored.push({el:targetNode,text:display,score:score+(clickable?5:0)})
    }
    scored.sort((x,y)=>y.score-x.score||x.text.length-y.text.length)
-   findMatches=scored.slice(0,8)
+   findMatches=scored.slice(0,8).map((item,idx)=>{
+    if(idx>=3)return item
+    const block=item.el.closest('p,li,dd,blockquote,article,section,tr')||item.el.parentElement
+    const ctxRaw=block?((block as HTMLElement).innerText||block.textContent||'').trim():''
+    const ctx=clean(ctxRaw,240)
+    return ctx&&ctx!==item.text?{...item,context:ctx}:item
+   })
    if(findMatches.length>0){
     const best=findMatches[0].el
     try{best.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'})}catch{}
@@ -1572,7 +1579,9 @@ async function run(m:any,signal:AbortSignal){
    if(media!==readBestMedia()||Math.abs(media.playbackRate-targetRate)>.005||wasPlaying&&!playback.advancing)throw new BrowserActionError('action_verification_failed','Player did not sustain the requested speed.')
    outcomeSummary='Set playback speed to '+playback.playbackRate+'x'
   }else if(a.op==='check_playback'){
-   playback=await verifyPlayback(signal,600)
+   const best=readBestMedia()
+   const waitMs=(inspectLoading().indicators.length>0||!best||best.readyState<2)?3000:600
+   playback=await verifyPlayback(signal,waitMs)
   }else if(a.op==='play_media'){
    const title=a.detailsTitle
    // Re-resolve after hydration. Authorization and content may have changed
@@ -1681,7 +1690,8 @@ async function run(m:any,signal:AbortSignal){
    for(const [id,info] of refs.entries())refByEl.set(info.e,id)
    const lines=findMatches.map(mItem=>{
     const rid=refByEl.get(mItem.el)
-    return (rid?rid+' ':'')+mItem.text
+    const head=(rid?rid+' ':'')+mItem.text
+    return mItem.context?`${head}\n  Context: ${mItem.context}`:head
    })
    text=lines.length?`Ctrl+F "${clean(findQuery,60)}" (${lines.length} match(es)):\n`+lines.join('\n'):`Ctrl+F "${clean(findQuery,60)}": no matches in DOM.`
   }else if(a.op==='hover'||a.op==='press_key'||a.op==='wait_condition'){

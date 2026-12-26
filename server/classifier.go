@@ -37,7 +37,7 @@ var (
 	calculatorReadPattern = regexp.MustCompile(`(?i)^\s*(?:read\s+(?:the\s+)?calculator|tell\s+me\s+(?:the\s+)?number\s+displayed\s+in\s+(?:the\s+)?calculator|observe\s+(?:the\s+)?calculator(?:\s+without\s+clicking\s+anything)?)\s*[.!?]*\s*$`)
 	visualOnlyPattern     = regexp.MustCompile(`(?i)\b(visual[- ]only|pure\s+visual|screenshots?\s+only|using\s+screenshots?|without\s+native\s+arithmetic|visual\s+diagnostic)\b`)
 	semanticOnlyPattern   = regexp.MustCompile(`(?i)\b(semantic\s+(?:controls?|interaction|calculator|mode|workflow|execution|task|steps?|grounding|elements?)|accessible\s+controls?|ui\s+automation|uia|element[_\s-]?ids?|select\s+the\s+actual\s+.+\s+controls?)\b`)
-	calculatorExprPattern = regexp.MustCompile(`(?i)(?:(?:open|launch|start|use)\s+(?:the\s+)?calculator\s+(?:and|to)\s+(?:calculate|compute|solve|evaluate|type|do)\s+([0-9.]+(?:\s*(?:[+\-*/%×÷x]|times|multiplied\s+by|divided\s+by|plus|minus)\s*[0-9.]+)+)|(?:calculate|compute|evaluate|solve)\s+([0-9.]+(?:\s*(?:[+\-*/%×÷x]|times|multiplied\s+by|divided\s+by|plus|minus)\s*[0-9.]+)+)(?:\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)?|(?:calculator|what(?:'s|\s+is))\s+([0-9.]+(?:\s*(?:[+\-*/%×÷x]|times|multiplied\s+by|divided\s+by|plus|minus)\s*[0-9.]+)+)(?:\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)?|multiply\s+([0-9.]+)\s+(?:by|times)\s+([0-9.]+)(?:\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)?)`)
+	calculatorExprPattern = regexp.MustCompile(`(?i)(?:(?:open|launch|start|use)\s+(?:the\s+)?calculator\s+(?:and|to)\s+(?:calculate|compute|solve|evaluate|type|do)\s+([0-9.]+(?:\s*(?:[+\-*/%×÷x]|into|times|multiplied\s+by|divided\s+by|plus|minus)\s*[0-9.]+)+)|(?:calculate|compute|evaluate|solve)\s+([0-9.]+(?:\s*(?:[+\-*/%×÷x]|into|times|multiplied\s+by|divided\s+by|plus|minus)\s*[0-9.]+)+)(?:\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)?|(?:calculator|what(?:'s|\s+is))\s+([0-9.]+(?:\s*(?:[+\-*/%×÷x]|into|times|multiplied\s+by|divided\s+by|plus|minus)\s*[0-9.]+)+)(?:\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)?|multiply\s+([0-9.]+)\s+(?:by|times|into)\s+([0-9.]+)(?:\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)?)`)
 	complexBrowserPattern = regexp.MustCompile(`(?i)\b(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|chatgpt|wikipedia)\b.*\b(and|profile|select|pick|choose|click|play|search|watch|continue|scroll|navigate|sign|find|glossary|section|show)\b|\b(in\s+(?:chrome|edge|brave|firefox)|open\s+(?:a\s+)?(?:website|webpage|page)\s+and|go\s+to\s+\S+\s+and)\b|\bselect\s+(?:my\s+|the\s+)?(?:[A-Za-z0-9 _-]{2,24}\s+)?profile\b|\bwho'?s\s+watching\b`)
 	browserReadTitle      = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:what(?:'s|\s+is)\s+(?:the\s+)?title\s+of\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page)|(?:read|get|show|report|tell\s+me)\s+(?:the\s+)?(?:current\s+)?(?:webpage|web\s*page|page)\s+title|current\s+page\s+title)\s*[.!?]*\s*$`)
 	browserReadHeadings   = regexp.MustCompile(`(?i)\bread\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page)\b.*\b(?:title|headings?|sections?)\b|\b(?:report|list|get)\s+(?:the\s+)?(?:page\s+)?title\s+and\s+(?:first\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+)?(?:section\s+)?headings?\b|^\s*(?:please\s+)?(?:read|list|show|get)\s+(?:the\s+)?(?:first\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+)?(?:section\s+)?headings?(?:\s+(?:of|on|in)\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page))?\s*[.!?]*\s*$`)
@@ -176,6 +176,28 @@ func extractPlaybackRate(objective string) float64 {
 }
 
 var spokenDoubleSpeed = regexp.MustCompile(`(?i)\b(?:play|watch)\s+(?:it\s+)?into\s+x(?:\s+speed)?[.!?]*\s*$`)
+var playTargetRe = regexp.MustCompile(`(?i)\b(?:play|watch)\s+([^,;.\n!?]{1,100})`)
+var playSiteTailRe = regexp.MustCompile(`(?i)\s+(?:on|in)\s+(?:netflix|prime\s+video|youtube(?:\s+music)?|hotstar|jiohotstar|hulu|disney\+|brave|chrome|edge|browser)\s*$`)
+
+func extractPlayTarget(objective string) string {
+	all := playTargetRe.FindAllStringSubmatch(objective, -1)
+	if len(all) == 0 {
+		return ""
+	}
+	raw := strings.TrimSpace(all[len(all)-1][1])
+	raw = playbackRateTailRe.ReplaceAllString(raw, "")
+	raw = playSiteTailRe.ReplaceAllString(raw, "")
+	raw = strings.TrimSpace(strings.TrimRight(raw, ",;:.!?\"'"))
+	lower := strings.ToLower(raw)
+	switch lower {
+	case "", "it", "this", "that", "music", "song", "track", "resume", "pause", "next", "previous", "episode", "my music", "some music":
+		return ""
+	}
+	if strings.HasPrefix(lower, "it ") || strings.HasPrefix(lower, "this ") || containsCredentialKeyword(raw) {
+		return ""
+	}
+	return raw
+}
 
 func extractSearchQuery(objective string) string {
 	if qm := searchQuotedPattern.FindStringSubmatch(objective); len(qm) == 2 {
@@ -189,6 +211,12 @@ func extractSearchQuery(objective string) string {
 	q = searchTailPattern.ReplaceAllString(q, "")
 	q = playbackRateTailRe.ReplaceAllString(q, "")
 	q = strings.TrimSpace(strings.TrimRight(q, ",;:.!?\"'"))
+	if idx := strings.Index(strings.ToLower(q), " for "); idx > 0 {
+		prefix := strings.TrimSpace(q[:idx])
+		if _, isSite := lookupSite(prefix); isSite {
+			q = strings.TrimSpace(q[idx+5:])
+		}
+	}
 	if len(q) < 2 || len(q) > 80 {
 		return ""
 	}
@@ -253,7 +281,7 @@ func normalizeCalcExpression(raw string) (string, bool) {
 	expr = strings.TrimRight(expr, "=.?!,")
 	expr = regexp.MustCompile(`(?i)\bmultiplied\s+by\b`).ReplaceAllString(expr, "*")
 	expr = regexp.MustCompile(`(?i)\bdivided\s+by\b`).ReplaceAllString(expr, "/")
-	expr = regexp.MustCompile(`(?i)\btimes\b`).ReplaceAllString(expr, "*")
+	expr = regexp.MustCompile(`(?i)\b(?:times|into)\b`).ReplaceAllString(expr, "*")
 	expr = regexp.MustCompile(`(?i)\bplus\b`).ReplaceAllString(expr, "+")
 	expr = regexp.MustCompile(`(?i)\bminus\b`).ReplaceAllString(expr, "-")
 	expr = strings.ReplaceAll(expr, "×", "*")
@@ -505,9 +533,10 @@ func classifyTaskNoCompound(message string, visualCfg visualAIConfig, browserCtx
 		}
 	}
 
-	// 2d. Active browser service context overrides generic media/search/profile routing (unless Spotify or another app is explicitly named).
+	// 2d. Active browser service context overrides generic media/search/profile routing (unless Spotify or another app/site is explicitly named).
 	lowerTrimmed := strings.ToLower(trimmed)
-	if browserCtx.SiteURL != "" && !strings.Contains(lowerTrimmed, "spotify") && !complexBrowserPattern.MatchString(trimmed) {
+	_, hasExplicitSite := matchPrimarySiteInText(trimmed)
+	if browserCtx.SiteURL != "" && !hasExplicitSite && !strings.Contains(lowerTrimmed, "spotify") && !complexBrowserPattern.MatchString(trimmed) {
 		if pm := contextPlayPattern.FindStringSubmatch(trimmed); len(pm) == 2 {
 			mediaTitle := strings.TrimSpace(playbackRateTailRe.ReplaceAllString(pm[1], ""))
 			lowerTitle := strings.ToLower(mediaTitle)
@@ -556,7 +585,7 @@ func classifyTaskNoCompound(message string, visualCfg visualAIConfig, browserCtx
 	}
 
 	// 2e. Conversational browser follow-up when active browser context exists (before generic app launch!).
-	if browserCtx.SiteURL != "" && browserFollowUpPattern.MatchString(trimmed) && !strings.Contains(lowerTrimmed, "spotify") {
+	if browserCtx.SiteURL != "" && !hasExplicitSite && browserFollowUpPattern.MatchString(trimmed) && !strings.Contains(lowerTrimmed, "spotify") {
 		targetURL := browserCtx.SiteURL
 		if m := explicitURLPattern.FindString(trimmed); m != "" && safeHTTPURL(m) {
 			targetURL = m
@@ -615,6 +644,9 @@ func classifyTaskNoCompound(message string, visualCfg visualAIConfig, browserCtx
 		}
 		searchQuery := extractSearchQuery(trimmed)
 		wantsPlay := browserPlayPattern.MatchString(trimmed)
+		if wantsPlay && searchQuery == "" {
+			searchQuery = extractPlayTarget(trimmed)
+		}
 		wantsShow := browserShowPattern.MatchString(trimmed) || wantsPlay
 		playbackRate := extractPlaybackRate(trimmed)
 		targetSection := extractTargetSection(trimmed)

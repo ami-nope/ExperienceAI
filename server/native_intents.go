@@ -31,10 +31,11 @@ var nativeSearchIntent = regexp.MustCompile(`(?i)^search\s+(google|youtube)\s+fo
 var nativeSearchOnIntent = regexp.MustCompile(`(?i)^search\s+(?:for\s+)?(.+?)\s+on\s+(google|youtube)$`)
 var nativeGoogleQuickIntent = regexp.MustCompile(`(?i)^google\s+(.+)$`)
 var nativeSpotifySearchIntent = regexp.MustCompile(`(?i)^search\s+spotify\s+for\s+(.+)$`)
-var nativeVolumeIntent = regexp.MustCompile(`(?i)^(?:set\s+(?:the\s+)?volume\s+(?:to\s+)?|volume\s+)(\d{1,3})%?$`)
-var nativeVolumeStepIntent = regexp.MustCompile(`(?i)^(?:volume\s+(up|down)|(increase|raise|turn\s+up|decrease|lower|turn\s+down)\s+(?:the\s+)?volume)(?:\s+(?:by\s+)?(\d{1,3})%?)?$`)
-var nativeBrightnessSetIntent = regexp.MustCompile(`(?i)^(?:set\s+(?:the\s+)?(?:screen|display)?\s*brightness\s+(?:to\s+)?|(?:screen|display)?\s*brightness\s+)(\d{1,3})%?$`)
-var nativeBrightnessStepIntent = regexp.MustCompile(`(?i)^(?:brightness\s+(up|down)|(increase|raise|turn\s+up|decrease|lower|turn\s+down|dim|brighten)\s+(?:the\s+)?(?:(?:screen|display)\s+)?(?:brightness|screen|display)?)(?:\s+(?:by\s+)?(\d{1,3})%?)?$`)
+var nativeVolumeIntent = regexp.MustCompile(`(?i)^(?:set\s+(?:the\s+|my\s+)?volume\s+(?:to\s+)?|volume\s+)(\d{1,3})(?:\s*(?:%|percent|per\s+cent))?$`)
+var nativeVolumeStepIntent = regexp.MustCompile(`(?i)^(?:volume\s+(up|down)|(increase|raise|turn\s+up|decrease|lower|turn\s+down)\s+(?:the\s+|my\s+)?volume)(?:\s+(?:by\s+)?(\d{1,3})(?:\s*(?:%|percent|per\s+cent))?)?$`)
+var nativeBrightnessSetIntent = regexp.MustCompile(`(?i)^(?:set\s+(?:the\s+|my\s+)?(?:screen|display)?\s*brightness\s+(?:to\s+)?|(?:screen|display)?\s*brightness\s+)(\d{1,3})(?:\s*(?:%|percent|per\s+cent))?$`)
+var nativeBrightnessStepIntent = regexp.MustCompile(`(?i)^(?:brightness\s+(up|down)|(increase|raise|turn\s+up|decrease|lower|turn\s+down|dim|brighten)\s+(?:the\s+|my\s+)?(?:(?:screen|display)\s+)?(?:brightness|screen|display)?)(?:\s+(?:by\s+)?(\d{1,3})(?:\s*(?:%|percent|per\s+cent))?)?$`)
+var nativeSystemStatsIntent = regexp.MustCompile(`(?i)^(?:(?:what(?:'s|\s+is|\s+are)\s+)?(?:my\s+|the\s+)?|(?:check|show|get|tell\s+me)\s+(?:my\s+|the\s+)?)(?:cpu|ram|memory|battery|storage|disk|wifi|wi-fi|network)(?:\s*(?:and|&|,)\s*(?:cpu|ram|memory|battery|storage|disk|wifi|wi-fi|network))*(?:\s+(?:usage|stats?|statistics|status|level|percentage|percent|info))?\??$`)
 var nativeAudioIntent = regexp.MustCompile(`(?i)^(mute|unmute|toggle)\s+(?:my\s+|the\s+)?(mic|microphone|speakers?)$`)
 var nativeMediaIntent = regexp.MustCompile(`(?i)^(play|resume|pause|next|skip|previous|last)(?:\s+(?:the\s+)?(?:track|song|music))?$`)
 var nativeWindowOpIntent = regexp.MustCompile(`(?i)^(focus|switch\s+to|minimize|minimise|maximize|restore|close)\s+(?:the\s+)?(.+)$`)
@@ -329,7 +330,7 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 		}
 	}
 
-	if nativeDriveSpaceIntent.MatchString(text) {
+	if nativeDriveSpaceIntent.MatchString(text) || nativeSystemStatsIntent.MatchString(text) {
 		return nativeCall("get_status", map[string]any{}), true
 	}
 	if matches := nativeSwitchTabIntent.FindStringSubmatch(text); len(matches) == 2 {
