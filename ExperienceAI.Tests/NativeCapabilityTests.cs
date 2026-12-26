@@ -193,6 +193,41 @@ public sealed class NativeCapabilityTests
     }
 
     [Fact]
+    public void PackagedAppsDoNotLaunchRawWindowsAppsPackageBinary()
+    {
+        Assert.True(NativeApplicationCatalog.IsWindowsAppsPackagePath(
+            @"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe"));
+        Assert.False(NativeApplicationCatalog.IsWindowsAppsPackagePath(
+            @"C:\Users\test\AppData\Local\Microsoft\WindowsApps\notepad.exe"));
+
+        var def = new NativeApplicationDefinition(
+            "notepad", "Notepad", "notepad.exe", "Notepad", [],
+            "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App");
+        var resolved = new ResolvedApplication(def, null, IsPackaged: true, LaunchViaShell: true);
+        var startInfo = NativeApplicationCapability.CreateStartInfo(resolved);
+
+        Assert.False(startInfo.UseShellExecute);
+        Assert.EndsWith("explorer.exe", startInfo.FileName, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("System32", startInfo.FileName, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(@"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", startInfo.ArgumentList);
+
+        var root = Directory.CreateTempSubdirectory("ExperienceAI-native-");
+        try
+        {
+            var settings = new NativeSettingsStore(root.FullName);
+            var catalog = new NativeApplicationCatalog(settings);
+            var notepad = catalog.Resolve("notepad");
+            Assert.NotNull(notepad);
+            if (notepad.ExecutablePath is not null)
+                Assert.False(NativeApplicationCatalog.IsWindowsAppsPackagePath(notepad.ExecutablePath));
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    [Fact]
     public void ApplicationLaunchReportsNativeProcessStartFailures()
     {
         var root = Directory.CreateTempSubdirectory("ExperienceAI-native-");

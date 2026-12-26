@@ -106,7 +106,8 @@ internal sealed class NativeApplicationCatalog
              Path.Combine(ProgramFilesX86, "Microsoft Office", "root", "Office16", "WINWORD.EXE"),
              Path.Combine(ProgramFiles, "Microsoft Office", "Office16", "WINWORD.EXE")]),
         new("notepad", "Notepad", "notepad.exe", "Notepad",
-            [Path.Combine(Environment.SystemDirectory, "notepad.exe")],
+            [Path.Combine(LocalAppData, "Microsoft", "WindowsApps", "notepad.exe"),
+             Path.Combine(Environment.SystemDirectory, "notepad.exe")],
             "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
         new("calculator", "Calculator", "calc.exe", "CalculatorApp",
             [Path.Combine(Environment.SystemDirectory, "calc.exe")],
@@ -286,6 +287,9 @@ internal sealed class NativeApplicationCatalog
     private static bool IsNetworkPath(string path) =>
         path.StartsWith(@"\\", StringComparison.Ordinal);
 
+    internal static bool IsWindowsAppsPackagePath(string path) =>
+        path.Contains(@"\Program Files\WindowsApps\", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsProtocolRegistered(string scheme)
     {
         try
@@ -313,6 +317,9 @@ internal sealed class NativeApplicationCatalog
                 ? new ResolvedApplication(definition, configured, false)
                 : null;
 
+        if (definition.AppUserModelId is not null && IsPackagedAppInstalled(definition.AppUserModelId))
+            return new ResolvedApplication(definition, null, true, LaunchViaShell: true);
+
         var fromRegistry = FindAppPath(definition.Executable);
         if (fromRegistry is not null)
             return new ResolvedApplication(definition, fromRegistry, false);
@@ -330,9 +337,6 @@ internal sealed class NativeApplicationCatalog
                     return new ResolvedApplication(definition, versioned, false);
             }
         }
-
-        if (definition.AppUserModelId is not null && IsPackagedAppInstalled(definition.AppUserModelId))
-            return new ResolvedApplication(definition, null, true, LaunchViaShell: true);
         foreach (var candidate in definition.Candidates)
         {
             if (File.Exists(candidate))
@@ -365,7 +369,12 @@ internal sealed class NativeApplicationCatalog
             var path = key?.GetValue(null) as string;
             if (!string.IsNullOrWhiteSpace(path) && File.Exists(path) &&
                 string.Equals(Path.GetFileName(path), executable, StringComparison.OrdinalIgnoreCase))
-                return Path.GetFullPath(path);
+            {
+                var fullPath = Path.GetFullPath(path);
+                if (IsWindowsAppsPackagePath(fullPath))
+                    continue;
+                return fullPath;
+            }
         }
         return null;
     }

@@ -844,7 +844,7 @@ internal sealed class NativeApplicationCapability(
         return true;
     }
 
-    private static ProcessStartInfo CreateStartInfo(ResolvedApplication application)
+    internal static ProcessStartInfo CreateStartInfo(ResolvedApplication application)
     {
         if (!string.IsNullOrWhiteSpace(application.ProtocolUri))
             return new ProcessStartInfo(application.ProtocolUri) { UseShellExecute = true };
@@ -853,7 +853,7 @@ internal sealed class NativeApplicationCapability(
         {
             var packageInfo = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"))
             {
-                UseShellExecute = true
+                UseShellExecute = false
             };
             packageInfo.ArgumentList.Add("shell:AppsFolder\\" + application.Definition.AppUserModelId);
             return packageInfo;
@@ -888,6 +888,7 @@ internal sealed class NativeApplicationCapability(
         {
             "calculator" => string.Equals(process.Package, "Microsoft.WindowsCalculator_8wekyb3d8bbwe",
                 StringComparison.OrdinalIgnoreCase),
+            "notepad" => process.Package.Contains("WindowsNotepad", StringComparison.OrdinalIgnoreCase),
             "spotify" => process.Package.Contains("Spotify", StringComparison.OrdinalIgnoreCase),
             _ => false
         };
