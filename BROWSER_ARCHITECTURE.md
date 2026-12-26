@@ -3,6 +3,16 @@
 Date: 2026-12-25  
 Status: Consolidated & locally verified (`BROWSER_AGENT_V2_ENABLED=true`, rollback path retained)
 
+## Browser execution update · 2026-12-26
+
+The earlier benchmark below describes the previous build. The following findings come from the command path and reproducible local fixtures. A live streaming account was unavailable.
+
+- **Profile selection.** The Go classifier captured “first” as a profile name. The extension parser also missed punctuation and profile-first wording. The profile executor waited for generic click effects before checking profile identity. It now resolves position from rendered coordinates, waits for the active profile, and checks the exact identity. No URL change is required.
+- **Result replacement.** The content script rebuilds its ordinal control map on every observation. A framework can also detach a result node without navigation. The old media retry compared document IDs, but the search branch dropped the ID from its navigation result. The branch now propagates it. A stale rejection permits a bounded fresh lookup in the same tab, document, route, profile and query. Role, label, link and group must agree. An uncertain click gets read-only reconciliation. Recovery verifies advancing playback and the requested rate before reporting success.
+- **Synchronization.** Rolling plans stop at a changed observation. A click verifies a relevant control, layer, content, navigation or player transition. An existing link containing a search token cannot verify a new submission. Independent metadata reads and workflow digests run concurrently. Mutations stay ordered. The extension uses Playwright browser primitives inside its existing isolated world. See [installation and limitations](EXPaiBr/README.md).
+- **Feedback.** The worker previously treated every native request as a whole task, and the content script removed its overlay in each command's cleanup. Task-scoped completion now releases the indicator. The worker and page also clean up on cancellation and have an orphan timeout.
+- **Diagnostics.** Browser operation logs record operation, resolution method, observation IDs, expected outcome, execution status, elapsed time, recovery count and failure codes. The log message omits raw browser replies, including input values and page content.
+
 ## 1. Architectural Overview
 
 All complex browser objectives — whether initiated by **iPhone Siri**, **Windows chat**, the **authenticated API (`/api/v1/tasks`)**, or **EXPaiBr** — converge onto one authoritative, observation-driven lifecycle instead of competing site-specific or desktop-screenshot loops:

@@ -115,9 +115,10 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 		cp.LastVerifiedState = detail
 		w.Memory.addFact(detail)
 	}
+	leftmost := strings.EqualFold(c.ProfileName, "leftmost")
 	anyProfile := strings.EqualFold(c.ProfileName, "any")
 	profileOK := func() bool {
-		return w.ActiveProfile != "" && (anyProfile || strings.EqualFold(w.ActiveProfile, c.ProfileName))
+		return !leftmost && w.ActiveProfile != "" && (anyProfile || strings.EqualFold(w.ActiveProfile, c.ProfileName))
 	}
 	if c.ProfileName != "" && !profileOK() {
 		target := c.ProfileName
@@ -133,10 +134,15 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 		if err != nil {
 			return "", err
 		}
-		if !profileOK() && !(anyProfile && d.ActiveProfile == "" && d.OutcomeSummary != "" && d.ObservationID != "" && w.ProfileDone) {
+		// Geometry is local to the content script. Require an explicit selection
+		// result, never infer "leftmost" from DOM order or an existing profile.
+		if leftmost && (d.OutcomeSummary != "Verified selected profile" || d.ActiveProfile == "" || d.ObservationID == "") ||
+			!leftmost && !profileOK() {
 			return "", errors.New("Profile selection unverified. Select an available profile in the tab.")
 		}
 		verified("select_profile", "profile_active", "Verified profile selection")
+	} else if c.ProfileName != "" {
+		setMilestone(cp, "profile_active", "verified", "Requested profile already active")
 	}
 	title := c.SearchQuery
 	var detailsTitle string
@@ -165,7 +171,11 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 				if d.ObservedQuery != "" && !verifyObservedSearchQuery(title, d.ObservedQuery) {
 					return "", errors.New("Search field does not match the requested query.")
 				}
+				setMilestone(cp, "search_ready", "verified", "Search field available")
 				verified("search", "search_submitted", "Searched for "+title)
+			} else {
+				setMilestone(cp, "search_ready", "verified", "Search results available")
+				setMilestone(cp, "search_submitted", "verified", "Matching query already active")
 			}
 			if !onTitle() {
 				matches := mediaCandidates(title, w.Controls)
@@ -183,9 +193,9 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 					_, target, _ = pick("Select the matching title "+title, matches, false)
 					provider = "decisions"
 				}
-		if target == nil || w.ObservationID == "" {
-			return "", wrapMediaErr(outcomeMissingTarget, "select_result", errors.New("No unique matching result. Check the title or select the result in the tab."))
-		}
+				if target == nil || w.ObservationID == "" {
+					return "", wrapMediaErr(outcomeMissingTarget, "select_result", errors.New("No unique matching result. Check the title or select the result in the tab."))
+				}
 				title = target.Name
 				before := w.URL
 				tab, doc, obs, profile := w.TabID, w.DocumentID, w.ObservationID, w.ActiveProfile
@@ -196,6 +206,8 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 				// Only this pre-dispatch rejection proves no click was delivered.
 				// Rebind once on the same results page, never after an uncertain outcome.
 				if errors.Is(err, stale) {
+					cp.RecoveryAttempts++
+					cp.FailedActions = append(cp.FailedActions, "click_element: stale_observation")
 					fresh, readErr := call(command{Operation: "wait_for_condition", Condition: "control_appears", Target: title, TimeoutMs: 2500}, "none")
 					if readErr != nil {
 						return "", readErr
@@ -203,15 +215,31 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 					next := mediaCandidates(title, w.Controls)
 					if w.URL != before || w.TabID != tab || w.DocumentID != doc || w.ObservationID == "" || w.ObservationID == obs ||
 						w.ActiveProfile != profile || fresh.ObservedQuery != "" && !strings.EqualFold(fresh.ObservedQuery, c.SearchQuery) ||
-						len(next) != 1 || mediaLabel(next[0].Name) != mediaLabel(title) || next[0].Role != target.Role || next[0].Link != target.Link {
+						len(next) != 1 || mediaLabel(next[0].Name) != mediaLabel(title) || next[0].Role != target.Role || next[0].Link != target.Link || next[0].Group != target.Group || next[0].Layer != target.Layer || next[0].Region != target.Region {
 						return "", errors.New("The search result changed. Select the intended title in the tab.")
 					}
 					d, err = click(next[0])
 				}
 				if err != nil {
-					return "", err
+					var failure *mediaStepError
+					if !errors.As(err, &failure) || (failure.Class != outcomeUnknownExecution && failure.Class != outcomePostconditionUnsatisfied) {
+						return "", err
+					}
+					// The card may already have opened. Read once, never repeat
+					// this click or let a planner try a different card.
+					cp.RecoveryAttempts++
+					cp.FailedActions = append(cp.FailedActions, "click_element: reconcile")
+					fresh, readErr := call(command{Operation: "observe"}, "none")
+					if readErr != nil {
+						return "", readErr
+					}
+					if w.TabID != tab || w.ActiveProfile != profile || w.ObservationID == obs || w.ObservationID == "" ||
+						(!onTitle() && (fresh.World == nil || fresh.World.Dialogs == 0)) {
+						return "", wrapMediaErr(outcomeUnknownExecution, "click_element", errors.New("Title did not open verifiably. The click was not repeated."))
+					}
+					d = fresh
 				}
-				if (d.World != nil && d.World.Dialogs > 0) || (!onTitle() && (d.PageURL == "" || d.PageURL == before || isSearchResultsPage(d))) {
+				if (d.World != nil && d.World.Dialogs > 0) || !onTitle() {
 					// A details dialog may keep the search path and document title.
 					// Inspect it without repeating the card click or accepting a background player.
 					details, readErr := call(command{Operation: "wait_for_condition", Condition: "media_ready", Target: title, TimeoutMs: 4200}, "none")
@@ -253,6 +281,8 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 				return "", wrapMediaErr(outcomePostconditionUnsatisfied, "set_playback_rate", errors.New("Requested speed not verified on the player. Check playback controls."))
 			}
 			verified("set_playback_rate", "playback_rate", fmt.Sprintf("Verified %gx speed", playback.PlaybackRate))
+		} else {
+			setMilestone(cp, "playback_rate", "verified", fmt.Sprintf("Observed %gx speed", playback.PlaybackRate))
 		}
 		if !c.WantsPlay {
 			msg = "Playback speed set"

@@ -220,7 +220,11 @@
                                 </Border>
                                 <Border Background="#0A1926" BorderBrush="#283E50" BorderThickness="1" CornerRadius="9" Padding="10,8" Margin="0,9,0,0">
                                     <StackPanel>
-                                        <TextBlock x:Name="TaskStateText" Text="No active task" FontWeight="SemiBold" FontSize="12"/>
+                                        <TextBlock x:Name="TaskStateText" Text="No active task" FontWeight="SemiBold" FontSize="13"/>
+                                        <ProgressBar Height="3" Margin="0,7,0,3" IsIndeterminate="True"
+                                                     Visibility="{Binding Visibility, ElementName=CancelInAppTaskButton}"
+                                                     Foreground="#7DE4DC" Background="#24354C"
+                                                     AutomationProperties.Name="Browser task in progress"/>
                                         <TextBlock x:Name="TaskObjectiveText" Text="No objective is running." Style="{StaticResource Note}" Margin="0,4,0,0"
                                                    MaxHeight="42" TextTrimming="CharacterEllipsis"/>
                                         <TextBlock x:Name="TaskProgressText" Text="" Style="{StaticResource Note}" Margin="0,3,0,0"
@@ -255,7 +259,7 @@
                     <Grid>
                         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
                         <DockPanel Margin="0,0,0,9">
-                            <TextBlock DockPanel.Dock="Right" Text="Click an entry for details · Local time" Style="{StaticResource Note}" VerticalAlignment="Center"/>
+                            <TextBlock DockPanel.Dock="Right" Text="Select an activity for details" Style="{StaticResource Note}" VerticalAlignment="Center"/>
                             <TextBlock Text="Recent activity" Style="{StaticResource Heading}"/>
                         </DockPanel>
                         <Grid Grid.Row="1" Margin="0,0,0,10">
@@ -265,7 +269,7 @@
                                          Foreground="#F1EFFF" CaretBrush="#BAABFF" FontSize="13" VerticalContentAlignment="Center"
                                          IsEnabled="False" KeyDown="InAppTaskInput_KeyDown" TextChanged="InAppTaskInput_TextChanged"
                                          AutomationProperties.Name="Run command or complex task"/>
-                                <TextBlock x:Name="InAppTaskPlaceholder" Text="Run command or complex task (e.g. Open Amazon India orders, or complex browser workflow)…"
+                                <TextBlock x:Name="InAppTaskPlaceholder" Text="Ask ExperienceAI to do something…"
                                            IsHitTestVisible="False" Foreground="#7A94AA" FontSize="12.5" VerticalAlignment="Center" Margin="13,0"/>
                             </Grid>
                             <Button x:Name="RunInAppTaskButton" Grid.Column="2" Content="Run" MinHeight="34" Padding="18,4"

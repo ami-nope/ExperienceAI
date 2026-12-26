@@ -274,7 +274,7 @@ func classifyExecutionOutcome(ok bool, attempted bool, errorCode, message string
 		return outcomeAmbiguousTarget
 	case "page_loading", "region_loading", "document_unavailable", "extension_disconnected", "browser_window_unavailable", "transport_timeout":
 		return outcomeLoadingUnavailable
-	case "action_verification_failed", "media_unverified", "query_mismatch":
+	case "browser_verification_failed", "action_verification_failed", "media_unverified", "query_mismatch":
 		return outcomePostconditionUnsatisfied
 	case "invalid_url", "invalid_search_query", "invalid_target", "invalid_browser_operation", "unsupported_operation", "validation_rejected":
 		return outcomePreDispatchFailure

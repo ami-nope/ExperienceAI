@@ -791,10 +791,10 @@ func parseBrowserAgentPlanStrict(raw, completionStatus, incompleteReason string)
 }
 
 func validateBrowserFinish(c taskClassification, objective string, world *browserWorldState, evidence, result string) string {
-	if c.WantsPlay && (world.LastPlayback == nil || !world.LastPlayback.Playing || !world.LastPlayback.Advancing) {
+	if c.WantsPlay && (world.LastPlayback == nil || !world.LastPlayback.Playing || !world.LastPlayback.Advancing || world.LastPlayback.Paused) {
 		return "Playback is not verified as actively advancing yet."
 	}
-	if c.PlaybackRate > 0 && (world.LastPlayback == nil || math.Abs(world.LastPlayback.PlaybackRate-c.PlaybackRate) > 0.05) {
+	if c.PlaybackRate > 0 && (world.LastPlayback == nil || math.Abs(world.LastPlayback.PlaybackRate-c.PlaybackRate) > 0.005) {
 		return fmt.Sprintf("Requested playback speed %.2gx has not been verified yet.", c.PlaybackRate)
 	}
 	if strings.TrimSpace(evidence) == "" && strings.TrimSpace(result) == "" {
@@ -1163,6 +1163,15 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		}
 
 		data := parseBrowserReplyData(reply.Data)
+		data.stepLatency = time.Since(stepStarted).Milliseconds()
+		data.recoveries = cp.RecoveryAttempts
+		data.targetResolution = "semantic"
+		if stepCmd.ElementID != "" {
+			data.targetResolution = "observed_control"
+		} else if stepCmd.Operation == "select_profile" && stepCmd.Target == "leftmost" {
+			data.targetResolution = "visual_position"
+		}
+		data.sourceObservation = stepCmd.ObservationID
 		if data.ExecutionBackend != "" {
 			task.setBackend(data.ExecutionBackend, stepRoute, time.Now())
 		}
@@ -1353,7 +1362,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		finishPartialOrFail("failed", "Playback conflicts with your interaction restrictions.", "interaction_restricted")
 		return
 	}
-	if hasDeterministicGoal && !b.hasAnyBrowserPlanner() && c.PlaybackRate == 0 && !strings.EqualFold(c.ProfileName, "any") {
+	if hasDeterministicGoal && !b.hasAnyBrowserPlanner() && c.PlaybackRate == 0 && !strings.EqualFold(c.ProfileName, "leftmost") && !strings.EqualFold(c.ProfileName, "any") {
 		// No LLM planner configured -> run existing deterministic executor (which has its own A+B+milestones).
 		b.runBrowserNativeTask(agentCtx, task, c)
 		return
@@ -1642,7 +1651,17 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			finishPartialOrFail(phaseCancelled, "Cancelled during recovery.", "cancelled")
 			return
 		}
-		if recErr == nil && recRep.OK && c.WantsPlay {
+		if mse.Step == "set_playback_rate" {
+			finishPartialOrFail("partially_completed", "Requested playback speed was not verified on this player.", "media_unverified")
+			return
+		}
+		if recErr != nil || !recRep.OK {
+			finishPartialOrFail("partially_completed", "Unable to refresh the player safely.", "media_unverified")
+			return
+		}
+		if c.WantsPlay && mse.Step == "play_media" &&
+			(c.TargetSite == "" || originHostMatches(world.URL, c.TargetSite)) &&
+			(c.SearchQuery == "" || mediaMatch(c.SearchQuery, strings.SplitN(world.Title, " - ", 2)[0]) > 0) {
 			var playCands []browserElementData
 			for _, el := range world.Controls {
 				if !el.Enabled || el.Region == "chrome" {
@@ -1660,28 +1679,34 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				} else if kind, picked, ok := tryDecisionsPick("pick playback control to start media", playCands, false); ok && kind == "click" && picked != nil {
 					chosenPlay = picked
 				}
-				if chosenPlay != nil && agentCtx.Err() == nil {
+				if chosenPlay != nil && !mediaChrome.MatchString(chosenPlay.Name) && agentCtx.Err() == nil {
 					pClick, _, _, pErr := execStep(command{Operation: "click_element", ElementID: chosenPlay.AutomationID, Target: chosenPlay.Name, ObservationID: world.ObservationID}, "recovery_click_play", providerUsed)
 					if agentCtx.Err() != nil || errors.Is(pErr, context.Canceled) {
 						finishPartialOrFail(phaseCancelled, "Cancelled during recovery.", "cancelled")
 						return
 					}
 					if pErr == nil && pClick.OK {
-						plRep, plData, _, plErr := execStep(command{Operation: "play_media", Target: "Play"}, "recovery_verify_play", "none")
-						if plErr == nil && plRep.OK && plData.Playback != nil && plData.Playback.Playing && plData.Playback.Advancing {
+						plRep, plData, _, plErr := execStep(command{Operation: "check_playback"}, "recovery_verify_play", "none")
+						if plErr == nil && plRep.OK && plData.Playback != nil && plData.Playback.Playing && plData.Playback.Advancing && !plData.Playback.Paused {
 							setMilestone(cp, "playback_started", "verified", "Playback advancing (recovered)")
 							cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:play_media")
 							msg := "Playing " + firstNonEmpty(c.SearchQuery, "media")
 							if c.PlaybackRate > 0 {
 								rtRep, rtData, _, rtErr := execStep(command{Operation: "set_playback_rate", Rate: c.PlaybackRate}, "recovery_set_rate", "none")
-								if rtErr == nil && rtRep.OK && rtData.Playback != nil && math.Abs(rtData.Playback.PlaybackRate-c.PlaybackRate) <= 0.05 {
-									msg += fmt.Sprintf(" at %.2gx", rtData.Playback.PlaybackRate)
+								p := rtData.Playback
+								if rtErr != nil || !rtRep.OK || p == nil || !p.Playing || p.Paused || !p.Advancing || math.Abs(p.PlaybackRate-c.PlaybackRate) > .005 {
+									finishPartialOrFail("partially_completed", "Playback recovered, but the requested speed was not verified.", "media_unverified")
+									return
 								}
+								setMilestone(cp, "playback_rate", "verified", fmt.Sprintf("Verified %gx speed", p.PlaybackRate))
+								msg += fmt.Sprintf(" at %gx", p.PlaybackRate)
 							}
 							finishOK(msg+".", providerUsed)
 							return
 						}
 					}
+					finishPartialOrFail("partially_completed", "Could not confirm playback after recovery. The click was not repeated.", "media_unverified")
+					return
 				}
 			}
 		}
@@ -1690,7 +1715,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	}
 
 	// Non-playback site tasks can reuse a confirmed profile or search.
-	runMilestonePipe := c.ProfileName != "" || (c.SearchQuery != "" && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled())
+	runMilestonePipe := !mediaTask && (c.ProfileName != "" || (c.SearchQuery != "" && b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled()))
 	if runMilestonePipe {
 		// 1. Profile selection (if explicitly requested and not yet verified).
 		if c.ProfileName != "" && !strings.EqualFold(world.ActiveProfile, c.ProfileName) && !(strings.EqualFold(c.ProfileName, "any") && world.ActiveProfile != "") {
@@ -1911,6 +1936,23 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 							})
 							continue
 						}
+						if dErr != nil || dRep.ErrorCode == "action_outcome_unknown" {
+							_, _, _, _ = execStep(command{Operation: "observe"}, "reconcile_after_unknown", "none")
+							finishPartialOrFail("partially_completed", "Could not confirm the browser action. It was not repeated.", "action_outcome_unknown")
+							return
+						}
+						if dRep.ErrorCode == "permission_denied" || dRep.ErrorCode == "browser_authorization_missing" || dRep.ErrorCode == "extension_disconnected" {
+							finishPartialOrFail("failed", dRep.Message, dRep.ErrorCode)
+							return
+						}
+						if dRep.ErrorCode == "stale_observation" {
+							cp.RecoveryAttempts++
+							r, _, _, refreshErr := execStep(command{Operation: "observe"}, "decisions_reobserve_stale", "none")
+							if refreshErr != nil || !r.OK {
+								finishPartialOrFail("partially_completed", "Could not refresh the changed control.", "stale_observation")
+								return
+							}
+						}
 						world.Memory.ConsecutiveNoProgress++
 					}
 				}
@@ -2036,7 +2078,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				world.Memory.recordAction(browserActionRecord{
 					Turn: turn, Approach: world.Memory.CurrentApproach, Operation: cmd.Operation,
 					OK: false, ErrorCode: "duplicate_observation_prevented",
-					Summary: "Page unchanged since previous observation. Use extract_structured, scroll, open_tab, or click an alternative control.",
+					Summary:   "Page unchanged since previous observation. Use extract_structured, scroll, open_tab, or click an alternative control.",
 					StateHash: world.StateHash,
 				})
 				// P2 Screenshot escalation once per unchanged state if stuck with ambiguous controls.
@@ -2169,7 +2211,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				break
 			}
 
-			prevStateBeforeAct := world.StateHash
+			prevStateBeforeAct, priorURL, priorObs := world.StateHash, world.URL, world.ObservationID
 			stepRoute := "agent_" + cmd.Operation
 			reply, data, attempted, err := execStep(cmd, stepRoute, usedProv)
 			if world.LoopGuard != nil {
@@ -2190,7 +2232,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				if attempted {
 					// Unknown outcome: reconcile once with read-only observe, NEVER blindly replay!
 					recReply, recData, _, recErr := execStep(command{Operation: "observe"}, "reconcile_after_unknown", "none")
-					if recErr == nil && recReply.OK && recData.PageURL != "" && recData.PageURL != world.URL {
+					if recErr == nil && recReply.OK && recData.PageURL != "" && recData.PageURL != priorURL && cmd.Operation == "navigate" && recData.PageURL == cmd.URL {
 						world.Memory.recordAction(browserActionRecord{
 							Turn: turn, Approach: world.Memory.CurrentApproach, Operation: cmd.Operation, Target: targetLabel,
 							OK: true, Summary: "Reconciled after uncertain dispatch; page transitioned to " + recData.PageURL, StateHash: world.StateHash,
@@ -2223,7 +2265,18 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					finishPartialOrFail("partially_completed", reply.Message, "action_outcome_unknown")
 					return
 				case "stale_observation":
-					_, _, _, _ = execStep(command{Operation: "observe"}, "agent_reobserve_stale", "none")
+					cp.RecoveryAttempts++
+					cp.FailedActions = append(cp.FailedActions, cmd.Operation+": stale_observation")
+					fresh, _, _, refreshErr := execStep(command{Operation: "observe"}, "agent_reobserve_stale", "none")
+					if refreshErr != nil || !fresh.OK || world.ObservationID == "" || world.ObservationID == priorObs {
+						finishPartialOrFail("partially_completed", "Could not refresh the changed browser control.", "stale_observation")
+						return
+					}
+					// Rejection is pre-dispatch. Allow one fresh binding even if
+					// the semantic state hash has not changed after a rerender.
+					if cp.RecoveryAttempts == 1 {
+						delete(world.RepeatedActions, repeatKey)
+					}
 					needReplan = true
 				default:
 					// Recoverable failure (e.g. dom_element_not_found, action_verification_failed):
@@ -2279,7 +2332,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					world.Memory.recordAction(browserActionRecord{
 						Turn: turn, Approach: world.Memory.CurrentApproach, Operation: "verify_search_query",
 						Target: cmd.Query, OK: false, ErrorCode: "query_mismatch",
-						Summary: fmt.Sprintf("Expected query %q but page searched %q — try global search.", cmd.Query, data.ObservedQuery),
+						Summary:   fmt.Sprintf("Expected query %q but page searched %q — try global search.", cmd.Query, data.ObservedQuery),
 						StateHash: world.StateHash,
 					})
 				}
@@ -2307,7 +2360,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			}
 			// End rolling batch immediately after major state changes (modals/navigation/search/click).
 			hasDialog := data.World != nil && data.World.Dialogs > 0
-			if hasDialog || cmd.Operation == "navigate" || cmd.Operation == "click_element" || cmd.Operation == "search" || cmd.Operation == "select_profile" {
+			if hasDialog || (priorObs != "" && world.ObservationID != priorObs) || cmd.Operation == "navigate" || cmd.Operation == "click_element" || cmd.Operation == "search" || cmd.Operation == "select_profile" {
 				break
 			}
 		}

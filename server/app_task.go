@@ -180,7 +180,9 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 				ack = "Running " + classified.SiteName + " task in ExperienceAI."
 			}
 		}
-		b.notifyBrowserTask(session.deviceID, taskID, "queued", message, ack, "")
+		if classified.Kind == taskKindComplexBrowser || len(classified.CompoundSteps) >= 2 {
+			b.notifyBrowserTask(session.deviceID, taskID, "queued", message, ack, "")
+		}
 		reply(appTaskReply{OK: true, Queued: true, TaskID: taskID, Backend: backend, Reply: ack})
 		return
 	}

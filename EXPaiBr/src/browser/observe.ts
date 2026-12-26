@@ -13,19 +13,14 @@ export type DocumentSnapshot={
 
 export async function snapshotDocument(tabId:number,generation:number):Promise<DocumentSnapshot>{
  let url='',title='',documentId:string|undefined,windowId:number|undefined
- try{
-  const tab=await chrome.tabs.get(tabId)
-  url=tab.url||''
-  title=tab.title||''
-  windowId=tab.windowId
- }catch{}
- try{
-  const frame=await chrome.webNavigation.getFrame({tabId,frameId:0})
-  if(frame){
-   documentId=frame.documentId
-   if(frame.url)url=frame.url
-  }
- }catch{}
+ const [tab,frame]=await Promise.all([
+  chrome.tabs.get(tabId).catch(()=>undefined),
+  chrome.webNavigation.getFrame({tabId,frameId:0}).catch(()=>undefined)
+ ])
+ url=frame?.url||tab?.url||''
+ title=tab?.title||''
+ windowId=tab?.windowId
+ documentId=frame?.documentId
  return {tabId,windowId,frameId:0,documentId,url,title,generation}
 }
 
@@ -37,11 +32,22 @@ export function isNavChannelClosure(err:unknown):boolean{
 
 const readOnlyDomOps=new Set(['observe','status','controls','read','article','title','headings','paragraphs','tables','links','section','inspect','check_playback','extract_structured'])
 
+const overlayTabs=new Map<string,Set<number>>()
+export function endOverlay(run:string){
+ const tabs=overlayTabs.get(run)
+ overlayTabs.delete(run)
+ for(const id of tabs??[])void chrome.tabs.sendMessage(id,{kind:'settle',run}).catch(()=>{})
+}
+
 export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,id?:string,approved=false,waitMs?:number,observationId?:string):Promise<Evidence>{
  const tab=p.tab,t=await check(p,tab)
  signal.throwIfAborted()
  if(!id)await chrome.scripting.executeScript({target:{tabId:tab},files:['content.js']})
  signal.throwIfAborted()
+ if(p.overlay){
+  if(!overlayTabs.has(run))overlayTabs.set(run,new Set())
+  overlayTabs.get(run)!.add(tab)
+ }
  const stop=()=>void chrome.tabs.sendMessage(tab,{kind:'stop',run}).catch(()=>{})
  signal.addEventListener('abort',stop)
  try{
@@ -54,7 +60,6 @@ export async function dom(p:Settings,action:Step,run:string,signal:AbortSignal,i
    if(!readOnlyDomOps.has(action.op)||!isNavChannelClosure(err))throw err
    // One bounded local reconnect for read-only observation after transient navigation/channel closure.
    await check(p,tab)
-   await new Promise(r=>setTimeout(r,150))
    signal.throwIfAborted()
    await chrome.scripting.executeScript({target:{tabId:tab},files:['content.js']})
    try{
@@ -230,12 +235,11 @@ export async function dispatchNavigationSafe(
 
   if(!closedByNav&&domEvidence){
    // If the action triggered a full-page navigation right as the old script returned, wait and re-observe the new document.
-   if(navStarted&&!navCompleted&&!tabComplete){
-    await waitSettlement(15000)
+   if(navCommitted||navStarted&&!spaNavigated){
+    if(!navCompleted&&!tabComplete)await waitSettlement(15000)
     const destTab=await check(p,tab)
     p.origin=site(destTab.url)||p.origin
-    const fresh=await dom(p,{op:'status'},run,signal)
-    const afterSnap=await snapshotDocument(tab,generation)
+    const [fresh,afterSnap]=await Promise.all([dom(p,{op:'status'},run,signal),snapshotDocument(tab,generation)])
     fresh.transitionMs=Date.now()-started
     fresh.tabId=tab
     return {evidence:fresh,navigated:true,transitionMs:Date.now()-started,documentId:afterSnap.documentId}

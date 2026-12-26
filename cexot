@@ -1,0 +1,17 @@
+[35mExperienceAI/ActivityFormatting.cs[m[36m:[m[32m152[m[36m:[m            "[1;31mbrowser_dom_action[m" => string.IsNullOrEmpty(op) ? "Browser automation" : $"Browser ({op.Replace('_', ' ')})",
+[35mExperienceAI/App.xaml.cs[m[36m:[m[32m21[m[36m:[m        _ = Task.Run(() => [1;31mBrowserCompanion[m.ListenAsync(CancellationToken.None));
+[35mExperienceAI/BrowserCompanion.cs[m[36m:[m[32m18[m[36m:[minternal static class [1;31mBrowserCompanion[m
+[35mExperienceAI/MainWindow.xaml.cs[m[36m:[m[32m92[m[36m:[m        [1;31mBrowserCompanion[m.CanSample = () => _visualGate.IsEnabled;
+[35mExperienceAI/MainWindow.xaml.cs[m[36m:[m[32m93[m[36m:[m        [1;31mBrowserCompanion[m.Status += (state, running) => Dispatcher.BeginInvoke(() =>
+[35mExperienceAI/MainWindow.xaml.cs[m[36m:[m[32m101[m[36m:[m            if (browserActive) [1;31mBrowserCompanion[m.Stop();
+[35mExperienceAI/MainWindow.xaml.cs[m[36m:[m[32m402[m[36m:[m        [1;31mBrowserCompanion[m.Stop();
+[35mExperienceAI/NativeBrowserAutomation.cs[m[36m:[m[32m66[m[36m:[m            _ => new BrowserDomResult(false, "Unsupported [1;31mbrowser_dom_action[m operation.", ErrorCode: "invalid_browser_operation")
+[35mExperienceAI/NativeBrowserAutomation.cs[m[36m:[m[32m422[m[36m:[m                "operation is not on the [1;31mbrowser_dom_action[m allowlist.",
+[35mExperienceAI/NativeBrowserAutomation.cs[m[36m:[m[32m441[m[36m:[m            ? await [1;31mBrowserCompanion[m.TryExecute(command, cancellationToken).ConfigureAwait(false) : null;
+[35mExperienceAI/NativeCapabilityRegistry.cs[m[36m:[m[32m88[m[36m:[m            "[1;31mbrowser_dom_action[m" => Wrap(_browserAutomation.ExecuteAsync(command, cancellationToken)),
+[35mExperienceAI/NativeSettings.cs[m[36m:[m[32m50[m[36m:[m        "display_action", "browser_action", "keyboard_shortcut", "document_action", "take_screenshot", "bluetooth_action", "calculator_action", "[1;31mbrowser_dom_action[m"
+[35mExperienceAI/RestrictedCommandDispatcher.cs[m[36m:[m[32m315[m[36m:[m            case "[1;31mbrowser_dom_action[m" or "calculator_action" or "calculator_read_display" when command.TaskId is { Length: > 0 } taskId:
+[35mExperienceAI/RestrictedCommandDispatcher.cs[m[36m:[m[32m435[m[36m:[m            "[1;31mbrowser_dom_action[m" => ($"Browser: {command.Operation ?? "action"}", command.Target ?? command.ElementName ?? command.Url ?? "Browser"),
+[35mExperienceAI/WebSocketConnection.cs[m[36m:[m[32m90[m[36m:[m        [1;31mBrowserCompanion[m.SetVpsForward(forwardBrowser);
+[35mExperienceAI/WebSocketConnection.cs[m[36m:[m[32m107[m[36m:[m                        await [1;31mBrowserCompanion[m.ReceiveFromVpsAsync(answer.Clone());
+[35mExperienceAI/WebSocketConnection.cs[m[36m:[m[32m137[m[36m:[m            [1;31mBrowserCompanion[m.ClearVpsForward(forwardBrowser);

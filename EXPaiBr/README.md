@@ -13,9 +13,17 @@ Siri / ChatGPT
     -> Verified structured result -> ExperienceAI & Siri
 ```
 
+## Direct commands and task feedback
+
+With a web page authorized, try “click on the Reports button on this page” or “hover over Settings on this page” in ExperienceAI. For “click on this”, keep the pointer over one control in the focused, authorized tab while giving the command. Moving the pointer or switching focus before dispatch can cancel the click. A control that requires confirmation is still subject to local approval.
+
+The page overlay shows a small cursor at the click point. The extension and desktop use the browser task ID to keep the activity indicator running across observation, execution, planning and recovery. A full document replacement removes the old page overlay until the next authorized content request. The desktop indicator remains active. Disable the cursor and page glow together in Permissions & privacy.
+
 ## Efficient media requests
 
 With Browser Autopilot authorized, try `open netflix and select any profile and search for breakin bad and play in 2x`. The extension can parse this locally. The Go bridge also handles structured media requests from ExperienceAI. Both preserve the literal search query. A unique whole-title match takes priority over related movies, trailers, and profile controls. A missing final “g” in one word of a multiword title is accepted when the rest matches. An active profile can satisfy “any profile”.
+
+“Select the first profile from the left” uses the leftmost eligible choice on the top row. “Select the profile AMIYA” uses the named choice. The active profile must be verifiable. If a profile picker is unavailable, use a named profile or open the chooser first.
 
 The bridge can ask Luna Decisions to choose between matching candidates. If a page requires sign-in, profile approval, or a trusted playback gesture, handle that step in the tab. Check the player when the site refuses a speed change. The agent requires fresh evidence of advancing playback at the requested rate.
 
@@ -67,10 +75,14 @@ Open the side panel -> **Advanced diagnostics** to inspect protocol version, con
 ### 1. Build EXPaiBr extension into `EXPaiBr/dist/`
 ```powershell
 cd C:\Users\amiya\Desktop\Experience\EXPaiBr
-npm ci
+npm ci --include=dev
 npm test
 npm run build
 ```
+
+The build pins Playwright and uses Acorn at build time to extract browser primitives from its generated injected script. The extension bundles accessible names, roles, visibility, hit testing and event dispatch with the Playwright license and notices. It preserves the authorized session and existing tab permissions. It sends synthetic DOM events. Sites that require trusted input may need a manual gesture. Upgrading Playwright requires checking the internal bundle layout and rerunning the Chromium fixtures.
+
+The native-host installer accepts `-BuildExtension` to install the locked build dependencies and build the extension before registration. Run `npx playwright install chromium` once on a new test machine, then `npm run test:browser` for the offline media and randomized fixtures. Browser tests use disposable profiles. The installed extension does not launch a separate browser.
 
 Load `C:\Users\amiya\Desktop\Experience\EXPaiBr\dist` as an unpacked extension at `chrome://extensions/` (Developer mode). Confirm its ID is `nkjnkkpibenkbdadagcoakomaklaebei`.
 

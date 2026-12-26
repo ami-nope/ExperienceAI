@@ -97,6 +97,10 @@ type browserElementData struct {
 }
 
 type browserReplyData struct {
+	// Local diagnostics only. Never take routing metadata from the page.
+	stepLatency int64
+	recoveries int
+	targetResolution, sourceObservation string
 	Operation          string                `json:"operation"`
 	ExecutionBackend   string                `json:"execution_backend"`
 	ExtensionConnected *bool                 `json:"extension_connected"`
@@ -170,6 +174,23 @@ func parseBrowserReplyData(raw json.RawMessage) browserReplyData {
 	return data
 }
 
+func expectedBrowserOutcome(operation string) string {
+	switch operation {
+	case "click_element", "expand_element":
+		return "control_or_page_changed"
+	case "select_profile":
+		return "active_profile_matches"
+	case "search":
+		return "query_or_results_changed"
+	case "play_media":
+		return "playback_advancing"
+	case "set_playback_rate":
+		return "player_rate_matches"
+	default:
+		return "browser_evidence"
+	}
+}
+
 func (b *bridge) logBrowserOperation(
 	taskID, requestID, deviceID, routeReason, operation string,
 	reply commandReply,
@@ -234,15 +255,22 @@ func (b *bridge) logBrowserOperation(
 		}
 	}
 	_ = b.logger.write(logRecord{
-		Level:               "info",
-		Event:               "browser_operation",
-		Command:             "browser_dom_action",
-		Operation:           operation,
-		DeviceID:            deviceID,
-		TaskID:              taskID,
-		RequestID:           firstNonEmpty(requestID, reply.ID),
-		OK:                  &ok,
-		Message:             truncateUTF8(redactSensitiveText(reply.Message), 240),
+		Level:     "info",
+		Event:     "browser_operation",
+		Command:   "browser_dom_action",
+		Operation: operation,
+		DeviceID:  deviceID,
+		TaskID:    taskID,
+		RequestID: firstNonEmpty(requestID, reply.ID),
+		OK:        &ok,
+		// Browser labels, typed queries and page text can contain private information.
+		Message:             operation + " " + outcome,
+		ExpectedOutcome:     expectedBrowserOutcome(operation),
+		ObservationID:       data.ObservationID,
+		SourceObservation:   data.sourceObservation,
+		TargetResolution:    data.targetResolution,
+		RecoveryAttempts:    data.recoveries,
+		LatencyMS:           data.stepLatency,
 		Provider:            provider,
 		ExecutionBackend:    backend,
 		RouteReason:         routeReason,
@@ -352,6 +380,9 @@ func initialBrowserMilestones(c taskClassification, targetSection string) []task
 	}
 	if c.WantsPlay {
 		add("playback_started")
+	}
+	if c.PlaybackRate > 0 {
+		add("playback_rate")
 	}
 	if targetSection != "" {
 		add("section_found")

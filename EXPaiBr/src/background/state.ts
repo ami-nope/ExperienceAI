@@ -17,6 +17,7 @@ export function initial(){
   title:'',
   phase:'Idle' as Phase,
   running:false,
+  taskActive:false,
   started:0,
   elapsed:0,
   objective:'',

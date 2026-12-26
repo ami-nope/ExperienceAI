@@ -535,6 +535,7 @@ internal static class BrowserCompanion
                 v = 1,
                 kind = "execute",
                 id,
+                taskId = command.TaskId,
                 operation = command.Operation,
                 target = command.ElementName ?? command.Target,
                 query = command.Query ?? command.Text,

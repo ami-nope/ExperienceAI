@@ -112,6 +112,23 @@ const manifest=JSON.parse(await readFile('dist/manifest.json','utf8'))
 manifest.host_permissions=['<all_urls>']
 await writeFile(ext+'/manifest.json',JSON.stringify(manifest))
 
+// Exercise the same native-message boundary without accessing a real host.
+await writeFile(ext+'/worker.js','('+(function(){
+ const replies=new Map()
+ let receive
+ chrome.runtime.connectNative=()=>({
+  onDisconnect:{addListener(){}},onMessage:{addListener(fn){receive=fn}},
+  postMessage(m){
+   if(m.kind==='reply'){replies.get(m.id)?.(m.result);replies.delete(m.id)}
+  }
+ })
+ self.request=fields=>new Promise(resolve=>{
+  const id=crypto.randomUUID()
+  replies.set(id,resolve)
+  receive({v:1,id,kind:'execute',taskId:'test-task',...fields})
+ })
+ self.end=id=>receive({v:1,kind:'task_end',id,phase:'completed'})
+}).toString()+')();\n'+await readFile(ext+'/worker.js','utf8'))
 const ctx=await chromium.launchPersistentContext('',{headless:true,channel:'chromium',args:['--disable-extensions-except='+ext,'--load-extension='+ext]})
 try{
  const worker=ctx.serviceWorkers()[0]??await ctx.waitForEvent('serviceworker',{timeout:6000})
@@ -141,6 +158,44 @@ try{
  }
  const armed=await send('arm',{mode:'Browser Autopilot'})
  assert.ok(armed.p?.armed)
+ await ui.bringToFront()
+
+ // Desktop actions share one indicator, even between separate native calls.
+ await page.goto(baseUrl+'/safe')
+ await page.bringToFront()
+ await page.evaluate(()=>{
+  document.querySelector('main').innerHTML='<button aria-pressed="false">Details</button>'
+ })
+ const request=fields=>worker.evaluate(fields=>self.request(fields),fields)
+ const obs=await request({operation:'observe'})
+ assert.ok(obs.observationId)
+ const overlay='html > div[aria-hidden=true]'
+ await page.waitForSelector(overlay)
+ await page.evaluate(selector=>{
+  window.indicator=document.querySelector(selector)
+  window.activations=0
+  const old=document.querySelector('button'),newNode=old.cloneNode(true)
+  old.replaceWith(newNode)
+  newNode.onclick=()=>{window.activations++;newNode.setAttribute('aria-pressed','true')}
+  const shield=document.createElement('div')
+  shield.style.cssText='position:fixed;inset:0;background:white;z-index:50'
+  document.body.append(shield)
+  setTimeout(()=>shield.remove(),250)
+ },overlay)
+ const activated=await request({operation:'click_element',target:'Details',elementId:obs.elements[0].automationId,observationId:obs.observationId})
+ assert.ok(activated.success,activated.message)
+ assert.deepEqual(await page.evaluate(()=>[window.indicator.isConnected,window.activations]),[true,1])
+ assert.equal((await send('get')).taskActive,true)
+ await worker.evaluate(()=>self.end('other-task'))
+ assert.equal((await send('get')).taskActive,true)
+ await worker.evaluate(()=>self.end('test-task'))
+ await page.waitForSelector(overlay,{state:'detached'})
+ assert.equal((await send('get')).taskActive,false)
+ await page.evaluate(()=>{document.querySelector('button').setAttribute('aria-pressed','false')})
+ await page.locator('button').hover()
+ await run('click on this')
+ assert.equal(await page.evaluate(()=>window.activations),2)
+ await page.goto(baseUrl+'/')
  await ui.bringToFront()
 
  // 1. Profile selection verifies active profile + waits for delayed browse hydration + discovers icon-only SVG search button.
@@ -248,6 +303,30 @@ try{
  assert.equal(media.observed.playback.advancing,true)
  assert.equal(await page.locator('h1').innerText(),'Breaking Bad')
  assert.equal(await page.locator('input').inputValue(),'breakin bad')
+ // CSS reverses profile order. The first DOM node is on the right.
+ // Only a delayed active-profile badge changes, with no route transition.
+ await ctx.addInitScript(()=>{
+  document.addEventListener('DOMContentLoaded',()=>{
+   const gate=document.querySelector('#gate')
+   if(!gate)return
+   gate.style.cssText='display:flex;flex-direction:row-reverse'
+   const render=window.renderBrowse
+   window.chooseProfile=profile=>{
+    const original=history.pushState
+    history.pushState=()=>{}
+    render(profile)
+    history.pushState=original
+   }
+  })
+ })
+ for(const [phrase,selected] of [['first profile from the left','Guest'],['profile AMIYA','AMIYA']]){
+  await page.goto('https://www.netflix.com/')
+  const result=await run('Open Netflix, select the '+phrase+', search for Breaking Bad and play it at 2x.')
+  assert.equal(await page.evaluate(()=>window.__activeProfile),selected)
+  assert.equal(result.observed.playback.playbackRate,2)
+  assert.equal(result.observed.playback.advancing,true)
+  assert.equal(result.usage.length,0)
+ }
  // Same search route, delayed details layer, autoplaying preview, misleading
  // controls outside the dialog, and no literal Play button for the episode.
  for(const label of ['Next Episode','Resume','Watch Now','Wrong title','Preview only']){

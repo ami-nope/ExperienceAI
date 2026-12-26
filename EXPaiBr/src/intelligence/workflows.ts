@@ -17,8 +17,10 @@ export class Workflow {
  }
  async choose(url:string,controls:Control[],options:Control[],op:Step['op']){
  if(!this.key)return
- const page=await digest(url+'|'+controls.map(c=>c.role+':'+c.name).join('|'))
- const selectors=await Promise.all(options.map(c=>digest(c.role+'|'+c.name)))
+ const [page,selectors]=await Promise.all([
+  digest(url+'|'+controls.map(c=>c.role+':'+c.name).join('|')),
+  Promise.all(options.map(c=>digest(c.role+'|'+c.name)))
+ ])
  const saved=this.previous[this.used.length]
  if(saved&&(saved.page!==page||saved.op!==op||!selectors.includes(saved.selector))){
  this.previous=[]

@@ -70,6 +70,7 @@ public partial class MainWindow : Window
         _dispatcher.NativeActionChanged += status => Dispatcher.BeginInvoke(() =>
         {
             _nativeActionActive = status.Active;
+            if (_activeBrowserTaskId is not null || _activeTask is not null) return;
             _actionHud.UpdateStatus(status);
             if (status.Active)
             {
@@ -93,13 +94,20 @@ public partial class MainWindow : Window
         BrowserCompanion.CanSample = () => _visualGate.IsEnabled;
         BrowserCompanion.Status += (state, running) => Dispatcher.BeginInvoke(() =>
         {
-            if (!_nativeActionActive && _activeTask is null && (running || browserActive))
+            if (_activeBrowserTaskId is null && !_nativeActionActive && _activeTask is null && (running || browserActive))
                 _actionHud.UpdateStatus(new NativeActionStatus(running, "EXPaiBr", state));
             browserActive = running;
         });
         _actionHud.CancelRequested += () =>
         {
-            if (browserActive) BrowserCompanion.Stop();
+            if (_activeBrowserTaskId is { } id)
+            {
+                BrowserCompanion.Stop();
+                if (_connection?.IsConnected == true)
+                    _ = _connection.SendAppTaskAsync(Guid.NewGuid().ToString("N"), "cancel", taskId: id);
+                EndBrowserActivity(id, "cancelled");
+            }
+            else if (browserActive) BrowserCompanion.Stop();
             _borderHoldTimer.Stop();
             _nativeActionActive = false;
             _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty), immediateHide: true);
@@ -131,6 +139,7 @@ public partial class MainWindow : Window
             _activeTask = update.Active ? update.TaskId : null;
             UpdateTaskBorder();
             _diagnostics?.SetTask(_activeTask);
+            if (!update.Active && _activeBrowserTaskId is not null) return;
             var paused = update.Active && _visualGate.IsTaskPaused(update.TaskId);
             var waiting = update.Active && _visualGate.WaitingForForeground(update.TaskId);
             var stateLabel = !update.Active ? "No active task" :
@@ -341,7 +350,7 @@ public partial class MainWindow : Window
         RunInAppTaskButton.IsEnabled = connected;
         if (state == ConnectionState.Disconnected)
         {
-            _activeBrowserTaskId = null;
+            if (_activeBrowserTaskId is { } id) EndBrowserActivity(id, "cancelled");
             CancelInAppTaskButton.Visibility = Visibility.Collapsed;
         }
         RouteLine.StrokeDashArray = connected ? null : new DoubleCollection { 3, 3 };
@@ -398,7 +407,8 @@ public partial class MainWindow : Window
     private void UpdateTaskBorder()
     {
         if (_activeTask is null || !_visualGate.TryGetTaskToken(_activeTask, out _))
-            _taskBorder.Show(TaskBorder.Mode.Off);
+            _taskBorder.Show(_activeBrowserTaskId is not null || _nativeActionActive
+                ? TaskBorder.Mode.Orchestrating : TaskBorder.Mode.Off);
         else if (_visualGate.IsTaskPaused(_activeTask))
             _taskBorder.Show(TaskBorder.Mode.Waiting);
         else
@@ -413,8 +423,7 @@ public partial class MainWindow : Window
         if (_activeBrowserTaskId is { } activeBrowserId && _connection.IsConnected)
         {
             _ = _connection.SendAppTaskAsync(Guid.NewGuid().ToString("N"), "cancel", taskId: activeBrowserId);
-            _activeBrowserTaskId = null;
-            CancelInAppTaskButton.Visibility = Visibility.Collapsed;
+            EndBrowserActivity(activeBrowserId, "cancelled");
         }
         _diagnostics?.Reset();
         var wasEnabled = _visualGate.IsEnabled;
@@ -620,7 +629,9 @@ public partial class MainWindow : Window
         var time = now.ToString("HH:mm:ss");
         if (reply.Queued && !string.IsNullOrEmpty(reply.TaskId))
         {
+            if (reply.Backend != "expaibr_dom" || _lastFinishedTask == reply.TaskId) return;
             _activeBrowserTaskId = reply.TaskId;
+            UpdateTaskBorder();
             CancelInAppTaskButton.Visibility = Visibility.Visible;
             TaskStateText.Text = reply.Backend == "expaibr_dom" ? "Browser Agent" : "Visual Autopilot";
             TaskProgressText.Text = reply.Reply ?? "Running…";
@@ -638,6 +649,21 @@ public partial class MainWindow : Window
         }
     }
 
+    private string? _lastFinishedTask;
+
+    private void EndBrowserActivity(string id, string phase)
+    {
+        _lastFinishedTask = id;
+        _ = BrowserCompanion.Send(new { v = 1, kind = "task_end", id, phase });
+        if (_activeBrowserTaskId != id) return;
+        _activeBrowserTaskId = null;
+        CancelInAppTaskButton.Visibility = Visibility.Collapsed;
+        _borderHoldTimer.Stop();
+        UpdateTaskBorder();
+        if (_activeTask is null && !_nativeActionActive)
+            _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty), immediateHide: true);
+    }
+
     private void HandleAppTaskUpdate(AppTaskUpdate update)
     {
         var now = DateTimeOffset.Now;
@@ -645,6 +671,8 @@ public partial class MainWindow : Window
         var isRunning = update.Phase is "queued" or "running" or "planning" or "observing" or "executing" or "verifying" or "recovering" or "waiting" or "waiting_for_user" or "paused";
         if (isRunning)
         {
+            if (update.TaskId == _lastFinishedTask || update.Backend == "visual_autopilot") return;
+            _borderHoldTimer.Stop();
             _activeBrowserTaskId = update.TaskId;
             CancelInAppTaskButton.Visibility = Visibility.Visible;
             if (_activeTask is null)
@@ -655,32 +683,26 @@ public partial class MainWindow : Window
                     TaskObjectiveText.Text = update.Objective;
                     TaskObjectiveText.ToolTip = update.Objective;
                 }
-                TaskProgressText.Text = update.Progress ?? update.Phase;
-                _actionHud.UpdateStatus(new NativeActionStatus(true, "Browser Agent", update.Progress ?? update.Objective ?? "Working…", update.TaskId));
+                var progress = (update.Progress ?? update.Phase).Replace("Browser: ", "").Replace('_', ' ');
+                TaskProgressText.Text = progress;
+                _actionHud.UpdateStatus(new NativeActionStatus(true, "Browser Agent", progress, update.TaskId));
                 _taskBorder.Show(TaskBorder.Mode.Orchestrating);
             }
             return;
         }
 
-        if (_activeBrowserTaskId == update.TaskId)
-        {
-            _activeBrowserTaskId = null;
-            CancelInAppTaskButton.Visibility = Visibility.Collapsed;
-        }
+        EndBrowserActivity(update.TaskId, update.Phase);
         var passed = update.Phase == "completed";
         var label = passed ? "PASS" : update.Phase.ToUpperInvariant().Replace('_', ' ');
         if (label.Length > 12) label = label[..12];
         var summary = !string.IsNullOrEmpty(update.Result) ? update.Result : (update.Progress ?? update.Objective ?? update.Phase);
         var details = $"Task ID: {update.TaskId}\nBackend: {update.Backend ?? "expaibr_dom"}\nStatus: {update.Phase}\nObjective: {update.Objective}\nResult: {summary}";
         PrependActivity(now, $"Browser task [{update.Phase}]: {summary}", new ActivityEntry(time, update.Objective ?? summary, label, passed, details));
-        if (_activeTask is null)
+        if (_activeTask is null && _activeBrowserTaskId is null)
         {
             TaskStateText.Text = passed ? "Completed" : "Stopped (" + update.Phase.Replace('_', ' ') + ")";
             TaskObjectiveText.Text = update.Objective ?? "No objective is running.";
             TaskProgressText.Text = summary;
-            _actionHud.UpdateStatus(new NativeActionStatus(false, string.Empty, string.Empty));
-            _borderHoldTimer.Stop();
-            _borderHoldTimer.Start();
         }
     }
 

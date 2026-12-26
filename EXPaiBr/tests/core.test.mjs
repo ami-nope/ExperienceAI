@@ -57,6 +57,16 @@ test('media route keeps literal query and uses only current matching cards',()=>
  assert.deepEqual(matchingTitles(steps[2].value,cards),[cards[0]])
  assert.throws(()=>enforce('do not click',steps))
 })
+test('named, leftmost and single-click routes stay local',()=>{
+ for(const [phrase,name] of [['first profile from the left','leftmost'],['profile AMIYA','AMIYA']]){
+  const steps=parse('Open Netflix, select the '+phrase+', search for Breaking Bad and play it at 2x.')
+  assert.equal(steps[1].target,name)
+  assert.equal(steps[2].value,'Breaking Bad')
+  assert.equal(steps[5].rate,2)
+ }
+ assert.deepEqual(parse('click on the Reports button'),[{op:'click',target:'Reports'}])
+ assert.deepEqual(parse('click on this'),[{op:'click',target:'this'}])
+})
 test('speech transcription keeps profile, title and speed separate',()=>{
  const steps=parse('Open Netflix select the profile AMIYA search for breaking bad play it into X')
  assert.equal(steps[1].target,'AMIYA')

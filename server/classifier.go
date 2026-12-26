@@ -53,7 +53,10 @@ var (
 	contextPlayPattern          = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:play|watch)\s+(?:the\s+)?(.+?)\s*[.!?]*\s*$`)
 	contextSearchPattern        = regexp.MustCompile(`(?i)^\s*(?:please\s+)?search(?:\s+for)?\s+(.+?)\s*[.!?]*\s*$`)
 	contextProfilePattern       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:select|pick|choose|switch\s+to)\s+(?:my\s+|the\s+)?(?:profile\s+)?["']?([A-Za-z0-9_-]{2,24})["']?(?:\s+profile)?\s*[.!?]*\s*$`)
-	browserClickPattern         = regexp.MustCompile(`(?i)\bclick\s+(?:the\s+)?["']?([A-Za-z0-9][A-Za-z0-9 _-]{0,60})["']?(?:\s+(?:button|link|and|then)\b|[,.!?]|$)`)
+	leftProfilePattern = regexp.MustCompile(`(?i)\b(?:select|choose|pick)\s+(?:the\s+)?(?:leftmost\s+profile|first\s+profile(?:\s+from\s+(?:the\s+)?left)?)\b`)
+	directPageAction = regexp.MustCompile(`(?i)^(?:please\s+)?(click|hover)(?:\s+(?:on|over))?\s+(?:the\s+)?["']?([\pL\pN][\pL\pN _-]{0,60}?)["']?(?:\s+(?:button|link))?(\s+(?:on|in)\s+(?:(?:the|this|current)\s+)?(?:browser|page|tab|chrome|edge|brave))?[.!?]*$`)
+	directPageExclusion = regexp.MustCompile(`(?i)\b(?:then|and|after|before|without|never|except|not|if|unless|on|in|from|desktop|windows|calculator|taskbar|start menu)\b`)
+	browserClickPattern         = regexp.MustCompile(`(?i)\bclick\s+(?:on\s+)?(?:the\s+)?["']?([A-Za-z0-9][A-Za-z0-9 _-]{0,60})["']?(?:\s+(?:button|link|and|then)\b|[,.!?]|$)`)
 	unfamiliarBrowserPattern    = regexp.MustCompile(`(?i)\b(?:https?://[^\s]+|(?:on|in)\s+(?:the\s+|this\s+)?(?:current\s+)?(?:website|web\s*page|page|site|browser)\b.*(?:find|read|open|click|check|get|select|search|expand|navigate|fill|submit|metric|count|price|status|account|profile|menu|tab)|in\s+(?:chrome|edge|brave)\b.*(?:find|read|open|click|check|get|select|search|expand|navigate|fill|submit))`)
 	browserFollowUpPattern      = regexp.MustCompile(`(?i)\b(?:that\s+(?:article|page|section|result|show|video|tab)|this\s+(?:profile|article|page|tab|result)|the\s+(?:first|second|third|next|previous|last)\s+(?:result|link|item|option|heading|section))\b`)
 	explicitURLPattern          = regexp.MustCompile(`https?://[^\s"'<>]+`)
@@ -366,6 +369,21 @@ func classifyTaskNoCompound(message string, visualCfg visualAIConfig, browserCtx
 			return taskClassification{Kind: taskKindVisualAutopilot, ExecutionMode: "semantic", TargetApp: app, Deadline: visualDeadline, CompletionCriteria: "Verify requested controls and fresh display"}
 		}
 	}
+	// Single current-tab actions use the same authorized EXPaiBr command as a
+	// planned click. Keep app-specific instructions and compound goals out.
+	if m := directPageAction.FindStringSubmatch(trimmed); len(m) == 4 {
+		label := strings.TrimSpace(m[2])
+		pointed := strings.EqualFold(label, "this") || strings.EqualFold(label, "that")
+		if (m[3] != "" || browserCtx.SiteURL != "" || pointed) && !directPageExclusion.MatchString(label) && !containsCredentialKeyword(label) {
+			op := "click_element"
+			if strings.EqualFold(m[1], "hover") {
+				op = "hover_element"
+			}
+			if !pointed || op == "click_element" {
+				return taskClassification{Kind: taskKindNativeCommand, NativeCall: nativeCall("browser_dom_action", map[string]any{"operation": op, "target": label}), HasNativeCall: true, Deadline: nativeRoutineDeadline}
+			}
+		}
+	}
 	// 2. Deterministic current-page EXPaiBr reads & tab switching (0 AI calls, verbatim result).
 	if browserReadTitle.MatchString(trimmed) {
 		return taskClassification{
@@ -591,6 +609,9 @@ func classifyTaskNoCompound(message string, visualCfg visualAIConfig, browserCtx
 			if candidate != "" && lowerCand != "netflix" && lowerCand != "youtube" && lowerCand != "wikipedia" && lowerCand != "the" && lowerCand != "this" && lowerCand != "my" {
 				profile = candidate
 			}
+		}
+		if leftProfilePattern.MatchString(trimmed) {
+			profile = "leftmost"
 		}
 		searchQuery := extractSearchQuery(trimmed)
 		wantsPlay := browserPlayPattern.MatchString(trimmed)

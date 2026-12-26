@@ -1,5 +1,6 @@
 import {clean,danger,sensitive,site,step,BrowserActionError,type Evidence,type Control,type ControlKind,type ControlLayer,type ControlRegion,type ControlState,type Heading,type LandmarkSummary,type ViewportInfo,type WorldStateSummary,type PlaybackState,type ReadinessState,type ScrollInfo,type StructuredData,type StructuredItem} from '../browser/schema.ts'
-import {glow} from '../animations/overlay'
+import {accessibleName,getAriaRole,hitTarget,dispatch,isElementVisible} from 'virtual:playwright-dom'
+import {glow,settle,showClick,ownMutation} from '../animations/overlay'
 const world=globalThis as typeof globalThis & {expInstalled?:boolean}
 const privateZone='[hidden],[inert],[aria-hidden=true],textarea,[contenteditable],input:not([type=search]):not([type=text]):not([type=button]):not([type=submit]),[autocomplete^=cc-],[autocomplete*=password],form:has(input[type=password],input[autocomplete^=cc-])'
 const selector='a[href],a:not([href]),button,input,select,summary,video,audio,[role=button],[role=tab],[role=link],[role=searchbox],[role=combobox],[role=textbox],[role=menuitem],[role=option],[role=gridcell] a,[aria-expanded],[aria-haspopup],[tabindex="0"],[data-uia],[data-uia*="card" i],[data-uia*="title" i],[data-testid*="card" i],[data-testid*="title" i],[class*="title-card" i],[class*="slider-refocus" i]'
@@ -32,9 +33,11 @@ function collectRoots(start:Document|ShadowRoot=document,depth=0,out:Array<Docum
  return out
 }
 
+// Reuse root traversal only during a synchronous, read-only observation.
+let observationRoots:Array<Document|ShadowRoot>|undefined
 function queryAllDeep<T extends Element=HTMLElement>(q:string,limit=500):T[]{
  const out:T[]=[]
- for(const root of collectRoots()){
+ for(const root of observationRoots??collectRoots()){
   try{
    const nodes=root.querySelectorAll<T>(q)
    for(let i=0;i<nodes.length&&out.length<limit;i++)out.push(nodes[i])
@@ -51,7 +54,7 @@ function visible(e:Element){
  return !sensitive.test([e.id,e.getAttribute('name'),e.getAttribute('autocomplete'),e.getAttribute('placeholder'),e.getAttribute('aria-label'),e.getAttribute('data-uia'),e.getAttribute('data-testid')].join(' '))
 }
 function role(e:HTMLElement){
- return e.getAttribute('role')||({A:'link',BUTTON:'button',SELECT:'combobox',INPUT:e.getAttribute('type')||'textbox'} as Record<string,string>)[e.tagName]||e.localName
+ return e.getAttribute('role')||({A:'link',BUTTON:'button',SELECT:'combobox',INPUT:e.getAttribute('type')||'textbox'} as Record<string,string>)[e.tagName]||getAriaRole(e)||e.localName
 }
 function humanizeHint(raw:string|null|undefined):string{
  if(!raw)return ''
@@ -72,6 +75,8 @@ function name(e:HTMLElement){
  const labelledBy=e.getAttribute('aria-labelledby')?.split(/\s+/).map(id=>(byId(id) as HTMLElement|null)?.innerText).join(' ')
  const direct=clean(labelledBy||e.getAttribute('aria-label')||(e as HTMLInputElement).labels?.[0]?.innerText||e.getAttribute('placeholder')||(e instanceof HTMLSelectElement?'':e.innerText)||e.title||(e instanceof HTMLMediaElement?e.localName:''),100)
  if(direct)return direct
+ const aria=clean(accessibleName(e),100)
+ if(aria)return aria
  const fallbackText=e.querySelector('.fallback-text,[class*="fallback-text" i]')?.textContent
  const svgTitle=e.querySelector('svg title')?.textContent
  const childLabel=e.querySelector('svg[aria-label],[aria-label]')?.getAttribute('aria-label')
@@ -185,11 +190,14 @@ function findSearchTrigger(requiredScope?:'global'):HTMLElement|undefined{
 }
 function candidates(){
  const raw=queryAllDeep<HTMLElement>(selector,600).filter(e=>visible(e)&&!e.matches(':disabled,[aria-disabled=true]')&&isInteractive(e)&&name(e))
- // Avoid duplicate outer wrappers containing an interactive child with the same accessible name.
- return raw.filter(el=>{
-  const elName=name(el).toLowerCase()
-  return !raw.some(other=>other!==el&&el.contains(other)&&name(other).toLowerCase()===elName)
- })
+ const labels=new Map(raw.map(el=>[el,name(el).toLowerCase()]))
+ const wrappers=new Set<Element>()
+ for(const el of raw){
+  for(let parent=el.parentElement;parent;parent=parent.parentElement){
+   if(labels.get(parent)===labels.get(el))wrappers.add(parent)
+  }
+ }
+ return raw.filter(el=>!wrappers.has(el))
 }
 function detectLayer(e:Element):ControlLayer|undefined{
  if(e.closest('dialog:modal,[aria-modal="true"],[role=dialog],[role=alertdialog]'))return 'dialog'
@@ -642,18 +650,13 @@ function isOccluded(e:HTMLElement):boolean{
  const r=e.getBoundingClientRect()
  const cx=r.x+r.width/2,cy=r.y+r.height/2
  if(r.width<3||r.height<3||cx<0||cy<0||cx>=innerWidth||cy>=innerHeight)return false
- const root=e.getRootNode() as Document|ShadowRoot
- if(typeof root.elementFromPoint!=='function')return false
- const hit=root.elementFromPoint(cx,cy)
- if(!hit)return false
- if(e.contains(hit)||hit.contains(e))return false
- if(hit.tagName==='LABEL'&&(hit as HTMLLabelElement).control===e)return false
- return true
+ return !hitTarget(e,cx,cy)
 }
 function buildControls():{controls:Control[],deltaCount:number,rawElementCount:number,filteredElementCount:number}{
  refs.clear()
  const modal=activeModalRoot()
  const all=candidates()
+ const chooser=isProfileChooserActive()
  const rawElementCount=all.length
  let filteredElementCount=0
  const rank=(e:HTMLElement):number=>{
@@ -669,7 +672,7 @@ function buildControls():{controls:Control[],deltaCount:number,rawElementCount:n
   if(k==='search_trigger'&&scope==='global')return 3
   if(k==='search_trigger')return 4
   if(k==='play')return 4
-  if(k==='profile'&&isProfileChooserActive())return 5
+  if(k==='profile'&&chooser)return 5
   if(k==='profile'&&region==='chrome')return 11
   const n=name(e)
   if(/^(next|previous|prev|load more|show more|more results)$/i.test(n)||e.getAttribute('rel')==='next')return 5
@@ -683,19 +686,24 @@ function buildControls():{controls:Control[],deltaCount:number,rawElementCount:n
  }
  const sorted=all.map((e,i)=>({e,r:rank(e),i})).sort((a,b)=>a.r-b.r||a.i-b.i).map(x=>x.e)
  const nextKeys=new Set<string>()
- const seenControlKeys=new Set<string>()
  const controls:Control[]=[]
+ const duplicates=new Map<string,Control>()
  let deltaCount=0
  for(const e of sorted){
-  const n=name(e),r=role(e),k=controlKind(e)
+  const n=name(e),r=role(e)
+  const k=profileOption(e,chooser)?'profile':controlKind(e)
   const region=classifyRegion(e)
   // Filter pure keyboard-shortcut/decorative chrome controls unless inside a dialog or global search.
   if(region==='chrome'&&!k&&isNoiseText(n)){filteredElementCount++;continue}
   const layer=detectLayer(e),landmark=detectLandmark(e),group=detectGroup(e)
   const cleanHref=e instanceof HTMLAnchorElement?cleanUrl(e.href):''
   const dedupeKey=[r,n.toLowerCase(),group||'',layer||'',cleanHref].join('|')
-  if(seenControlKeys.has(dedupeKey)){filteredElementCount++;continue}
-  seenControlKeys.add(dedupeKey)
+  const duplicate=duplicates.get(dedupeKey)
+  if(duplicate){
+   duplicate.ambiguous=true
+   filteredElementCount++
+   continue
+  }
   const id='e'+(controls.length+1)
   const searchScope=k?classifySearchScope(e):undefined
   const desc=readDescription(e),st=readControlState(e)
@@ -703,9 +711,12 @@ function buildControls():{controls:Control[],deltaCount:number,rawElementCount:n
   nextKeys.add(key)
   const isNew=previousControlUrl===location.href&&previousControlKeys.size>0&&!previousControlKeys.has(key)
   if(isNew)deltaCount++
-  refs.set(id,{e,name:n,role:r,url:location.href,href:e.getAttribute('href')})
+  refs.set(id,{e,name:n,role:r,url:location.href,href:e.getAttribute('href'),group,layer,kind:controlKind(e),region})
+  const rect=profileOption(e,chooser)?e.getBoundingClientRect():undefined
   controls.push({
    id,name:n,role:r,
+   ...(rect?{profilePosition:{x:rect.left,y:rect.top}}:{}),
+   ...(e.matches(':hover')?{hovered:true}:{}),
    ...(k?{kind:k}:{}),
    ...(searchScope?{searchScope}:{}),
    region,
@@ -717,6 +728,7 @@ function buildControls():{controls:Control[],deltaCount:number,rawElementCount:n
    ...(isNew?{isNew:true}:{}),
    ...(cleanHref?{link:cleanHref}:{})
   })
+  duplicates.set(dedupeKey,controls[controls.length-1])
   if(controls.length>=64)break
  }
  previousControlUrl=location.href
@@ -754,13 +766,18 @@ function detectActiveProfile():string|undefined{
  }
  return undefined
 }
+function profileOption(e:HTMLElement,chooser:boolean){
+ if(!chooser||!e.matches('button,a,[role=button],[role=option],[role=link],[data-profile-name],[data-uia*="profile" i]'))return false
+ if(e.closest('header,nav,footer')||genericProfileRe.test(name(e))||danger.test(name(e))||/^(?:back|next|cancel|close|skip|help|continue|edit|done)$/i.test(name(e)))return false
+ return controlKind(e)==='profile'||!!e.closest('[role=dialog],dialog,[role=list],main,section,[data-profiles]')&&!controlKind(e)
+}
 function isProfileChooserActive():boolean{
  const title=(document.title||'').toLowerCase()
- if(title.includes("who's watching"))return true
+ if(/who[’']?s watching/.test(title)&&Array.from(document.querySelectorAll('[data-profile-name],[data-uia*="profile-link" i]')).some(visible))return true
  for(const el of queryAllDeep<HTMLElement>('dialog[open],[role=dialog],h1,h2,[data-uia*="profile-gate" i]',40)){
   if(!visible(el))continue
   const t=(el.innerText||el.textContent||'').toLowerCase()
-  if(t.includes("who's watching")||t.includes('choose profile')||t.includes('select profile')||t.includes('manage profiles'))return true
+  if(/who[’']?s watching|(?:choose|select|pick) (?:a |your )?profile|manage profiles/.test(t))return true
  }
  return false
 }
@@ -833,7 +850,7 @@ function read(q:string,limit=2600,skipChrome=false){
    if(t&&!parts.includes(t)){parts.push(t);remaining-=t.length+1}
   }
  }
- for(const root of collectRoots()){
+ for(const root of observationRoots??collectRoots()){
   if(remaining<=0)break
   const chunk=readFromRoot(root,q==='body'?'body, :host':q,remaining,skipChrome)
   if(chunk){
@@ -889,7 +906,7 @@ function extractSection(target:string){
  let match=headings.find(h=>clean(h.innerText||h.textContent||'',120).toLowerCase()===needle)
   || headings.find(h=>clean(h.innerText||h.textContent||'',120).toLowerCase().includes(needle))
  if(!match){
-  for(const root of collectRoots()){
+  for(const root of observationRoots??collectRoots()){
    if('getElementById' in root){
     const byId=root.getElementById(needle.replace(/\s+/g,'-'))
     if(byId&&visible(byId)){
@@ -953,7 +970,7 @@ function matchesDetails(root:HTMLElement,title:string){
 }
 function playbackOption(title?:string){
  const layer=detailLayer()
- if(title&&(!layer||!matchesDetails(layer,title)))return
+ if(title&&!matchesDetails(layer||document.querySelector<HTMLElement>('main,[role=main]')||document.body,title))return
  const root=layer||document
  const options:Array<{el:HTMLElement,label:string,rank:number}>=[]
  for(const el of Array.from(root.querySelectorAll<HTMLElement>('button,a[href],[role=button],[role=link]')).slice(0,180)){
@@ -1056,7 +1073,11 @@ function wait(check:()=>boolean,signal:AbortSignal,timeoutMs=10000,errorCode:imp
    error?reject(error):resolve()
   }
   const cancel=()=>finish(Error('Stopped'))
-  const evaluate=()=>{scheduled=false;if(done)return;if(signal.aborted)cancel();else if(check())finish()}
+  const evaluate=()=>{
+   scheduled=false
+   if(done)return
+   try{if(signal.aborted)cancel();else if(check())finish()}catch(err){finish(err as Error)}
+  }
   const tick=()=>{if(done||scheduled)return;scheduled=true;queueMicrotask(evaluate)}
   const events=['DOMContentLoaded','load','popstate','hashchange','transitionend','scroll','toggle','playing','pause','timeupdate','exp-route']
   const timer=setTimeout(()=>finish(new BrowserActionError(errorCode,errorMessage)),timeoutMs)
@@ -1068,8 +1089,8 @@ function wait(check:()=>boolean,signal:AbortSignal,timeoutMs=10000,errorCode:imp
  })
 }
 
-let controller:AbortController|undefined,latest='',settle:(()=>void)|undefined
-const refs=new Map<string,{e:HTMLElement,name:string,role:string,url:string,href:string|null}>()
+let controller:AbortController|undefined,latest=''
+const refs=new Map<string,{e:HTMLElement,name:string,role:string,url:string,href:string|null,group?:string,layer?:ControlLayer,kind?:ControlKind,region:ControlRegion}>()
 let domVersion=0,lastMutationAt=performance.now()
 let previousControlUrl='',previousControlKeys=new Set<string>()
 let lastObs:{id:string,url:string,domVersion:number}|undefined
@@ -1087,7 +1108,9 @@ async function run(m:any,signal:AbortSignal){
  const valid=()=>{signal.throwIfAborted();if(!m.origin||site(location.href)!==m.origin||window!==top)throw new BrowserActionError('permission_denied','Page authorization changed')}
  valid()
  const mutatingOps=new Set(['click','expand','focus','hover','insert','select','search','press_key','play','pause','scroll'])
- if(m.observationId&&mutatingOps.has(a.op)&&m.observationId!==lastObs?.id){
+ if(m.overlay)glow(m.run,'EXPaiBr · Working')
+ else settle()
+ if(m.observationId&&(mutatingOps.has(a.op)||a.op==='scroll_to')&&m.observationId!==lastObs?.id){
   throw new BrowserActionError('stale_observation','Observation ID is stale; reobserve before acting.')
  }
  const find=(target:string,group?:string)=>{
@@ -1118,6 +1141,10 @@ async function run(m:any,signal:AbortSignal){
    await wait(()=>read('body',4000).toLowerCase().includes(targetStr),signal,wMs,'page_loading','Expected text did not appear before timeout.')
   }else if(a.condition==='control_appears'){
    await wait(()=>candidates().some(e=>name(e).toLowerCase().includes(targetStr)||titleScore(targetStr,name(e))>0),signal,wMs,'dom_element_not_found','Target control "'+targetStr+'" did not appear before timeout.')
+  }else if(a.condition==='profile_list'){
+   await wait(()=>isProfileChooserActive()&&candidates().some(el=>profileOption(el,true)),signal,wMs,'dom_element_not_found','No profile choices appeared.')
+  }else if(a.condition==='profile_ready'){
+   await wait(()=>!!detectActiveProfile()&&!isProfileChooserActive()&&!!(findSearchInput()||findSearchTrigger()),signal,wMs,'action_verification_failed','Profile and browse controls did not appear.')
   }else if(a.condition==='media_ready'){
    await wait(()=>!!a.target&&!!playbackOption(a.target),signal,wMs,'dom_element_not_found','Could not match a playback action to the requested title. Open the title details or select an episode.')
   }else if(a.condition==='dialog_closed'){
@@ -1138,23 +1165,19 @@ async function run(m:any,signal:AbortSignal){
  const resolvedId=m.id||('elementId'in a?a.elementId:undefined)
  if(resolvedId){
   const ref=refs.get(resolvedId)
-  const fresh=()=>ref&&refs.get(resolvedId)===ref&&visible(ref.e)&&ref.e.matches(selector)&&!ref.e.matches(':disabled,[aria-disabled=true]')&&ref.name===name(ref.e)&&ref.role===role(ref.e)&&ref.url===location.href&&ref.href===ref.e.getAttribute('href')
-  if(!ref||!fresh()){
-   throw new BrowserActionError('stale_observation','Observed control is stale; reobserve before acting.')
-  }
+  if(!ref||ref.url!==location.href)throw new BrowserActionError('stale_observation','Document changed. Refresh controls.')
+  const pointed=a.op==='click'&&/^(this|that)( button| link)?$/i.test(a.target||'')
+  const matchesRef=(el:HTMLElement)=>(!pointed||!document.hidden&&document.hasFocus()&&el.matches(':hover'))&&visible(el)&&el.matches(selector)&&isInteractive(el)&&
+   ref.name===name(el)&&ref.role===role(el)&&ref.href===el.getAttribute('href')&&ref.group===detectGroup(el)&&
+   ref.layer===detectLayer(el)&&ref.kind===controlKind(el)&&ref.region===classifyRegion(el)
+  const fresh=()=>refs.get(resolvedId)===ref&&ref.url===location.href&&matchesRef(ref.e)
+  if(!fresh())throw new BrowserActionError('stale_observation','Observed control is stale; reobserve before acting.')
   target=ref.e
   if(mutatingOps.has(a.op)&&isRegionBusy(target)){
-   await wait(()=>!isRegionBusy(target!),signal,Math.min(maxWait,2000),'region_loading','Target region is still loading.')
+   await wait(()=>!target!.isConnected||!isRegionBusy(target!),signal,Math.min(maxWait,2000),'region_loading','Target region is still loading.')
    valid()
    if(!fresh())throw new BrowserActionError('stale_observation','Control changed during the readiness wait.')
   }
-  if(mutatingOps.has(a.op)&&a.op!=='focus'&&isOccluded(target)){
-   const modal=activeModalRoot()
-   if(modal instanceof Element&&!modal.contains(target)){
-    throw new BrowserActionError('action_verification_failed','Target control is covered by an open modal dialog. Handle or close the dialog first.')
-   }
-  }
-  if(target instanceof HTMLAnchorElement&&(!site(target.href)||target.hasAttribute('download')||target.target&&target.target!=='_self'||site(target.href)!==m.origin))throw new BrowserActionError('permission_denied','Open this link manually or use an authorized navigation.')
  }else if('target'in a&&a.target&&['click','expand','focus','hover','inspect','insert','select'].includes(a.op)){
   const grp='group'in a?a.group:undefined
   const resolveTarget=()=>{
@@ -1185,14 +1208,43 @@ async function run(m:any,signal:AbortSignal){
    }
   }
   if(!matches.length)throw new BrowserActionError('dom_element_not_found','Control "'+a.target+'" was not found'+(grp?' in group "'+grp+'"':'')+'.')
+  if(matches.length!==1&&!isReadOnly)throw new BrowserActionError('dom_element_not_found','Multiple controls match. Specify a group.')
   target=matches[0]
   if(!isReadOnly&&isRegionBusy(target)){
    await wait(()=>!isRegionBusy(target!),signal,Math.min(maxWait,2000),'region_loading','Target region for "'+a.target+'" is still loading.')
   }
  }
- const hide=m.overlay?glow('EXPaiBr · '+a.op,target):()=>{}
- settle=hide
+ const actionable=async(node:HTMLElement)=>{
+  const label=name(node),url=location.href,link=node.closest('a[href]') as HTMLAnchorElement|null
+  const href=link?.href,group=detectGroup(node)
+  const rect=node.getBoundingClientRect()
+  if(rect.bottom<=0||rect.top>=innerHeight||rect.right<=0||rect.left>=innerWidth)
+   node.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'})
+  const ready=()=>!node.isConnected||(!isRegionBusy(node)&&!node.matches(':disabled,[aria-disabled=true]')&&
+   visible(node)&&isElementVisible(node)&&!isOccluded(node))
+  if(!ready())await wait(ready,signal,Math.min(maxWait,2200),'region_loading','Control is still disabled or covered.')
+  valid()
+  if(!node.isConnected||name(node)!==label||detectGroup(node)!==group||url!==location.href||node.closest('a[href]')!==link||link?.href!==href)
+   throw new BrowserActionError('stale_observation','Control changed before dispatch.')
+  if(link&&(!site(link.href)||link.hasAttribute('download')||link.target&&link.target!=='_self'||site(link.href)!==m.origin))
+   throw new BrowserActionError('permission_denied','Use an authorized navigation for this link.')
+  const modal=activeModalRoot()
+  if(modal instanceof Element&&!modal.contains(node))throw new BrowserActionError('region_loading','Handle the open dialog first.')
+ }
+ const click=(node:HTMLElement)=>{
+  valid()
+  if(!node.isConnected||!visible(node)||isOccluded(node))throw new BrowserActionError('stale_observation','Control changed before click.')
+  if(m.overlay)showClick(node)
+  const r=node.getBoundingClientRect()
+  dispatch(node,'click',{clientX:r.left+r.width/2,clientY:r.top+r.height/2,detail:1})
+ }
  try{
+  if(target&&!isReadOnly){
+   await actionable(target)
+   if(a.op==='click'&&/^(this|that)( button| link)?$/i.test(a.target||'')&&
+      (document.hidden||!document.hasFocus()||!target.matches(':hover')))
+    throw new BrowserActionError('stale_observation','Pointer moved. Point at the intended control again.')
+  }
   const began=performance.now()
   let post:(()=>boolean)|undefined
   let playback:PlaybackState|undefined
@@ -1214,8 +1266,9 @@ async function run(m:any,signal:AbortSignal){
    if(!searchInput){
     const trigger=findSearchTrigger()
     if(!trigger)throw new BrowserActionError('dom_element_not_found','No visible search input or expandable search button found on the current page.')
-    if(danger.test(name(trigger))&&!m.approved)throw new BrowserActionError('permission_denied','Local confirmation required')
-    trigger.click()
+    if(danger.test(name(trigger)))throw new BrowserActionError('permission_denied','Local confirmation required')
+    await actionable(trigger)
+    click(trigger)
     const isActiveEditable=(node:Element|null):node is HTMLInputElement=>{
      if(!(node instanceof HTMLInputElement))return false
      if(!['text','search',''].includes(node.type)||node.readOnly||node.disabled)return false
@@ -1231,6 +1284,7 @@ async function run(m:any,signal:AbortSignal){
     searchInput=findSearchInput()||(isActiveEditable(document.activeElement)?document.activeElement:undefined)
    }
    if(!searchInput)throw new BrowserActionError('dom_element_not_found','No editable search input became visible.')
+   await actionable(searchInput)
    el=searchInput
   }
   if(['click','focus','hover','inspect','insert','search','select','expand','play','pause'].includes(a.op)&&!el)throw new BrowserActionError('dom_element_not_found','Observe a target first')
@@ -1255,29 +1309,54 @@ async function run(m:any,signal:AbortSignal){
     el.scrollIntoView({behavior:'instant',block:'center'})
     const beforeVer=domVersion
     for(const type of ['pointerover','pointerenter','mouseover','mouseenter']){
-     el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true}))
+     dispatch(el,type,{bubbles:!type.endsWith('enter'),cancelable:true})
     }
     try{await wait(()=>domVersion!==beforeVer,signal,800)}catch{}
     outcomeSummary='Hovered '+name(el)
    }else if(a.op==='click'||a.op==='expand'){
     const href=location.href,expanded=el.getAttribute('aria-expanded'),pressed=el.getAttribute('aria-pressed'),dialog=el.closest('dialog,[role=dialog]'),details=el.closest('details'),label=name(el),origRole=role(el)
     if(a.op==='expand'&&(expanded!=='false'&&(!details||details.open)))throw new BrowserActionError('action_verification_failed','No collapsed control')
-    const old=read('[role=status],[role=alert],main h1')
+    const selected=el.getAttribute('aria-selected'),checked=el.getAttribute('aria-checked')
+    const profile=detectActiveProfile()
+    const beforeFocus=document.activeElement
+    const snapshot=()=>read('[role=status],[role=alert],main h1,main h2,[role=heading]',800)
+    const old=snapshot()
     const hadInput=!!findSearchInput()
-    const hadMenuCount=queryAllDeep('[role=menu],[role=listbox]',20).filter(visible).length
-    const hadPlaying=queryAllDeep<HTMLMediaElement>('video,audio',10).some(m=>!m.paused&&!m.ended)
-    const beforeVer=domVersion
-    el.click()
-    post=()=>a.op==='expand'?el.getAttribute('aria-expanded')==='true'||!!details?.open:
-     href!==location.href||!!dialog&&!visible(dialog)||expanded!==el.getAttribute('aria-expanded')||pressed!==el.getAttribute('aria-pressed')||!!details?.open||old!==read('[role=status],[role=alert],main h1')||!el.isConnected||name(el)!==label||(!visible(el)&&!find(label).some(c=>role(c)===origRole))||(!hadInput&&!!findSearchInput())||queryAllDeep('[role=menu],[role=listbox]',20).filter(visible).length>hadMenuCount||(!hadPlaying&&queryAllDeep<HTMLMediaElement>('video,audio',10).some(m=>!m.paused&&!m.ended))||el.getAttribute('aria-expanded')==='true'||(document.activeElement instanceof HTMLInputElement&&['text','search'].includes(document.activeElement.type)&&visible(document.activeElement))||(domVersion!==beforeVer&&!!el.closest('[role=menu],[role=dialog],dialog,[data-uia*="card" i],[class*="title-card" i],article,[role=article],main'))
+    const layers=()=>queryAllDeep(detailSelector+',[role=menu],[role=listbox],[popover]:popover-open',40).filter(visible)
+    const priorLayers=new Set(layers())
+    const playing=()=>queryAllDeep<HTMLMediaElement>('video,audio',10).find(m=>!m.paused&&!m.ended)
+    const hadPlaying=playing()
+    const beforeDetails=details?.open
+    const region=el.closest('article,section,main,[role=region]')||el.parentElement
+    const exposed=()=>Array.from(region?.querySelectorAll<HTMLElement>('button,a[href],[role=button],[role=tab],input,[role=option]')??[])
+      .slice(0,100).filter(visible).map(node=>role(node)+'|'+name(node))
+    const priorControls=new Set(exposed())
+    click(el)
+    post=()=>{
+     if(a.op==='expand')return el.getAttribute('aria-expanded')==='true'||!!details?.open
+     if(a.profile)return !isProfileChooserActive()&&!!detectActiveProfile()
+     if(href!==location.href||!!dialog&&!visible(dialog)||beforeDetails!==details?.open)return true
+     if(el.isConnected&&(expanded!==el.getAttribute('aria-expanded')||pressed!==el.getAttribute('aria-pressed')||
+        selected!==el.getAttribute('aria-selected')||checked!==el.getAttribute('aria-checked')||name(el)!==label))return true
+     if(layers().some(layer=>!priorLayers.has(layer))||snapshot()!==old||detectActiveProfile()!==profile)return true
+     if(!hadInput&&!!findSearchInput()||playing()!==hadPlaying)return true
+     if(beforeFocus!==document.activeElement&&document.activeElement instanceof HTMLInputElement&&visible(document.activeElement))return true
+     if(!visible(el)&&!find(label).some(c=>role(c)===origRole)&&!!region?.isConnected&&!!region.textContent?.trim())return true
+     return exposed().some(key=>!priorControls.has(key))
+    }
     outcomeSummary='Activated '+label
    }else if(a.op==='focus'||a.op==='insert'||a.op==='search'){
     if(!(el instanceof HTMLInputElement)||!['text','search',''].includes(el.type)||el.readOnly)throw new BrowserActionError('unsupported_operation','Only plain text and search fields are supported')
     if(a.op==='focus'){el.focus();post=()=>document.activeElement===el;outcomeSummary='Focused '+name(el)}
     else{
      if(!('value' in a))throw new BrowserActionError('unsupported_operation','Missing input')
-     const results='[role=list], [role=grid], [role=listbox], [role=status], [data-results], [data-uia*="search" i], .results, article, main',before=read(results)
+     const results='[role=list], [role=grid], [role=listbox], [role=status], [data-results], [data-uia*="search" i], .results, article, main',before=read(results,4000)
      const beforeHref=location.href
+     const tokens=a.value.toLowerCase().split(/\s+/).filter(t=>t.length>=2)
+     const matchingLinks=()=>queryAllDeep<HTMLAnchorElement>('a[href]',200)
+      .filter(link=>visible(link)&&tokens.length>0&&tokens.every(t=>name(link).toLowerCase().includes(t)))
+      .map(link=>link.href+'|'+name(link))
+     const priorLinks=new Set(a.op==='search'?matchingLinks():[])
      if(el.value&&el.value!==a.value&&!m.approved)throw new BrowserActionError('permission_denied','Local confirmation required')
      const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!
      setter.call(el,a.value)
@@ -1297,7 +1376,6 @@ async function run(m:any,signal:AbortSignal){
        el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true,cancelable:true}))
        el.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',bubbles:true}))
       }
-      const tokens=a.value.toLowerCase().split(/\s+/).filter(t=>t.length>=2)
       const searchRegionBusy=()=>el.closest('[aria-busy="true"],[data-loading="true"]')!==null||document.body?.getAttribute('aria-busy')==='true'
       post=()=>{
        const text=read(results,4000)
@@ -1305,7 +1383,7 @@ async function run(m:any,signal:AbortSignal){
         const lower=text.toLowerCase()
         if(lower.includes(a.value.toLowerCase())||(tokens.length>0&&tokens.every(t=>lower.includes(t))))return true
        }
-       if(queryAllDeep<HTMLAnchorElement>('a[href]',200).some(link=>visible(link)&&tokens.length>0&&tokens.every(t=>name(link).toLowerCase().includes(t))))return true
+       if(matchingLinks().some(key=>!priorLinks.has(key)))return true
        if(location.href!==beforeHref&&!searchRegionBusy())return true
        return false
       }
@@ -1375,7 +1453,9 @@ async function run(m:any,signal:AbortSignal){
    if(!media)throw new BrowserActionError('dom_element_not_found','No video/audio element found to set playback speed.')
    signal.throwIfAborted()
    const wasPlaying=!media.paused&&!media.ended
-   media.playbackRate=targetRate
+   try{media.playbackRate=targetRate}catch{
+    throw new BrowserActionError('unsupported_operation','This player does not support the requested playback rate.')
+   }
    playback=wasPlaying?await verifyPlayback(signal,900):mediaSnapshot(media)
    if(media!==readBestMedia()||Math.abs(media.playbackRate-targetRate)>.005||wasPlaying&&!playback.advancing)throw new BrowserActionError('action_verification_failed','Player did not sustain the requested speed.')
    outcomeSummary='Set playback speed to '+playback.playbackRate+'x'
@@ -1394,7 +1474,9 @@ async function run(m:any,signal:AbortSignal){
    if(option&&(panel||!current||current.paused)){
     const button=option.el
     if(!button.isConnected||isRegionBusy(button))throw new BrowserActionError('stale_observation','Playback control changed. Check the player.')
-    button.click()
+    await actionable(button)
+    if(playbackOption(title)?.el!==button)throw new BrowserActionError('stale_observation','Playback option changed.')
+    click(button)
     outcomeSummary='Activated '+option.label
     // A refreshed preview in an open details panel is not an episode.
     await wait(()=>{
@@ -1412,11 +1494,12 @@ async function run(m:any,signal:AbortSignal){
   }
   const acted=performance.now()
   if(post){
-   await wait(()=>post!(),signal,Math.min(maxWait,8000),'action_verification_failed','Action postcondition was not satisfied for '+a.op+'.')
-   await new Promise(r=>setTimeout(r,60))
+   await wait(()=>post!(),signal,Math.min(maxWait,a.op==='click'&&a.profile?4300:8000),a.op==='click'?'action_outcome_unknown':'action_verification_failed','No verified change after '+a.op+'. The action was not repeated.')
+
   }
   valid()
   const checked=performance.now()
+  observationRoots=collectRoots()
   const {controls,deltaCount,rawElementCount,filteredElementCount}=buildControls()
   const activeProfile=detectActiveProfile()
   const landmarks=collectLandmarks()
@@ -1564,7 +1647,7 @@ async function run(m:any,signal:AbortSignal){
    verifyMs:checked-acted
   }
   return result
- }finally{hide()}
+ }finally{observationRoots=undefined}
 }
 if(!world.expInstalled){
  world.expInstalled=true
@@ -1573,6 +1656,7 @@ if(!world.expInstalled){
   const now=performance.now()
   let real=false
   for(const r of records){
+   if(ownMutation(r))continue
    if(r.attributeName&&r.target instanceof Element&&r.oldValue===r.target.getAttributeNS(r.attributeNamespace,r.attributeName))continue
    if(r.attributeName!=='style'){real=true}
    else if(r.target instanceof Element&&now-(styleDebouncer.get(r.target)??-1e9)>200){real=true}
@@ -1580,6 +1664,7 @@ if(!world.expInstalled){
   }
   if(real){domVersion++;lastMutationAt=now}
  }).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeOldValue:true,characterData:true})
+ window.addEventListener('pagehide',()=>settle())
  window.addEventListener('pageshow',e=>{
   if(e.persisted){
    refs.clear()
@@ -1593,7 +1678,7 @@ if(!world.expInstalled){
  chrome.runtime.onMessage.addListener((m,sender,reply)=>{
   if(sender.id!==chrome.runtime.id)return
   if(m.kind==='route'){window.dispatchEvent(new Event('exp-route'));return}
-  if(m.kind==='settle'){settle?.();return}
+  if(m.kind==='settle'){settle(m.run);return}
   if(m.kind==='stop'){if(latest===m.run)controller?.abort();return}
   if(m.kind!=='dom')return
   controller?.abort();controller=new AbortController();latest=m.run

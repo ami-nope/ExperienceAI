@@ -37,3 +37,14 @@ article p,.step{margin-top:10px}.stack,.notice{display:grid;gap:12px}.stack{marg
 .Executing{--speed:1.5s}.Waiting{--color:#ffba60;--speed:25s}.Completed{--color:#38f6ce}.Completed .wave{animation:wave .75s;border:1px solid var(--color)}.Failed,.Partially,.Budget{--color:#ff827b}.Paused *{animation-play-state:paused!important}.hidden-ui *{animation-play-state:paused!important}
 @keyframes spin{to{transform:rotate(1turn)}}@keyframes breathe{from{opacity:.22;transform:scale(.84)}to{opacity:.5;transform:scale(1.05)}}@keyframes pulse{to{transform:scale(1.18)}}@keyframes wave{to{transform:scale(1.48);opacity:0}}@keyframes scan{from{transform:translateY(-55%)}to{transform:translateY(55%)}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.aura{opacity:.35}}
+
+.task-progress{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:7px;max-width:300px;margin:12px auto;color:#d7d5ff;font-size:12px}
+.progress-track{height:3px;flex-basis:100%;overflow:hidden;border-radius:4px;background:#aaa3ff24}
+.progress-track i{display:block;width:50%;height:100%;background:linear-gradient(90deg,transparent,#8be7ff,#b7a3ff,transparent);animation:progress 1.5s ease-in-out infinite}
+@keyframes progress{from{transform:translateX(-100%)}to{transform:translateX(200%)}}
+.orb:not(.Executing) *{animation-play-state:paused}
+.orb:not(.Executing) .wave{opacity:0}
+button:focus-visible,summary:focus-visible,select:focus-visible{outline:2px solid #9deaff;outline-offset:3px}
+@media(max-width:350px){.status-grid{grid-template-columns:1fr}.panel .hero{padding-block:15px}}
+.glass .local-note{margin-top:12px;padding-top:10px;border-top:1px solid var(--line);color:#bab9d2}
+.status-grid>div:last-child:nth-child(odd){grid-column:1/-1}

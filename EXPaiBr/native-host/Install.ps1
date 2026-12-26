@@ -1,11 +1,20 @@
 param([string]$ClientPath = "$PSScriptRoot\..\..\ExperienceAI\bin\Release\net10.0-windows10.0.19041.0\ExperienceAI.exe",
-      [switch]$Uninstall, [ValidateSet('Chrome','Edge','Brave','Chromium','Vivaldi','Opera')][string[]]$Browsers=@('Chrome','Edge','Brave','Chromium','Vivaldi','Opera'))
+      [switch]$Uninstall, [switch]$BuildExtension, [ValidateSet('Chrome','Edge','Brave','Chromium','Vivaldi','Opera')][string[]]$Browsers=@('Chrome','Edge','Brave','Chromium','Vivaldi','Opera'))
 $ErrorActionPreference='Stop'
 $paths=@{Chrome='Google\Chrome';Edge='Microsoft\Edge';Brave='BraveSoftware\Brave-Browser';Chromium='Chromium';Vivaldi='Vivaldi';Opera='Opera Software\Opera Stable'}
 $settings='HKCU:\Software\ExperienceAI\EXPaiBr'
 $folder=Join-Path $env:LOCALAPPDATA 'ExperienceAI\EXPaiBr'
 $manifest=Join-Path $folder 'com.experienceai.expaibr.json'
 if (!$Uninstall) {
+    if ($BuildExtension) {
+        Push-Location "$PSScriptRoot\.."
+        try {
+            npm.cmd ci --include=dev --no-audit --no-fund
+            if ($LASTEXITCODE) { throw 'Extension dependency install failed' }
+            npm.cmd run build
+            if ($LASTEXITCODE) { throw 'Extension build failed' }
+        } finally { Pop-Location }
+    }
     $client=(Resolve-Path -LiteralPath $ClientPath).Path
     dotnet publish "$PSScriptRoot\EXPaiBr.Host.csproj" -c Release -o $folder --no-self-contained
     if ($LASTEXITCODE) { throw 'Host publish failed' }

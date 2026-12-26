@@ -36,7 +36,7 @@ export class BrowserActionError extends Error{
 }
 
 export const allowedKey=z.enum(['Enter','Escape','Tab','ArrowDown','ArrowUp','ArrowLeft','ArrowRight','Space','PageDown','PageUp','Home','End'])
-export const waitCondition=z.enum(['settled','url_changed','text_appears','control_appears','dialog_closed','media_ready'])
+export const waitCondition=z.enum(['settled','url_changed','text_appears','control_appears','dialog_closed','media_ready','profile_ready','profile_list'])
 export const step=z.union([
  z.strictObject({op:z.enum(['article','title','check_playback','paragraphs','tables','links','controls','status','observe','tabs','reload','back','forward','close','snapshot','capture_tab'])}),
  z.strictObject({op:z.literal('read'),offset:z.number().int().min(0).max(50000).optional(),limit:z.number().int().min(100).max(4000).optional()}),
@@ -49,7 +49,7 @@ export const step=z.union([
  z.strictObject({op:z.literal('close_tab'),tab:z.number().int().positive()}),
  z.strictObject({op:z.literal('scroll'),value:z.enum(['up','down','top','bottom'])}),
  z.strictObject({op:z.literal('scroll_to'),target:name.optional(),elementId:name.optional()}).refine(v=>!!(v.target||v.elementId),{message:'target or elementId required'}),
- z.strictObject({op:z.enum(['click','expand','focus','hover','inspect']),target:name.optional(),elementId:name.optional(),group:name.optional()}).refine(v=>!!(v.target||v.elementId),{message:'target or elementId required'}),
+ z.strictObject({op:z.enum(['click','expand','focus','hover','inspect']),profile:z.string().min(1).max(100).optional(),target:name.optional(),elementId:name.optional(),group:name.optional()}).refine(v=>!!(v.target||v.elementId),{message:'target or elementId required'}),
  z.strictObject({op:z.enum(['play','pause','wait','section','select_profile']),target:name}),
  z.strictObject({op:z.literal('play_media'),target:name.optional(),detailsTitle:name.optional()}),
  z.strictObject({op:z.literal('open_result'),target:name}),
@@ -73,6 +73,9 @@ export type ControlState={
 }
 export type ControlRegion='main'|'chrome'|'aside'|'dialog'
 export type Control={
+ profilePosition?:{x:number,y:number}
+ hovered?:boolean
+ ambiguous?:boolean
  id:string
  name:string
  role:string

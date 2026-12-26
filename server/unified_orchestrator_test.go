@@ -244,7 +244,10 @@ func TestAcceptanceE_DeterministicToAgenticRecoveryAndLeetCodeCompletion(t *test
 				// First deterministic attempt fails as unverified (recoverable!).
 				return commandReply{OK: false, ErrorCode: "action_verification_failed", Message: "Playback control not yet active"}, true, nil
 			}
-			// After recovery clicked Play Episode 1, playback advances!
+			t.Fatal("Recovery must not dispatch play twice")
+			return commandReply{}, false, nil
+		case "check_playback":
+			// After recovery clicked Play Episode 1, verify without replaying.
 			return commandReply{OK: true, Data: mustJSON(t, browserReplyData{
 				TabID: 1, DocumentID: "nf-3", ObservationID: "obs-4",
 				PageURL: "https://www.netflix.com/watch/70196252", PageTitle: "Breaking Bad - Netflix", ActiveProfile: "AMIYA",

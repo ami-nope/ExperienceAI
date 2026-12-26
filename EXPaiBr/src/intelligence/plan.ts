@@ -1,5 +1,5 @@
 import {plan,sensitive,type Step} from '../browser/schema.ts'
-import {mediaPlan} from './media.ts'
+import {mediaPlan,profilePhrase} from './media.ts'
 export function parse(text:string){
  const media=mediaPlan(text)
  if(media)return media
@@ -7,7 +7,7 @@ export function parse(text:string){
  for(const raw of text.split(/\s+then\s+(?=(?:[^"]*"[^"]*")*[^"]*$)/i)){
   const s=raw.trim().replace(/^please\s+/i,'')
   const sec=s.match(/^find (?:the )?([A-Za-z0-9 _-]{2,48}) section(?: (?:of|on|in) (?:the |this )?(?:current )?(?:webpage|page))?$/i)
-  const prof=s.match(/^select profile ([A-Za-z0-9 _-]{1,40})$/i)
+  const prof=profilePhrase(s).match(/^(?:select|choose|pick) (?:the )?([\w -]{1,40}) profile[.!]?$/i)??s.match(/^select profile ([A-Za-z0-9 _-]{1,40})$/i)
   const m=s.match(/^(click|focus|hover|inspect|expand|wait for|play|pause|scroll|search(?: for)?|open|navigate(?: to)?|go to|switch to tab|switch to) (.+)$/i)
   const keyMatch=s.match(/^press(?:\s+key)?\s+(Enter|Escape|Tab|ArrowDown|ArrowUp|ArrowLeft|ArrowRight|Space|PageDown|PageUp|Home|End)$/i)
   const pair=s.match(/^(insert|select) "([^"]+)" (?:in|into|from) (.+)$/i)
@@ -17,7 +17,8 @@ export function parse(text:string){
   else if(pair)actions.push({op:pair[1].toLowerCase(),target:pair[3],value:pair[2]})
   else if(m){
    const verb=m[1].toLowerCase(), v=m[2].replace(/^"(.*)"$/,'$1')
-   if(verb.startsWith('search'))actions.push({op:'search',value:v})
+   if(verb==='click')actions.push({op:'click',target:v.replace(/^on\s+/i,'').replace(/^the\s+(.+?)\s+(?:button|link)$/i,'$1').replace(/^"(.+)"$/,'$1')})
+   else if(verb.startsWith('search'))actions.push({op:'search',value:v})
    else if(verb==='scroll')actions.push({op:verb,value:v})
    else if(verb==='switch to tab')actions.push({op:'switch',tab:Number(v)})
    else if(verb==='switch to')actions.push({op:'switch',target:v.replace(/\s+tab$/i,'').trim()})

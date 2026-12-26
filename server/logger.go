@@ -69,6 +69,11 @@ type logRecord struct {
 	DocumentID          string                     `json:"document_id,omitempty"`
 	ReadinessState      string                     `json:"readiness_state,omitempty"`
 	ReadinessBlocker    string                     `json:"readiness_blocker,omitempty"`
+	ObservationID       string                     `json:"observation_id,omitempty"`
+	SourceObservation   string                     `json:"source_observation,omitempty"`
+	TargetResolution    string                     `json:"target_resolution,omitempty"`
+	ExpectedOutcome     string                     `json:"expected_outcome,omitempty"`
+	RecoveryAttempts    int                        `json:"recovery_attempts,omitempty"`
 	ObservationOK       *bool                      `json:"observation_ok,omitempty"`
 	ObservationComplete *bool                      `json:"observation_complete,omitempty"`
 	HTTPStatus          int                        `json:"http_status,omitempty"`

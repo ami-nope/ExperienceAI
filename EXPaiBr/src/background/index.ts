@@ -2,7 +2,7 @@ import {z} from 'zod'
 import {arm,check,list,hasBroadPermission,resolveTargetTab,active,describeTabStatus,findAuthorizedTabByTarget} from '../permissions/access'
 import {clean,defaults,plan,site,allowed,danger,BrowserActionError,type Step,type Phase,type Control,type Evidence} from '../browser/schema.ts'
 import {ask,send,connect,ping,probeCapabilities,type Request} from '../bridge/native'
-import {dom,transition,dispatchNavigationSafe,snapshotDocument,frame,digest} from '../browser/observe'
+import {endOverlay,dom,transition,dispatchNavigationSafe,snapshotDocument,frame,digest} from '../browser/observe'
 import {parse,enforce} from '../intelligence/plan'
 import {matchingTitles} from '../intelligence/media'
 import {initial} from './state'
@@ -64,6 +64,7 @@ function phase(value:Phase){
 
 function stop(disarm=false){
  task?.abort()
+ if(!task&&parentTask)endTask()
  restored=false
  void chrome.storage.session.remove('checkpoint')
  if(disarm){
@@ -171,6 +172,33 @@ function isPastProfileChooser(ev:Evidence){
   if(/\/(browse|title|search|watch|latest)\b/.test(path))return true
  }catch{}
  return ev.controls.some(c=>/^(search|searchbox)$/.test(c.role)||/^search$/i.test(c.name))
+}
+
+function sameControl(a:Control,b:Control){
+ return !a.ambiguous&&!b.ambiguous&&a.name===b.name&&a.role===b.role&&a.link===b.link&&a.group===b.group&&a.kind===b.kind&&a.layer===b.layer&&a.region===b.region
+}
+function sameContext(a:Evidence,b:Evidence){
+ return !!b.observationId&&b.observationId!==a.observationId&&a.tabId===b.tabId&&a.url===b.url&&
+  !!a.documentId&&a.documentId===b.documentId&&a.activeProfile===b.activeProfile&&a.observedQuery===b.observedQuery
+}
+
+// Only stale_observation proves dispatch never happened. Rebind an exact,
+// unique semantic control within the same document and search context once.
+async function dispatchObserved(a:Step,signal:AbortSignal,id:string|undefined,approved:boolean,obs?:string,prior?:Evidence,control?:Control){
+ const send=(elementId?:string,observationId?:string)=>dispatchNavigationSafe(p,
+  elementId&&'elementId'in a?{...a,elementId}:a,run,signal,elementId,approved,++generation,observationId)
+ try{
+  return await send(id,obs)
+ }catch(err){
+  if(!(err instanceof BrowserActionError)||err.code!=='stale_observation'||!control||!prior||
+     prior.observationId!==obs||prior.tabId!==p.tab||!['click','hover','focus','expand'].includes(a.op)||danger.test(control.name))throw err
+  await boundary(signal);phase('Recovering')
+  const fresh=await observe({op:'wait_condition',condition:'control_appears',target:control.name,timeoutMs:2200},signal)
+  const matches=fresh.controls.filter(c=>sameControl(control,c))
+  if(!sameContext(prior,fresh)||matches.length!==1)throw err
+  await boundary(signal);phase('Executing')
+  return send(matches[0].id,fresh.observationId)
+ }
 }
 
 async function execute(a:Step,signal:AbortSignal){
@@ -333,6 +361,7 @@ async function execute(a:Step,signal:AbortSignal){
   }
   if(matches.length!==1)throw new BrowserActionError('dom_element_not_found','Select a unique matching title in the tab.')
   const target=matches[0]
+  if(target.ambiguous)throw new BrowserActionError('dom_element_not_found','Multiple titles share this label.')
   if(!isAutopilot())await waitForUser('Open '+target.name+'?',signal)
   await boundary(signal);phase('Executing')
   const click=(card:Control,obs?:string)=>dispatchNavigationSafe(p,{op:'click',target:card.name},run,signal,card.id,true,++generation,obs)
@@ -344,18 +373,17 @@ async function execute(a:Step,signal:AbortSignal){
    await boundary(signal);phase('Recovering')
    const fresh=await observe({op:'wait_condition',condition:'control_appears',target:target.name,timeoutMs:2500},signal)
    const next=matchingTitles(target.name,fresh.controls)
-   if(p.tab!==tab||fresh.url!==evidence.url||!fresh.observationId||fresh.observationId===evidence.observationId||
-      evidence.documentId&&fresh.documentId!==evidence.documentId||fresh.activeProfile!==evidence.activeProfile||
+   if(p.tab!==tab||!sameContext(evidence,fresh)||
       fresh.observedQuery&&fresh.observedQuery.toLowerCase()!==a.target.toLowerCase()||
-      next.length!==1||next[0].name!==target.name||next[0].role!==target.role||next[0].link!==target.link)
+      next.length!==1||!sameControl(target,next[0]))
     throw new BrowserActionError('stale_observation','Search result changed. Select the intended title in the tab.')
    await boundary(signal);phase('Executing')
    nav=await click(next[0],fresh.observationId)
   }
   await boundary(signal)
   if(site(nav.evidence.url)!==site(evidence.url))throw new BrowserActionError('permission_denied','Title opened on another origin.')
-  if(nav.evidence.url===evidence.url||nav.evidence.dialogs||/\/(search|results)\b/i.test(new URL(nav.evidence.url).pathname)){
-   phase('Recovering')
+  if(!nav.evidence.playback?.advancing){
+   phase('Waiting for page')
    nav.evidence=await observe({op:'wait_condition',condition:'media_ready',target:target.name,timeoutMs:4200},signal)
    const next=s.steps[s.index+1]
    if(next?.op==='play_media')next.detailsTitle=target.name
@@ -364,56 +392,45 @@ async function execute(a:Step,signal:AbortSignal){
   return
  }
  if(a.op==='select_profile'){
-  let needle=a.target.toLowerCase()
+  const needle=a.target.toLowerCase()
+  const positional=needle==='leftmost'||needle==='any'
+  const eligible=(c:Control)=>c.kind==='profile'&&c.region!=='chrome'&&!c.state?.disabled&&!danger.test(c.name)&&
+   !/\b(?:manage|add|create|locked|pin|account|settings|switch|transfer|sign out|log out)\b/i.test(c.name)
   const matchProfile=(controls:Control[])=>{
-   const exact=controls.filter(c=>c.name.toLowerCase()===needle)
-   return exact.length?exact:controls.filter(c=>c.name.toLowerCase().includes(needle))
-  }
-  const waitBrowseReady=async():Promise<Evidence>=>{
-   const deadline=Date.now()+4500
-   let latest=await observe({op:'status'},signal,undefined,false,2500)
-   while(Date.now()<deadline){
-    signal.throwIfAborted()
-    const hasSearch=latest.controls.some(c=>c.kind==='search_input'||c.kind==='search_trigger')
-    const ready=!latest.loading&&latest.dialogs===0&&hasSearch
-    if(ready&&(latest.activeProfile||!isProfileChooserActiveFromEv(latest)))break
-    await new Promise(r=>setTimeout(r,150))
-    latest=await observe({op:'status'},signal,undefined,false,1500)
+   const profiles=controls.filter(c=>eligible(c)&&(!positional||!!c.profilePosition))
+   if(positional){
+    if(needle==='leftmost'){
+     const top=Math.min(...profiles.map(c=>c.profilePosition?.y??Infinity))
+     return profiles.filter(c=>c.profilePosition&&c.profilePosition.y<=top+12)
+      .sort((a,b)=>a.profilePosition!.x-b.profilePosition!.x).slice(0,1)
+    }
+    return profiles.slice(0,1)
    }
-   return latest
-  }
-  const isProfileChooserActiveFromEv=(ev:Evidence)=>{
-   const lowerText=(ev.text||'').toLowerCase()
-   const lowerTitle=(ev.title||'').toLowerCase()
-   return lowerText.includes("who's watching")||lowerText.includes('manage profiles')||lowerTitle.includes("who's watching")
+   const match=(c:Control)=>c.name.toLowerCase().replace(/^profile\s*[:\-]?\s+|\s+profile$/g,'')===needle
+   const exact=profiles.filter(match)
+   return exact.length?exact:controls.filter(c=>!danger.test(c.name)&&c.name.toLowerCase()===needle)
   }
   let pre=await observe({op:'controls'},signal)
   if(pre.activeProfile&&isPastProfileChooser(pre)){
-   if(pre.activeProfile.toLowerCase()===needle||needle==='any'){
+   if(!positional&&pre.activeProfile.toLowerCase()===needle||needle==='any'){
     pre.alreadyCompleted=true;pre.tabId=tab;s.result='Using active profile';return
    }
    if(!pre.controls.some(c=>/switch profile/i.test(c.name)))throw new BrowserActionError('action_verification_failed','Active profile is "'+pre.activeProfile+'", not "'+a.target+'".')
   }
-  if(needle==='any'){
-   const available=pre.controls.find(c=>c.kind==='profile'&&c.region!=='chrome'&&!c.state?.disabled&&!danger.test(c.name)&&!/(?:manage|add|create|locked|pin|kids|account|settings|switch|transfer|sign out)/i.test(c.name))
-   if(!available)throw new BrowserActionError('dom_element_not_found','No eligible profile detected. Choose one in the tab.')
-   needle=available.name.toLowerCase()
-  }
   let options=matchProfile(pre.controls)
   if(!options.length){
-   // Bounded wait in case the profile gate is still hydrating asynchronously.
    try{
-    pre=await observe({op:'wait',target:a.target},signal,undefined,false,2500)
+    pre=await observe(positional?{op:'wait_condition',condition:'profile_list',timeoutMs:2500}:{op:'wait',target:a.target},signal,undefined,false,2500)
     options=matchProfile(pre.controls)
    }catch(waitErr){
     signal.throwIfAborted()
-    if(!(waitErr instanceof BrowserActionError)||!['action_verification_failed','dom_element_not_found'].includes(waitErr.code))throw waitErr
+    if(!(waitErr instanceof BrowserActionError)||waitErr.code!=='dom_element_not_found')throw waitErr
    }
   }
   if(!options.length){
    const status=await observe({op:'status'},signal)
    const activeName=(status.activeProfile||'').trim()
-   if(activeName&&activeName.toLowerCase()===needle){
+   if(!positional&&activeName&&activeName.toLowerCase()===needle){
     status.alreadyCompleted=true
     status.tabId=tab
     s.observed=status
@@ -460,19 +477,43 @@ async function execute(a:Step,signal:AbortSignal){
    const choice=await assist('choose',signal,options,{url:pre.url,title:pre.title})
    target=options[choice.index??-1]
   }
-  if(!target)throw new BrowserActionError('dom_element_not_found','No matching profile control found.')
+  if(!target||target.ambiguous)throw new BrowserActionError('dom_element_not_found','Choose a unique profile in the tab.')
+  const expected=target.name.replace(/^profile\s*[:\-]?\s+|\s+profile$/ig,'').trim()
+  if(!isAutopilot())await waitForUser('Select profile '+target.name+'?',signal)
   await boundary(signal);phase('Executing')
-  const clickStep:Step={op:'click',target:target.name}
-  const navRes=await dispatchNavigationSafe(p,clickStep,run,signal,target.id,isAutopilot(),++generation)
+  const clickStep:Step={op:'click',target:target.name,profile:expected}
+  const select=(control:Control,ev:Evidence)=>dispatchNavigationSafe(p,clickStep,run,signal,control.id,true,++generation,ev.observationId)
+  let navRes
+  try{
+   navRes=await select(target,pre)
+  }catch(error){
+   if(!(error instanceof BrowserActionError)||error.code!=='stale_observation')throw error
+   await boundary(signal);phase('Recovering')
+   const fresh=await observe({op:'controls'},signal)
+   const next=matchProfile(fresh.controls)
+   if(fresh.tabId===pre.tabId&&site(fresh.url)===site(pre.url)&&fresh.activeProfile?.toLowerCase()===expected.toLowerCase()&&isPastProfileChooser(fresh)){
+    fresh.outcomeSummary='Verified selected profile';fresh.alreadyCompleted=true;s.result='Verified active profile';return
+   }
+   if(next.length!==1||!sameControl(target,next[0])||!sameContext(pre,fresh))throw error
+   await boundary(signal);phase('Executing')
+   navRes=await select(next[0],fresh)
+  }
   await boundary(signal)
   let after=navRes.evidence
-  if(after.loading||after.dialogs>0||!after.controls.some(c=>c.kind==='search_input'||c.kind==='search_trigger')){
-   after=await waitBrowseReady()
+  if(site(after.url)!==site(pre.url))throw new BrowserActionError('permission_denied','Profile changed origin.')
+  if(!after.activeProfile||!after.controls.some(c=>c.kind==='search_input'||c.kind==='search_trigger')){
+   try{
+    after=await observe({op:'wait_condition',condition:'profile_ready',timeoutMs:after.activeProfile?900:4200},signal)
+   }catch(err){
+    signal.throwIfAborted()
+    if(!(err instanceof BrowserActionError)||err.code!=='action_verification_failed')throw err
+    after=await observe({op:'controls'},signal)
+   }
   }
-  if(!after.activeProfile&&!isPastProfileChooser(after))throw new BrowserActionError('action_verification_failed','Profile chooser did not clear.')
-  if(after.activeProfile&&after.activeProfile.toLowerCase()!==needle&&!after.activeProfile.toLowerCase().includes(needle)){
-   throw new BrowserActionError('action_verification_failed','Active profile after selection is "'+after.activeProfile+'", not "'+a.target+'".')
+  if(site(after.url)!==site(pre.url)||!after.activeProfile||after.activeProfile.toLowerCase()!==expected.toLowerCase()){
+   throw new BrowserActionError('action_verification_failed','Could not verify the requested active profile.')
   }
+  after.outcomeSummary='Verified selected profile'
   if(after.url&&site(after.url)&&site(after.url)!==p.origin){p.origin=site(after.url);save()}
   s.observed=after;s.title=after.title;after.tabId=tab;after.transitionMs=navRes.transitionMs
   s.result='Selected profile '+(after.activeProfile||target.name)+(after.title?' ('+after.title+')':'')
@@ -485,6 +526,7 @@ async function execute(a:Step,signal:AbortSignal){
   const navRes=await dispatchNavigationSafe(p,a,run,signal,undefined,true,++generation)
   await boundary(signal)
   const after=navRes.evidence
+  after.documentId=navRes.documentId;after.generation=generation
   const destOrigin=site(after.url)
   if(destOrigin&&destOrigin!==p.origin){p.origin=destOrigin;save()}
   s.observed=after;s.title=after.title
@@ -499,7 +541,15 @@ async function execute(a:Step,signal:AbortSignal){
  }
  if(('elementId'in a&&a.elementId)||('group'in a&&a.group&&['click','expand','focus','hover','inspect','insert','select'].includes(a.op))){
   await boundary(signal);phase(a.op==='inspect'?'Observing':'Executing')
-  const navRes=await dispatchNavigationSafe(p,a,run,signal,'elementId'in a?a.elementId:undefined,isAutopilot(),++generation,mObservationId)
+  const id='elementId'in a?a.elementId:undefined
+  const prior=lastRemoteObservation
+  const control=prior?.observationId===mObservationId&&prior?.tabId===tab?prior.controls.find(c=>c.id===id):undefined
+  if(control?.ambiguous&&a.op==='click')throw new BrowserActionError('dom_element_not_found','Multiple controls share this label.')
+  if(id&&!mObservationId)throw new BrowserActionError('stale_observation','A current observation ID is required.')
+  const confirm=control&&a.op==='click'&&(danger.test(control.name)||!isAutopilot())
+  if(confirm)await waitForUser('Click '+control.name+' on '+p.origin+'?',signal)
+  const approved=!!confirm||isAutopilot()&&!!control&&!danger.test(control.name)
+  const navRes=await dispatchObserved(a,signal,id,approved,mObservationId,prior,control)
   await boundary(signal)
   const after=navRes.evidence
   const destOrigin=site(after.url)
@@ -511,9 +561,16 @@ async function execute(a:Step,signal:AbortSignal){
   return
  }
  if(a.op==='search'||('target'in a&&a.target&&a.op!=='wait'&&a.op!=='section'&&a.op!=='play_media'&&a.op!=='wait_condition')){
+  const pointed=a.op==='click'&&/^(this|that)( button| link)?$/i.test(a.target||'')
+  if(pointed&&!t.active)throw new BrowserActionError('target_tab_unavailable','Point to a control on the authorized active tab.')
   let pre=await observe({op:'controls'},signal)
+  if(pointed){
+   const underPointer=pre.controls.filter(c=>c.hovered)
+   if(underPointer.length!==1)throw new BrowserActionError('dom_element_not_found','Point at one visible button or link, or say its name.')
+   pre={...pre,controls:underPointer}
+  }
   let candidates=pre.controls
-  let options=a.op==='search'
+  let options=pointed?candidates:a.op==='search'
    ?candidates.filter(c=>c.kind==='search_input'||/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
    :candidates.filter(c=>c.name.toLowerCase()===a.target!.toLowerCase())
   if(a.op==='search'&&!options.length){
@@ -521,9 +578,10 @@ async function execute(a:Step,signal:AbortSignal){
    const toggle=candidates.find(c=>c.kind==='search_trigger'||(/^(button|link)$/.test(c.role)&&/\bsearch\b/i.test(c.name)))
    if(toggle){
     await boundary(signal);phase('Executing')
-    const toggleRes=await dispatchNavigationSafe(p,{op:'click',target:toggle.name},run,signal,toggle.id,isAutopilot(),++generation)
+    const toggleRes=await dispatchObserved({op:'click',target:toggle.name},signal,toggle.id,isAutopilot(),pre.observationId,pre,toggle)
     await boundary(signal)
     pre=toggleRes.evidence
+    pre.documentId=toggleRes.documentId
     s.observed=pre;s.title=pre.title
     candidates=pre.controls
     options=candidates.filter(c=>c.kind==='search_input'||/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
@@ -550,6 +608,7 @@ async function execute(a:Step,signal:AbortSignal){
    target=options[choice.index??-1]
   }
   if(!target)throw new BrowserActionError('dom_element_not_found','No matching control found. Use "controls" to inspect visible elements.')
+  if(target.ambiguous)throw new BrowserActionError('dom_element_not_found','Multiple controls have the same label. Specify a group.')
   hint?.record(target)
   const isRisky=danger.test(target.name)
   let approved=isAutopilot()&&!isRisky
@@ -558,7 +617,7 @@ async function execute(a:Step,signal:AbortSignal){
    approved=true
   }
   await boundary(signal);phase('Executing')
-  const navRes=await dispatchNavigationSafe(p,a,run,signal,target.id,approved,++generation)
+  const navRes=await dispatchObserved(a,signal,target.id,approved,pre.observationId,pre,pointed?undefined:target)
   await boundary(signal)
   const after=navRes.evidence
   const destOrigin=site(after.url)
@@ -635,12 +694,28 @@ function remotePlan(m:Request):Step[]{
  }
 }
 
-let mObservationId:string|undefined
+let mObservationId:string|undefined,lastRemoteObservation:Evidence|undefined
+let parentTask='',taskExpiry:ReturnType<typeof setTimeout>|undefined
+function endTask(){
+ clearTimeout(taskExpiry)
+ endOverlay(run)
+ s.taskActive=false
+ parentTask=''
+ lastRemoteObservation=undefined
+ update()
+}
 async function start(text:string,m?:Request,remaining?:Step[]){
- if(s.running)throw new BrowserActionError('action_verification_failed','A browser task is already running.')
+ if(s.running||parentTask&&!m)throw new BrowserActionError('action_verification_failed','A browser task is already running.')
  if(!p.armed)throw new BrowserActionError('browser_authorization_missing','Authorize a tab or enable Browser Autopilot first.')
  task=new AbortController();const signal=task.signal
- run=crypto.randomUUID();remote=m?.id||'';mObservationId=m?.observationId||undefined;calls=0;lastFrame=lastSignature='';workflow=new Workflow()
+ if(parentTask&&parentTask!==m?.taskId)endTask()
+ parentTask=m?.taskId||''
+ s.taskActive=!!parentTask
+ if(parentTask){
+  clearTimeout(taskExpiry)
+  taskExpiry=setTimeout(endTask,190000)
+ }
+ run=parentTask||crypto.randomUUID();remote=m?.id||'';mObservationId=m?.observationId||undefined;calls=0;lastFrame=lastSignature='';workflow=new Workflow()
  Object.assign(s,{running:true,started:Date.now(),objective:text,error:'',lastErrorCode:'',executionBackend:'expaibr_dom',result:'',index:0,steps:[],events:[],usage:[],frames:0,learned:false,observed:undefined,provider:'Native DOM'})
  phase('Queued')
  try{
@@ -678,9 +753,8 @@ async function start(text:string,m?:Request,remaining?:Step[]){
    enforce(text,s.steps)
    const persist=!m&&!s.steps.some(x=>'value'in x||'url'in x)&&!text.includes('://')
    const checkpoint=async()=>{if(persist)await chrome.storage.session.set({checkpoint:{steps:s.steps,index:s.index,objective:s.objective}})}
-   await checkpoint()
    const startOrigin=site(original.url||'')
-   if(startOrigin)await workflow.load(startOrigin,s.steps)
+   await Promise.all([checkpoint(),startOrigin&&!m?workflow.load(startOrigin,s.steps):undefined])
    for(const a of s.steps){
     await boundary(signal)
     if(a.op==='close'&&s.index!==s.steps.length-1)throw Error('Close must be the final step')
@@ -705,6 +779,8 @@ async function start(text:string,m?:Request,remaining?:Step[]){
   s.phase=signal.aborted?'Cancelled':s.error.includes('Budget')?'Budget exhausted':s.index?'Partially completed':'Failed'
  }finally{
   s.running=false;remote='';task=undefined;resume=undefined
+  if(!parentTask||signal.aborted)endTask()
+  else if(s.phase==='Completed'&&s.observed?.observationId)lastRemoteObservation=s.observed
   const summary=!m&&!/insert|search|select|https?:/i.test(text)&&clean(text)===text?text:s.steps.map(x=>x.op).join(' → ')
   s.history=[s.phase+' · '+summary,...s.history].slice(0,8)
   void chrome.storage.session.remove('checkpoint')
@@ -778,10 +854,15 @@ const reconnect=connect(
    nativeMs:h.nativeMs,
    vpsMs:h.vpsMs
   })
-  if(!h.connected&&remote)stop()
+  if(!h.connected&&(remote||parentTask))stop()
   update()
  },
  m=>{
+  if(m.kind==='task_end'&&m.id===parentTask){
+   task?.abort()
+   s.phase=m.phase==='completed'?'Completed':m.phase==='cancelled'?'Cancelled':m.phase==='partially_completed'?'Partially completed':'Failed'
+   endTask()
+  }
   if(m.kind==='stop')stop(true)
   if(m.kind==='cancel'&&m.id===remote)stop()
   if(m.kind==='execute'){
@@ -862,11 +943,11 @@ async function handle(m:any){
   case 'reconnect':reconnect();ping(true);probeCapabilities();break
   case 'probe':probeCapabilities();break
   case 'arm':
-   if(s.running)throw Error('Cancel the task before switching access mode.')
+   if(s.running||s.taskActive)throw Error('Cancel the task before switching access mode.')
    s.title=await arm(p,z.enum(['Restricted','Trusted sites','Browser Autopilot']).parse(m.mode))
    s.observed=undefined;s.result='';s.error='';save();break
   case 'settings':
-   if(s.running)throw Error('Stop the task before changing settings.')
+   if(s.running||s.taskActive)throw Error('Stop the task before changing settings.')
    Object.assign(p,z.strictObject({overlay:z.boolean(),share:z.boolean(),capture:z.enum(['Off','On demand','Change-gated'])}).parse(m.value))
    save();break
   case 'run':{
@@ -876,7 +957,7 @@ async function handle(m:any){
    void start(pending?s.objective:z.string().trim().min(1).max(400).parse(m.text),undefined,pending).catch(e=>{s.error=e.message;update()})
    break}
   case 'approve':confirmAction?.();break
-  case 'pause':if(task&&!confirmAction){send('halt');phase('Paused');void chrome.tabs.sendMessage(p.tab,{kind:'settle'}).catch(()=>{})}break
+  case 'pause':if(task&&!confirmAction){send('halt');phase('Paused')}break
   case 'resume':if(s.phase==='Paused'){phase('Observing');resume?.();resume=undefined}break
   case 'cancel':stop();break
   case 'stop':stop(true);break

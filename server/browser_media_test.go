@@ -9,7 +9,7 @@ import (
 
 func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 	const objective = "open netflix and select any profile and search for breakin bad and play in 2x"
-	for _, scenario := range []string{"success", "wrong rate", "no result", "paused", "wrong query", "already active", "stale", "denied", "replaced", "changed link", "stale twice", "unknown", "details", "wrong dialog"} {
+	for _, scenario := range []string{"success", "wrong rate", "no result", "paused", "wrong query", "already active", "stale", "denied", "replaced", "changed link", "stale twice", "unknown", "late title", "details", "wrong dialog"} {
 		t.Run(scenario, func(t *testing.T) {
 			b := newBridge(testToken, testAPIToken, nil)
 			c := classifyTask(objective, b.visualAICfg)
@@ -25,6 +25,12 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 				case "list_tabs":
 					return commandReply{OK: true, Data: mustMarshal(map[string]any{"tabs": []map[string]any{{"id": 7, "origin": "https://www.netflix.com", "active": true}}})}, true, nil
 				case "observe", "wait_for_condition":
+					if scenario == "late title" && clicks == 1 && cmd.Operation == "observe" {
+						d.PageURL = "https://www.netflix.com/title/1"
+						d.PageTitle = "Breaking Bad"
+						d.ObservationID = "late-title"
+						break
+					}
 					if len(calls) > 2 {
 						d.PageURL = "https://www.netflix.com/search"
 						if cmd.Condition == "media_ready" {
@@ -88,7 +94,7 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 						if cmd.ElementID != "e3" || cmd.ObservationID != "results" || cmd.Target != "Breaking Bad" {
 							t.Fatal(cmd)
 						}
-						if scenario == "unknown" {
+						if scenario == "unknown" || scenario == "late title" {
 							return commandReply{ErrorCode: "action_outcome_unknown"}, true, nil
 						}
 						if scenario == "replaced" || scenario == "changed link" || scenario == "stale twice" {
@@ -131,9 +137,9 @@ func TestBrowserMediaObservedTitleAndRate(t *testing.T) {
 			task, _, _ := b.visualTasks.create("owner", testDeviceID, "media", objective, time.Now())
 			b.runVisualTask(task)
 			st := task.snapshot()
-			success := scenario == "success" || scenario == "already active" || scenario == "replaced" || scenario == "details"
+			success := scenario == "success" || scenario == "already active" || scenario == "replaced" || scenario == "details" || scenario == "late title"
 			maxCalls := 7
-			if scenario == "details" {
+			if scenario == "details" || scenario == "late title" {
 				maxCalls = 8
 			}
 			if scenario == "replaced" {
@@ -178,5 +184,24 @@ func TestBrowserFreshContext(t *testing.T) {
 	w.UpdateFromReply("switch_tab", browserReplyData{TabID: 2, PageURL: "https://other.test/home"}, time.Now())
 	if w.ActiveProfile != "" || w.ObservedQuery != "" || w.LastPlayback != nil || len(w.Controls) > 0 || w.ObservationID != "" {
 		t.Fatal("cross-tab evidence retained")
+	}
+}
+
+func TestDirectBrowserRouting(t *testing.T) {
+	for _, tc := range []struct{ phrase, profile string }{
+		{"first profile from the left", "leftmost"}, {"profile AMIYA", "AMIYA"},
+	} {
+		c := classifyTask("Open Netflix, select the "+tc.phrase+", search for Breaking Bad and play it at 2x.", defaultVisualAIConfig())
+		if c.Kind != taskKindComplexBrowser || c.ProfileName != tc.profile || c.SearchQuery != "Breaking Bad" || !c.WantsPlay || c.PlaybackRate != 2 {
+			t.Fatalf("%+v", c)
+		}
+	}
+	for _, tc := range []struct{ phrase, target string }{
+		{"click on this", "this"}, {"click on the Reports button on this page", "Reports"}, {"click on Dashboard", "Dashboard"},
+	} {
+		c := classifyTaskWithContext(tc.phrase, defaultVisualAIConfig(), browserServiceContext{SiteURL: "https://example.test/"})
+		if !c.HasNativeCall || c.NativeCall.Name != "browser_dom_action" || string(c.NativeCall.Args["target"]) != "\""+tc.target+"\"" || string(c.NativeCall.Args["operation"]) != "\"click_element\"" {
+			t.Fatalf("%s: %+v", tc.phrase, c)
+		}
 	}
 }
