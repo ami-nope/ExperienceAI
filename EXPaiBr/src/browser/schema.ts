@@ -56,6 +56,7 @@ export const step=z.union([
  z.strictObject({op:z.literal('set_playback_rate'),rate:z.number().min(0.25).max(4)}),
  z.strictObject({op:z.enum(['insert','select']),target:name.optional(),elementId:name.optional(),group:name.optional(),value:name}).refine(v=>!!(v.target||v.elementId),{message:'target or elementId required'}),
  z.strictObject({op:z.literal('search'),value:name}),
+ z.strictObject({op:z.literal('find_in_page'),query:name}),
  z.strictObject({op:z.literal('press_key'),key:allowedKey}),
  z.strictObject({op:z.literal('wait_condition'),condition:waitCondition,target:name.optional(),timeoutMs:z.number().int().min(100).max(12000).optional()})
 ])

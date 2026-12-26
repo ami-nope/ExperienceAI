@@ -387,22 +387,33 @@ export function transition(tab:number,signal:AbortSignal,trigger:()=>Promise<unk
 
 let at=0
 export async function frame(p:Settings,signal:AbortSignal,allowAutopilot=false){
- const tab=p.tab,t=await check(p,tab)
- if(!t.active||(!allowAutopilot&&p.capture==='Off')||Date.now()-at<650)throw Error('Select the authorized tab, enable capture and retry.')
+ const tab=p.tab
+ let t=await check(p,tab)
+ if(!allowAutopilot&&p.capture==='Off')throw Error('Enable capture and retry.')
+ if(Date.now()-at<300)throw Error('Capture cooldown active. Retry briefly.')
+ if(!t.active&&allowAutopilot){
+  try{
+   const activated=await chrome.tabs.update(tab,{active:true})
+   if(activated?.windowId!=null)await chrome.windows.update(activated.windowId,{focused:true})
+   await new Promise(r=>setTimeout(r,80))
+   t=await check(p,tab)
+  }catch{}
+ }
+ if(!t.active)throw Error('Select the authorized tab, enable capture and retry.')
  const safe=async()=>{
-  const [res]=await chrome.scripting.executeScript({target:{tabId:tab},func:()=>!document.querySelector('input[type=password],input[autocomplete^=cc-],textarea,[contenteditable]')&&!Array.from(document.querySelectorAll('input')).some(e=>e.type!=='hidden'&&e.value.length>0)})
+  const [res]=await chrome.scripting.executeScript({target:{tabId:tab},func:()=>!document.querySelector('input[type=password],input[autocomplete^="cc-"],input[autocomplete="one-time-code"]')})
   const current=await chrome.tabs.get(tab)
   signal.throwIfAborted()
-  if(!res.result||!current.active||current.url!==t.url||!allowed(p,tab,current.url||''))throw Error('Capture blocked on private or changed page')
+  if(!res.result||!current.active||current.url!==t.url||!allowed(p,tab,current.url||''))throw Error('Capture blocked on password or payment page')
  }
  await safe();at=Date.now()
  let url:string
  try{
-  url=await chrome.tabs.captureVisibleTab(t.windowId,{format:'jpeg',quality:60})
+  url=await chrome.tabs.captureVisibleTab(t.windowId,{format:'jpeg',quality:65})
  }catch(capErr){
   const msg=String((capErr as Error)?.message??capErr)
   if(/activeTab|<all_urls>|permission/i.test(msg)){
-   throw new BrowserActionError('permission_denied','Browser tab capture requires clicking the EXPaiBr icon on this tab (activeTab permission).')
+   throw new BrowserActionError('permission_denied','Browser tab capture requires host permissions for this tab.')
   }
   throw capErr
  }

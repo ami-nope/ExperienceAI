@@ -3,7 +3,7 @@ import {accessibleName,getAriaRole,hitTarget,dispatch,isElementVisible} from 'vi
 import {glow,settle,showClick,ownMutation} from '../animations/overlay'
 const world=globalThis as typeof globalThis & {expInstalled?:boolean}
 const privateZone='[hidden],[inert],[aria-hidden=true],textarea,[contenteditable],input:not([type=search]):not([type=text]):not([type=button]):not([type=submit]),[autocomplete^=cc-],[autocomplete*=password],form:has(input[type=password],input[autocomplete^=cc-])'
-const selector='a[href],a:not([href]),button,input,select,summary,video,audio,[role=button],[role=tab],[role=link],[role=searchbox],[role=combobox],[role=textbox],[role=menuitem],[role=option],[role=gridcell] a,[aria-expanded],[aria-haspopup],[tabindex="0"],[data-uia],[data-uia*="card" i],[data-uia*="title" i],[data-testid*="card" i],[data-testid*="title" i],[class*="title-card" i],[class*="slider-refocus" i]'
+const selector='a[href],a:not([href]),a:has(img[alt]),[role=link]:has(img[alt]),button,input,select,summary,video,audio,[role=button],[role=tab],[role=link],[role=searchbox],[role=combobox],[role=textbox],[role=menuitem],[role=option],[role=gridcell] a,[aria-expanded],[aria-haspopup],[tabindex="0"],[data-uia],[data-uia*="card" i],[data-uia*="title" i],[data-testid*="card" i],[data-testid*="title" i],[class*="title-card" i],[class*="slider-refocus" i]'
 const searchTriggerRe=/\bsearch\b|search[-_ ]?(tab|btn|button|icon|launcher|toggle|trigger)|magnifying/i
 const searchInputRe=/\b(search|find|query|titles?|genres?|filter)\b/i
 const interactiveUiaRe=/(?:button|launcher|toggle|input|link|profile|search|play|tab|card|item|option|menu)/i
@@ -1294,6 +1294,8 @@ async function run(m:any,signal:AbortSignal){
   let playback:PlaybackState|undefined
   let alreadyCompleted=false
   let inspected:Record<string,unknown>|undefined
+  let findMatches:Array<{el:HTMLElement,text:string,score:number}>=[]
+  let findQuery=''
   let outcomeSummary:string|undefined=a.op==='wait_condition'&&a.condition==='media_ready'?'Playback available for '+a.target:undefined
   let el=target as HTMLElement
   if(a.op==='search'&&!el){
@@ -1485,6 +1487,47 @@ async function run(m:any,signal:AbortSignal){
    targetEl.dispatchEvent(new KeyboardEvent('keyup',{key:keyStr,code:meta.code,keyCode:meta.vk,which:meta.vk,bubbles:true}))
    try{await wait(()=>domVersion!==beforeVer,signal,350)}catch{}
    outcomeSummary='Pressed '+a.key
+  }else if(a.op==='find_in_page'){
+   findQuery=a.query.trim()
+   const normQ=findQuery.toLowerCase().replace(/[:\-–—'’!?.,]+/g,' ').replace(/\s+/g,' ').trim()
+   const qTokens=normQ.split(' ').filter(t=>t.length>=2)
+   const seenEls=new Set<Element>()
+   const scored:Array<{el:HTMLElement,text:string,score:number}>=[]
+   const scanSel='a,button,[role=button],[role=link],[role=option],[role=tab],[data-uia*="card" i],[class*="title-card" i],img[alt],[aria-label],h1,h2,h3,h4,article,section,p,span,li'
+   for(const node of queryAllDeep<HTMLElement>(scanSel,2000)){
+    if(node.closest(privateZone))continue
+    const raw=(node.getAttribute('aria-label')||(node instanceof HTMLImageElement?node.alt:'')||node.textContent||'').trim()
+    if(!raw||raw.length>240||sensitive.test(raw))continue
+    const normRaw=raw.toLowerCase().replace(/[:\-–—'’!?.,]+/g,' ').replace(/\s+/g,' ').trim()
+    if(!normRaw)continue
+    let score=0
+    if(normQ&&normRaw===normQ)score=100
+    else if(normQ&&normRaw.includes(normQ))score=80
+    else if(qTokens.length>0){
+     let hits=0
+     for(const tok of qTokens)if(normRaw.includes(tok))hits++
+     if(hits===qTokens.length)score=60
+     else if(hits>0&&hits>=Math.ceil(qTokens.length/2))score=20+hits*10
+    }
+    if(score<=0)continue
+    const clickable=node.closest<HTMLElement>('a[href],button,[role=button],[role=link],[role=option],[role=tab],[tabindex="0"]')
+    const targetNode=clickable||node
+    if(seenEls.has(targetNode))continue
+    seenEls.add(targetNode)
+    const display=clean(raw,110)
+    if(!display)continue
+    scored.push({el:targetNode,text:display,score:score+(clickable?5:0)})
+   }
+   scored.sort((x,y)=>y.score-x.score||x.text.length-y.text.length)
+   findMatches=scored.slice(0,8)
+   if(findMatches.length>0){
+    const best=findMatches[0].el
+    try{best.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'})}catch{}
+    if(m.overlay)showClick(best)
+    outcomeSummary=`Found ${findMatches.length} match(es) for "${clean(findQuery,60)}"`
+   }else{
+    outcomeSummary=`No DOM matches for "${clean(findQuery,60)}"`
+   }
   }else if(a.op==='scroll'){
    const y=scrollY
    const maxWinY=Math.max(0,document.documentElement.scrollHeight-innerHeight)
@@ -1633,6 +1676,14 @@ async function run(m:any,signal:AbortSignal){
     :playback?.playing
      ?`Playing (${playback.currentTime}s${playback.duration?' / '+playback.duration+'s':''}, ${playback.playbackRate??1}x, readyState=${playback.readyState})`
      :`Not playing (paused=${playback?.paused??true}, readyState=${playback?.readyState??0})`
+  }else if(a.op==='find_in_page'){
+   const refByEl=new Map<HTMLElement,string>()
+   for(const [id,info] of refs.entries())refByEl.set(info.e,id)
+   const lines=findMatches.map(mItem=>{
+    const rid=refByEl.get(mItem.el)
+    return (rid?rid+' ':'')+mItem.text
+   })
+   text=lines.length?`Ctrl+F "${clean(findQuery,60)}" (${lines.length} match(es)):\n`+lines.join('\n'):`Ctrl+F "${clean(findQuery,60)}": no matches in DOM.`
   }else if(a.op==='hover'||a.op==='press_key'||a.op==='wait_condition'){
    headings=extractHeadings(6)
    text=outcomeSummary||pageTitle

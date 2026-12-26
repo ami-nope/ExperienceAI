@@ -17,19 +17,53 @@ func isProtectedModalText(text string) bool {
 	return protectedModalTextRe.MatchString(text)
 }
 
-// Compare whole labels only. A dropped final g (e.g. "runnin" vs "running")
-// is allowed on a multi-word title with all other words intact. Never rewrite
-// the user's search or accept a substring inside a different movie title.
-func mediaLabel(s string) string { return strings.Join(strings.Fields(strings.ToLower(s)), " ") }
+// Compare whole titles only. Normalize punctuation and sequel numbers
+// ("Dune: Part Two" == "Dune part 2"), support exact multi-word initialisms
+// ("BB" == "Breaking Bad"), and tolerate a single small speech/typo edit on
+// same-word-count multi-word titles without accepting extra-word titles like
+// "El Camino: A Breaking Bad Movie".
+var (
+	mediaPunctRe = regexp.MustCompile(`[:\-–—'’!?.,]+`)
+	mediaNumWord = map[string]string{
+		"one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+		"six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+		"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9",
+	}
+)
+
+func mediaLabel(s string) string {
+	cleaned := mediaPunctRe.ReplaceAllString(strings.ToLower(s), " ")
+	fields := strings.Fields(cleaned)
+	for i, w := range fields {
+		if d, ok := mediaNumWord[w]; ok {
+			fields[i] = d
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
 func mediaMatch(query, label string) int {
 	q, l := mediaLabel(query), mediaLabel(label)
-	if q == "" {
+	if q == "" || l == "" {
 		return 0
 	}
 	if q == l {
 		return 2
 	}
 	a, b := strings.Fields(q), strings.Fields(l)
+	// Exact initialism match (e.g. "BB" -> "Breaking Bad", never extra-word titles).
+	if len(a) == 1 && len(a[0]) >= 2 && len(a[0]) == len(b) && len(b) >= 2 {
+		matchInit := true
+		for i, w := range b {
+			if len(w) == 0 || w[0] != a[0][i] {
+				matchInit = false
+				break
+			}
+		}
+		if matchInit {
+			return 1
+		}
+	}
 	if len(a) < 2 || len(a) != len(b) {
 		return 0
 	}
@@ -38,10 +72,15 @@ func mediaMatch(query, label string) int {
 		if w == b[i] {
 			continue
 		}
-		if !strings.HasSuffix(w, "in") || len(w) < 4 || w+"g" != b[i] {
-			return 0
+		if strings.HasSuffix(w, "in") && len(w) >= 4 && w+"g" == b[i] {
+			changes++
+			continue
 		}
-		changes++
+		if len(w) >= 4 && len(b[i]) >= 4 && editDistanceOne(w, b[i]) {
+			changes++
+			continue
+		}
+		return 0
 	}
 	if changes == 1 {
 		return 1

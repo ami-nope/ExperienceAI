@@ -991,7 +991,7 @@ func validCommand(requested command) bool {
 			"navigate", "find_elements", "click_element", "select_profile", "search", "wait_transition", "read_visible_text",
 			"read_article", "read_title", "read_headings", "find_section", "list_tabs", "switch_tab", "open_tab",
 			"scroll", "select_option", "insert_text", "go_back", "go_forward", "read_tables", "read_links",
-			"check_playback", "play_media", "set_playback_rate", "capture_tab",
+			"check_playback", "play_media", "set_playback_rate", "capture_tab", "find_in_page",
 			"observe", "find_controls", "inspect_element", "read_content", "read_section",
 			"hover_element", "expand_element", "focus_element", "press_allowed_key", "wait_for_condition",
 			"extract_structured", "scroll_to", "read_tab", "close_tab") {
@@ -1015,8 +1015,12 @@ func validCommand(requested command) bool {
 		switch op {
 		case "navigate", "open_tab":
 			return safeHTTPURL(requested.URL)
-		case "search":
-			return strings.TrimSpace(requested.Query) != "" && len(requested.Query) <= 512 && !containsCredentialKeyword(requested.Query)
+		case "search", "find_in_page":
+			q := strings.TrimSpace(requested.Query)
+			if q == "" && op == "find_in_page" {
+				q = strings.TrimSpace(requested.Target)
+			}
+			return q != "" && len(q) <= 512 && !containsCredentialKeyword(q)
 		case "click_element", "select_profile", "find_section", "read_section", "hover_element", "expand_element", "focus_element", "inspect_element":
 			if strings.TrimSpace(requested.ElementID) != "" {
 				return len(requested.ElementID) <= 160 && !containsCredentialKeyword(requested.ElementID)

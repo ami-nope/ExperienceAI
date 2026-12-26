@@ -479,6 +479,15 @@ internal sealed class NativeBrowserAutomationCapability(
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
     private readonly IBrowserAutomationBackend _backend = backend ?? new Win32BrowserAutomationBackend(windowManager, apps);
+    private string? _lastFocusedTaskKey;
+    private long _lastFocusTick;
+    private static readonly string[] InteractiveForegroundOps =
+    [
+        "navigate", "switch_tab", "search", "click_element", "select_profile",
+        "play_media", "set_playback_rate", "insert_text", "find_in_page", "capture_tab"
+    ];
+    private static readonly string[] ChromiumWindowNames =
+        ["brave", "chrome", "edge", "vivaldi", "opera", "chromium", "arc"];
 
     internal async Task<CommandReply> ExecuteAsync(RemoteCommand command, CancellationToken cancellationToken)
     {
@@ -487,7 +496,7 @@ internal sealed class NativeBrowserAutomationCapability(
             "navigate" or "find_elements" or "click_element" or "select_profile" or "search" or "wait_transition" or "read_visible_text" or
             "read_article" or "read_title" or "read_headings" or "find_section" or "list_tabs" or "switch_tab" or "open_tab" or
             "scroll" or "select_option" or "insert_text" or "go_back" or "go_forward" or "read_tables" or "read_links" or
-            "check_playback" or "play_media" or "set_playback_rate" or "capture_tab" or
+            "check_playback" or "play_media" or "set_playback_rate" or "capture_tab" or "find_in_page" or
             "observe" or "find_controls" or "inspect_element" or "read_content" or "read_section" or
             "hover_element" or "expand_element" or "focus_element" or "press_allowed_key" or "wait_for_condition" or
             "extract_structured" or "scroll_to" or "read_tab" or "close_tab"))
@@ -507,6 +516,12 @@ internal sealed class NativeBrowserAutomationCapability(
         }
         if (op == "search" && ContainsCredentialTerm(command.Query ?? command.Text))
             return Failure(command, "Credential-related queries are blocked.", "sensitive_field_blocked");
+        if (op == "find_in_page")
+        {
+            var findQuery = command.Query ?? command.Target;
+            if (string.IsNullOrWhiteSpace(findQuery) || ContainsCredentialTerm(findQuery))
+                return Failure(command, "find_in_page requires a non-sensitive query.", "sensitive_field_blocked");
+        }
         if (op is "click_element" or "select_profile" or "find_section" or "switch_tab" && ContainsCredentialTerm(command.ElementName ?? command.Target))
             return Failure(command, "Interacting with credential fields is blocked.", "sensitive_field_blocked");
         if (op is "insert_text" or "select_option" &&
@@ -516,6 +531,8 @@ internal sealed class NativeBrowserAutomationCapability(
         BrowserDomResult res;
         if (_backend is Win32BrowserAutomationBackend)
         {
+            if (BrowserCompanion.ExecuteOverride is null)
+                await EnsureInteractiveBrowserForegroundAsync(command, op, cancellationToken).ConfigureAwait(false);
             res = await BrowserCompanion.ExecuteAsync(command, cancellationToken).ConfigureAwait(false);
             // NO silent fallback. Only fall back to legacy Win32 when explicitly authorized and safe.
             var canExplicitFallback = !res.Success &&
@@ -599,6 +616,40 @@ internal sealed class NativeBrowserAutomationCapability(
 
         return new CommandReply(command.Id, true, res.Message, data,
             WindowActivationMs: res.WindowActivationMs);
+    }
+
+    private async Task EnsureInteractiveBrowserForegroundAsync(RemoteCommand command, string op, CancellationToken cancellationToken)
+    {
+        if (!InteractiveForegroundOps.Contains(op))
+            return;
+        var taskKey = string.IsNullOrEmpty(command.TaskId) ? null : command.TaskId;
+        var now = Environment.TickCount64;
+        var force = op == "capture_tab";
+        if (!force && taskKey is not null && string.Equals(_lastFocusedTaskKey, taskKey, StringComparison.Ordinal))
+            return;
+        if (!force && taskKey is null && _lastFocusTick > 0 && now - _lastFocusTick < 6000)
+            return;
+        try
+        {
+            var candidates = !string.IsNullOrWhiteSpace(command.Browser) &&
+                             !string.Equals(command.Browser, "default", StringComparison.OrdinalIgnoreCase) &&
+                             !string.Equals(command.Browser, "firefox", StringComparison.OrdinalIgnoreCase)
+                ? new[] { command.Browser.Trim().ToLowerInvariant() }
+                : ChromiumWindowNames;
+            foreach (var app in candidates)
+            {
+                var win = windowManager.FindMatchingWindow(app, null);
+                if (win is null) continue;
+                await windowManager.ActivateAndVerifyAsync(win, TimeSpan.FromMilliseconds(350), cancellationToken).ConfigureAwait(false);
+                _lastFocusedTaskKey = taskKey;
+                _lastFocusTick = Environment.TickCount64;
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+        {
+            // Foreground activation is best-effort for EXPaiBr; never block DOM dispatch if Windows resists focus.
+        }
     }
 
     private static bool ContainsCredentialTerm(string? text)

@@ -435,3 +435,90 @@ func TestMediaRunDoesNotAutoDismissProtectedLoginDialog(t *testing.T) {
 		t.Fatalf("must NOT auto-dismiss protected sign-in dialog")
 	}
 }
+
+func TestMediaMatchSmartEquivalenceAndFindInPageValidation(t *testing.T) {
+	if mediaMatch("Dune part two", "Dune: Part Two") != 2 {
+		t.Fatalf("expected punctuation+number match for Dune part two")
+	}
+	if mediaMatch("Dune part 2", "Dune: Part II") != 2 {
+		t.Fatalf("expected Roman numeral match for Dune part 2")
+	}
+	if mediaMatch("June part two", "Dune: Part Two") != 1 {
+		t.Fatalf("expected 1-char speech/typo match for June part two")
+	}
+	if mediaMatch("BB", "Breaking Bad") != 1 {
+		t.Fatalf("expected exact initialism match for BB")
+	}
+	if mediaMatch("Breaking Bad", "El Camino: A Breaking Bad Movie") != 0 {
+		t.Fatalf("must NOT match extra-word title El Camino")
+	}
+	if !validCommand(command{Command: "browser_dom_action", Operation: "find_in_page", Query: "Dune"}) {
+		t.Fatalf("expected valid find_in_page command to pass validation")
+	}
+	if validCommand(command{Command: "browser_dom_action", Operation: "find_in_page", Query: "password"}) {
+		t.Fatalf("expected credential find_in_page command to be rejected")
+	}
+}
+
+func TestUnifiedBrowserAgentProactivelyCapturesAndInspectsFrame(t *testing.T) {
+	var sawCapture atomic.Bool
+	var sawVisualHintInPlanner atomic.Bool
+	var reqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 8192)
+		n, _ := r.Body.Read(buf)
+		raw := string(buf[:n])
+		idx := reqCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(raw, "input_image") {
+			_, _ = w.Write([]byte(`{"id":"vis1","output":[{"type":"message","content":[{"type":"output_text","text":"Visible poster card Dune: Part Two is centered in the grid."}]}],"usage":{"input_tokens":80,"output_tokens":20,"total_tokens":100}}`))
+			return
+		}
+		if strings.Contains(raw, "Dune: Part Two") && strings.Contains(raw, "Visual observation") {
+			sawVisualHintInPlanner.Store(true)
+		}
+		if idx <= 3 {
+			_, _ = w.Write([]byte(`{"id":"pl1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"finish\":{\"result\":\"Found Dune: Part Two\",\"evidence\":\"Poster card Dune: Part Two visible\",\"verified\":true}}"}]}],"usage":{"input_tokens":60,"output_tokens":20,"total_tokens":80}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"pl2","output":[{"type":"message","content":[{"type":"output_text","text":"{\"ask_user\":\"done\"}"}]}],"usage":{"input_tokens":20,"output_tokens":10,"total_tokens":30}}`))
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "observe":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-sparse",
+				"page_url":       "https://unfamiliar.example/",
+				"page_title":     "Movies",
+				"world":          map[string]any{"stateHash": "h-sparse"},
+				"elements":       []map[string]any{{"name": "Search", "role": "button", "automationId": "e1", "enabled": true}},
+			})}, true, nil
+		case "capture_tab":
+			sawCapture.Store(true)
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"frame":   map[string]any{"captureID": "cap-1", "width": 800, "height": 600, "hash": "fh1", "image": "aGVsbG8="},
+				"changed": true,
+			})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-vis-watch", "On https://unfamiliar.example/ inspect the movie posters", time.Now())
+	b.runVisualTask(task)
+	if !sawCapture.Load() {
+		t.Fatalf("expected proactive capture_tab on sparse DOM page")
+	}
+	if !sawVisualHintInPlanner.Load() {
+		t.Fatalf("expected visual inspection hint passed into planner prompt")
+	}
+}

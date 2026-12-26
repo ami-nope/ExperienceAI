@@ -9,6 +9,8 @@ test('closed registry and bounded plans',()=>{
  assert.ok(!plan.safeParse(Array(9).fill({op:'read'})).success)
  assert.ok(step.safeParse({op:'headings'}).success)
  assert.ok(step.safeParse({op:'section',target:'Glossary'}).success)
+ assert.ok(step.safeParse({op:'find_in_page',query:'Dune'}).success)
+ assert.ok(!step.safeParse({op:'find_in_page',query:'password'}).success)
 })
 
 test('tab, trusted sites, and persistent Browser Autopilot binding',()=>{

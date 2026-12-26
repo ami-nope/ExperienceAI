@@ -228,6 +228,13 @@ async function dispatchObserved(a:Step,signal:AbortSignal,id:string|undefined,ap
  }
 }
 
+async function focusTabWindow(tabId:number){
+ try{
+  const updated=await chrome.tabs.update(tabId,{active:true})
+  if(updated?.windowId!=null)await chrome.windows.update(updated.windowId,{focused:true})
+ }catch{}
+}
+
 async function execute(a:Step,signal:AbortSignal){
  if(a.op==='tabs'){
   const tabs=await list(p)
@@ -267,6 +274,7 @@ async function execute(a:Step,signal:AbortSignal){
   const dest=await check(p,destId);signal.throwIfAborted()
   await chrome.tabs.update(destId,{active:true})
   if(!(await check(p,destId)).active)throw new BrowserActionError('action_verification_failed','Tab switch not verified')
+  await focusTabWindow(destId)
   p.tab=destId;p.origin=site(dest.url);save()
   s.observed={controls:[],text:clean(dest.title||''),url:p.origin,title:clean(dest.title||''),tabId:destId,readyMs:0,queryMs:0,actionMs:0,verifyMs:0,loading:false,dialogs:0}
   s.result='Switched to '+(clean(dest.title||'')||p.origin)
@@ -281,6 +289,7 @@ async function execute(a:Step,signal:AbortSignal){
    p.tab=existing.id;p.origin=site(existing.url)||targetOrigin;save()
    const normPath=(raw?:string)=>{try{const u=new URL(raw||'');return u.origin+u.pathname.replace(/\/+$/,'')+u.search}catch{return ''}}
    if(site(existing.url)===targetOrigin&&existing.status!=='loading'&&normPath(existing.url)===normPath(a.url)){
+    await focusTabWindow(existing.id)
     const ev=await observe({op:'status'},signal)
     ev.tabId=existing.id
     ev.alreadyCompleted=true
@@ -351,7 +360,7 @@ async function execute(a:Step,signal:AbortSignal){
   // Keep original primary tab intact when opening background research tabs.
   const ev=a.op==='open'
    ?await dom({...p,tab:navigating,origin:site(dest.url)},{op:'observe'},run,signal)
-   :await (async()=>{p.tab=navigating;p.origin=site(dest.url);save();return observe({op:'status'},signal)})()
+   :await (async()=>{p.tab=navigating;p.origin=site(dest.url);save();await focusTabWindow(navigating);return observe({op:'status'},signal)})()
   ev.transitionMs=transitionMs
   await attachDocumentIdentity(ev,navigating,generation)
   if(navBlocker&&dest.status==='loading'){
@@ -366,6 +375,7 @@ async function execute(a:Step,signal:AbortSignal){
   await waitForUser('Capture the visible tab locally?',signal)
   await capture(signal);return
  }else if(a.op==='capture_tab'){
+  await focusTabWindow(tab)
   const f=await frame(p,signal,isAutopilot())
   await boundary(signal)
   const changed=f.hash!==lastFrame
@@ -418,7 +428,11 @@ async function execute(a:Step,signal:AbortSignal){
   s.observed=nav.evidence;s.title=nav.evidence.title;s.result='Opened '+target.name
   return
  }
+ if(a.op==='search'||a.op==='find_in_page'){
+  await focusTabWindow(tab)
+ }
  if(a.op==='select_profile'){
+  await focusTabWindow(tab)
   const needle=a.target.toLowerCase()
   const positional=needle==='leftmost'||needle==='any'
   const eligible=(c:Control)=>c.kind==='profile'&&c.region!=='chrome'&&!c.state?.disabled&&!danger.test(c.name)&&
@@ -660,6 +674,7 @@ async function execute(a:Step,signal:AbortSignal){
   return
  }
  if(a.op==='play_media'){
+  await focusTabWindow(tab)
   await boundary(signal);phase('Executing')
   const nav=await dispatchNavigationSafe(p,a,run,signal,undefined,isAutopilot(),++generation)
   await boundary(signal)
@@ -715,6 +730,7 @@ function remotePlan(m:Request):Step[]{
   case 'play_media':return [{op:'play_media',...(m.target?{target:m.target}:{}),...(m.query?{detailsTitle:m.query}:{})}]
   case 'set_playback_rate':return [{op:'set_playback_rate',rate:Number(m.rate)}]
   case 'capture_tab':return [{op:'capture_tab'}]
+  case 'find_in_page':return [{op:'find_in_page',query:m.query||m.target||''}]
   case 'search':return [{op:'search',value:m.query||''}]
   case 'navigate':return [{op:'navigate',url:m.url||''}]
   default:return [{op:'click',...(m.target?{target:m.target}:{}),...(m.elementId?{elementId:m.elementId}:{}),...(m.group?{group:m.group}:{})}]
