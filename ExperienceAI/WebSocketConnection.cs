@@ -112,7 +112,7 @@ public sealed class WebSocketConnection
         await Task.Run(() => ReceiveLoopAsync(socket, cancellationToken), cancellationToken);
     }
 
-    private async Task ReceiveLoopAsync(WebSocket socket, CancellationToken cancellationToken)
+    internal async Task ReceiveLoopAsync(WebSocket socket, CancellationToken cancellationToken)
     {
         using var dispatchCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var sendLock = new SemaphoreSlim(1, 1);
@@ -128,21 +128,37 @@ public sealed class WebSocketConnection
             socket, dispatchQueue.Reader, dispatchCancellation.Token, sendLock);
         Func<byte[], Task> forwardBrowser = async data =>
         {
-            using var doc = JsonDocument.Parse(data);
-            var body = JsonSerializer.SerializeToUtf8Bytes(new { expaibr = doc.RootElement });
-            await sendLock.WaitAsync(dispatchCancellation.Token);
-            try { await socket.SendAsync(body, WebSocketMessageType.Text, true, dispatchCancellation.Token); }
-            finally { sendLock.Release(); }
+            if (socket.State != WebSocketState.Open || dispatchCancellation.IsCancellationRequested)
+                return;
+            var locked = false;
+            try
+            {
+                using var doc = JsonDocument.Parse(data);
+                var body = JsonSerializer.SerializeToUtf8Bytes(new { expaibr = doc.RootElement });
+                await sendLock.WaitAsync(dispatchCancellation.Token).ConfigureAwait(false);
+                locked = true;
+                if (socket.State != WebSocketState.Open) return;
+                await socket.SendAsync(body, WebSocketMessageType.Text, true, dispatchCancellation.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                if (locked) sendLock.Release();
+            }
         };
         BrowserCompanion.SetVpsForward(forwardBrowser);
         Func<byte[], CancellationToken, Task<bool>> sendRaw = async (data, ct) =>
         {
             if (socket.State != WebSocketState.Open || dispatchCancellation.IsCancellationRequested)
                 return false;
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, dispatchCancellation.Token);
-            await sendLock.WaitAsync(linked.Token).ConfigureAwait(false);
+            var locked = false;
             try
             {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, dispatchCancellation.Token);
+                await sendLock.WaitAsync(linked.Token).ConfigureAwait(false);
+                locked = true;
                 if (socket.State != WebSocketState.Open) return false;
                 await socket.SendAsync(data, WebSocketMessageType.Text, true, linked.Token).ConfigureAwait(false);
                 return true;
@@ -153,7 +169,7 @@ public sealed class WebSocketConnection
             }
             finally
             {
-                sendLock.Release();
+                if (locked) sendLock.Release();
             }
         };
         Volatile.Write(ref _sendRaw, sendRaw);
@@ -165,7 +181,16 @@ public sealed class WebSocketConnection
                 if (payload is null)
                 {
                     dispatchCancellation.Cancel();
-                    await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, cancellationToken);
+                    if (socket.State == WebSocketState.CloseReceived)
+                    {
+                        try
+                        {
+                            await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, cancellationToken);
+                        }
+                        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException)
+                        {
+                        }
+                    }
                     break;
                 }
 
@@ -219,11 +244,21 @@ public sealed class WebSocketConnection
             BrowserCompanion.ClearVpsForward(forwardBrowser);
             dispatchCancellation.Cancel();
             dispatchQueue.Writer.TryComplete();
-            await dispatchWorker;
+            try
+            {
+                await dispatchWorker;
+            }
+            catch (OperationCanceledException) when (dispatchCancellation.IsCancellationRequested)
+            {
+            }
+            catch (WebSocketException) when (dispatchCancellation.IsCancellationRequested || socket.State != WebSocketState.Open)
+            {
+            }
             if (readOnlyTasks.Count > 0)
             {
                 try { await Task.WhenAll(readOnlyTasks); }
                 catch (OperationCanceledException) { }
+                catch (WebSocketException) when (dispatchCancellation.IsCancellationRequested || socket.State != WebSocketState.Open) { }
             }
         }
     }
@@ -255,8 +290,17 @@ public sealed class WebSocketConnection
         CancellationToken cancellationToken,
         SemaphoreSlim sendLock)
     {
-        await foreach (var command in commands.ReadAllAsync(cancellationToken))
-            await ProcessCommandAsync(socket, command, cancellationToken, sendLock);
+        try
+        {
+            await foreach (var command in commands.ReadAllAsync(cancellationToken))
+                await ProcessCommandAsync(socket, command, cancellationToken, sendLock);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (WebSocketException) when (cancellationToken.IsCancellationRequested || socket.State != WebSocketState.Open)
+        {
+        }
     }
 
     private RemoteCommand? DeserializeCommand(byte[] payload)

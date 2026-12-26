@@ -10,20 +10,28 @@ import {Workflow} from '../intelligence/workflows'
 
 const s=initial(),p=s.p
 let restored=false
+let appAuthorized=true
 
 const ready=(async()=>{
  const [local,session]=await Promise.all([
-  chrome.storage.local.get(['settings']),
+  chrome.storage.local.get(['settings','appAuthorized']),
   chrome.storage.session.get(['checkpoint','history'])
  ])
+ if(typeof local.appAuthorized==='boolean')appAuthorized=local.appAuthorized
  if(local.settings)Object.assign(p,local.settings)
- // Reconcile persisted Autopilot state with actual Chrome host permissions.
+ // Reconcile persisted Autopilot state with actual Chrome host permissions and ExperienceAI app authorization.
  const broadOK=await hasBroadPermission()
  p.autopilotGranted=broadOK
- if(p.mode==='Browser Autopilot'&&!broadOK){
+ if(broadOK&&appAuthorized){
+  p.armed=true
+  p.mode='Browser Autopilot'
+  s.error=''
+ }else if(p.mode==='Browser Autopilot'&&!broadOK){
   p.armed=false
   p.mode='Restricted'
-  s.error='Broad HTTP/HTTPS permission was revoked. Re-enable Browser Autopilot to resume.'
+  s.error='Broad HTTP/HTTPS permission is missing. Reload EXPaiBr to apply host permissions.'
+ }else if(!appAuthorized){
+  p.armed=false
  }
  if(Array.isArray(session.history))s.history=session.history
  if(session.checkpoint&&p.armed){
@@ -32,6 +40,25 @@ const ready=(async()=>{
  }
  await refreshCurrentTabStatus()
 })()
+
+async function applyAppAuthorization(authorized:boolean){
+ appAuthorized=authorized
+ void chrome.storage.local.set({appAuthorized})
+ if(authorized){
+  const broadOK=await hasBroadPermission()
+  p.autopilotGranted=broadOK
+  if(broadOK){
+   p.armed=true
+   p.mode='Browser Autopilot'
+   s.error=''
+   save()
+  }
+ }else{
+  stop(true)
+  p.armed=false
+  save()
+ }
+}
 
 async function refreshCurrentTabStatus(){
  try{
@@ -263,7 +290,7 @@ async function execute(a:Step,signal:AbortSignal){
   }
  }
  const allowCreate=a.op==='open'||a.op==='navigate'
- const t=await resolveTargetTab(p,allowCreate)
+ const t=await resolveTargetTab(p,allowCreate,a.op==='navigate')
  const tab=t.id!
  await boundary(signal)
  s.provider='Native DOM'
@@ -719,12 +746,13 @@ async function start(text:string,m?:Request,remaining?:Step[]){
  Object.assign(s,{running:true,started:Date.now(),objective:text,error:'',lastErrorCode:'',executionBackend:'expaibr_dom',result:'',index:0,steps:[],events:[],usage:[],frames:0,learned:false,observed:undefined,provider:'Native DOM'})
  phase('Queued')
  try{
+  const tabIndependent=!!m&&(m.operation==='list_tabs'||m.operation==='switch_tab'||m.operation==='read_tab'||m.operation==='close_tab')
   const allowCreate=m?m.operation==='navigate'||m.operation==='open_tab':/^open\s/i.test(text)
-  const original=await resolveTargetTab(p,allowCreate)
+  const original=tabIndependent?undefined:await resolveTargetTab(p,allowCreate,m?.operation==='navigate')
   await boundary(signal)
   enforce(text,[])
   if(/^watch$/i.test(text)&&!m){
-   if(!s.connected||!original.active||p.capture==='Off')throw Error('Connect ExperienceAI, select the authorized tab and enable capture.')
+   if(!original||!s.connected||!original.active||p.capture==='Off')throw Error('Connect ExperienceAI, select the authorized tab and enable capture.')
    await waitForUser('Sample the foreground browser window locally 4 times using Windows Visual Autopilot?',signal)
    const target=await check(p,p.tab)
    if(!target.active||target.url!==original.url)throw Error('Active tab changed')
@@ -753,7 +781,7 @@ async function start(text:string,m?:Request,remaining?:Step[]){
    enforce(text,s.steps)
    const persist=!m&&!s.steps.some(x=>'value'in x||'url'in x)&&!text.includes('://')
    const checkpoint=async()=>{if(persist)await chrome.storage.session.set({checkpoint:{steps:s.steps,index:s.index,objective:s.objective}})}
-   const startOrigin=site(original.url||'')
+   const startOrigin=site(original?.url||'')
    await Promise.all([checkpoint(),startOrigin&&!m?workflow.load(startOrigin,s.steps):undefined])
    for(const a of s.steps){
     await boundary(signal)
@@ -855,15 +883,17 @@ const reconnect=connect(
    vpsMs:h.vpsMs
   })
   if(!h.connected&&(remote||parentTask))stop()
+  if(h.browserAuthorized!==undefined&&h.browserAuthorized!==appAuthorized)void applyAppAuthorization(h.browserAuthorized)
   update()
  },
  m=>{
+  if(m.kind==='auth'){void applyAppAuthorization(m.authorized);return}
   if(m.kind==='task_end'&&m.id===parentTask){
    task?.abort()
    s.phase=m.phase==='completed'?'Completed':m.phase==='cancelled'?'Cancelled':m.phase==='partially_completed'?'Partially completed':'Failed'
    endTask()
   }
-  if(m.kind==='stop')stop(true)
+  if(m.kind==='stop')stop(m.disarm??false)
   if(m.kind==='cancel'&&m.id===remote)stop()
   if(m.kind==='execute'){
    const text=m.operation+' '+(m.target||m.query||'')

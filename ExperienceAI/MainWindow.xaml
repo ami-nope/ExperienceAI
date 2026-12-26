@@ -209,6 +209,9 @@
                                     <TextBlock Style="{StaticResource Note}" Text="No screenshots for ordinary native commands"/>
                                 </DockPanel>
                                 <TextBlock Style="{StaticResource Note}" Margin="0,8,0,0" Text="No shell or arbitrary command execution. Shutdown and restart require local approval."/>
+                                <CheckBox x:Name="BrowserAccessCheckBox" Content="Allow browser automation (always)"
+                                          IsChecked="True" Foreground="#DEEAF3" FontSize="12.5" Margin="0,9,0,0"
+                                          Checked="BrowserAccessCheckBox_Changed" Unchecked="BrowserAccessCheckBox_Changed"/>
                                 <Button x:Name="ConfigureNativeButton" Content="Settings (apps, downloads &amp; documents)"
                                         Click="ConfigureNative_Click" Margin="0,11,0,0"
                                         Background="#192F40" BorderBrush="#345066" Foreground="#DAE9F6"/>

@@ -64,7 +64,7 @@ export function describeTabStatus(p:Settings,tab?:chrome.tabs.Tab){
  return p.tab===tab.id&&p.origin===origin?'Authorized':'Restricted'
 }
 
-export async function resolveTargetTab(p:Settings,allowCreateBackground=false){
+export async function resolveTargetTab(p:Settings,allowCreateBackground=false,preferVisible=false){
  if(p.mode==='Restricted'){
   if(!p.tab)throw Error('Authorize a tab from the EXPaiBr toolbar icon first.')
   return check(p,p.tab)
@@ -87,7 +87,11 @@ export async function resolveTargetTab(p:Settings,allowCreateBackground=false){
   return candidate
  }
  if(allowCreateBackground&&p.mode==='Browser Autopilot'&&p.autopilotGranted){
-  const created=await chrome.tabs.create({active:false,url:'about:blank'})
+  if(preferVisible&&focused?.id&&!focused.incognito&&!site(focused.url||'')&&(!focused.url||/^(about:blank|(chrome|brave|edge|vivaldi|opera):\/\/newtab\/?)/i.test(focused.url))){
+   p.tab=focused.id;p.origin=''
+   return focused
+  }
+  const created=await chrome.tabs.create({active:preferVisible,url:'about:blank'})
   p.tab=created.id!;p.origin=''
   return created
  }

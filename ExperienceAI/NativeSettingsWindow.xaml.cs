@@ -125,6 +125,7 @@ public partial class NativeSettingsWindow : Window
                 ApplicationPaths = applicationPaths,
                 DocumentFolder = documentFolder,
                 ScreenshotFolder = screenshotFolder,
+                BrowserAccessAuthorized = _settings.Current.BrowserAccessAuthorized,
                 Routines = routines
             });
             DialogResult = true;

@@ -1049,6 +1049,20 @@ func (b *bridge) validateAndBuildBrowserCommand(action browserAgentAction, world
 	return cmd, targetLabel, nil
 }
 
+func requestedChromiumBrowserApp(objective string) string {
+	lower := strings.ToLower(objective)
+	switch {
+	case strings.Contains(lower, "brave"):
+		return "brave"
+	case strings.Contains(lower, "chrome"):
+		return "chrome"
+	case strings.Contains(lower, "edge"):
+		return "edge"
+	default:
+		return ""
+	}
+}
+
 func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c taskClassification) {
 	maxDur := b.visualAICfg.browserAgentMaxDuration
 	if maxDur <= 0 || maxDur > 180*time.Second {
@@ -1376,13 +1390,47 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			finishPartialOrFail(state, err.Error(), reason)
 			return
 		}
+		// If the user explicitly asked to launch a Chromium browser and the extension isn't connected yet,
+		// launch the browser once, wait briefly for EXPaiBr to connect, and retry list_tabs.
+		if !tabsReply.OK && tabsReply.ErrorCode == "extension_disconnected" {
+			if browserApp := requestedChromiumBrowserApp(objective); browserApp != "" {
+				launchCmd := command{Command: "launch_application", App: browserApp}
+				if validCommand(launchCmd) {
+					var launchReply commandReply
+					var launchErr error
+					if b.visualExecutor != nil {
+						launchReply, _, launchErr = b.visualExecutor(agentCtx, task.deviceID, launchCmd)
+					} else {
+						launchReply, _, launchErr = b.sendCommandWithMode(agentCtx, task.deviceID, launchCmd, nativeCommandDeadline, true)
+					}
+					if launchErr == nil && launchReply.OK {
+						deadline := time.Now().Add(4 * time.Second)
+						for time.Now().Before(deadline) && agentCtx.Err() == nil {
+							if conn, _, _ := b.deviceBrowserStatus(task.deviceID); conn {
+								break
+							}
+							select {
+							case <-agentCtx.Done():
+							case <-time.After(250 * time.Millisecond):
+							}
+						}
+						tabsReply, tabsData, _, err = execStep(command{Operation: "list_tabs"}, "fast_path_retry_list_tabs", "none")
+						if err != nil {
+							state, reason := classifyStepError(agentCtx, err, false, false)
+							finishPartialOrFail(state, err.Error(), reason)
+							return
+						}
+					}
+				}
+			}
+		}
 		if !tabsReply.OK && (tabsReply.ErrorCode == "extension_disconnected" || tabsReply.ErrorCode == "browser_authorization_missing" || tabsReply.ErrorCode == "permission_denied") {
 			finishPartialOrFail("failed", tabsReply.Message, tabsReply.ErrorCode)
 			return
 		}
+		var foundID int
+		var foundActive bool
 		if tabsReply.OK {
-			var foundID int
-			var foundActive bool
 			for _, tb := range tabsData.Tabs {
 				if originHostMatches(tb.Origin, c.TargetSite) {
 					foundID = tb.ID
@@ -1390,49 +1438,49 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					break
 				}
 			}
-			if foundID > 0 {
-				if !foundActive {
-					sw, _, _, switchErr := execStep(command{Operation: "switch_tab", Value: foundID}, "fast_path_switch_tab", "none")
-					if switchErr != nil || !sw.OK {
-						finishPartialOrFail("failed", "Could not switch to the requested site.", "switch_failed")
-						return
-					}
+		}
+		if foundID > 0 {
+			if !foundActive {
+				sw, _, _, switchErr := execStep(command{Operation: "switch_tab", Value: foundID}, "fast_path_switch_tab", "none")
+				if switchErr != nil || !sw.OK {
+					finishPartialOrFail("failed", "Could not switch to the requested site.", "switch_failed")
+					return
 				}
-				world.Memory.addFact("Reused tab for " + c.TargetSite)
+			}
+			world.Memory.addFact("Reused tab for " + c.TargetSite)
+			setMilestone(cp, "site_opened", "verified", c.TargetSite)
+			cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:resolve_tab")
+		} else {
+			navReply, navData, _, navErr := execStep(command{Operation: "navigate", URL: c.TargetSite}, "fast_path_navigate", "none")
+			if navErr == nil && navReply.OK {
+				world.Memory.addFact("Opened " + firstNonEmpty(navData.PageTitle, c.TargetSite))
 				setMilestone(cp, "site_opened", "verified", c.TargetSite)
-				cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:resolve_tab")
+				cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:navigate")
 			} else {
-				navReply, navData, _, navErr := execStep(command{Operation: "navigate", URL: c.TargetSite}, "fast_path_navigate", "none")
-				if navErr == nil && navReply.OK {
-					world.Memory.addFact("Opened " + firstNonEmpty(navData.PageTitle, c.TargetSite))
-					setMilestone(cp, "site_opened", "verified", c.TargetSite)
-					cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:navigate")
+				navCode := "transport_error"
+				navMsg := "navigation failed"
+				if navErr != nil {
+					navMsg = navErr.Error()
 				} else {
-					navCode := "transport_error"
-					navMsg := "navigation failed"
-					if navErr != nil {
-						navMsg = navErr.Error()
-					} else {
-						navCode = firstNonEmpty(navReply.ErrorCode, "page_loading")
-						navMsg = navReply.Message
-					}
-					world.Memory.recordAction(browserActionRecord{
-						Turn: 0, Approach: world.Memory.CurrentApproach, Operation: "navigate", Target: c.TargetSite,
-						OK: false, ErrorCode: navCode, Summary: navMsg, StateHash: world.StateHash,
-					})
-					// Reconcile destination tab instead of discarding evidence when readiness failed after navigation.
-					recTabs, recTabsData, _, recErr := execStep(command{Operation: "list_tabs"}, "reconcile_after_navigate_list", "none")
-					if recErr == nil && recTabs.OK {
-						for _, tb := range recTabsData.Tabs {
-							if originHostMatches(tb.Origin, c.TargetSite) {
-								if !tb.Active {
-									_, _, _, _ = execStep(command{Operation: "switch_tab", Value: tb.ID}, "reconcile_after_navigate_switch", "none")
-								}
-								world.TabID = tb.ID
-								world.Memory.addFact("Reconciled destination tab for " + c.TargetSite)
-								setMilestone(cp, "site_opened", "verified", c.TargetSite)
-								break
+					navCode = firstNonEmpty(navReply.ErrorCode, "page_loading")
+					navMsg = navReply.Message
+				}
+				world.Memory.recordAction(browserActionRecord{
+					Turn: 0, Approach: world.Memory.CurrentApproach, Operation: "navigate", Target: c.TargetSite,
+					OK: false, ErrorCode: navCode, Summary: navMsg, StateHash: world.StateHash,
+				})
+				// Reconcile destination tab instead of discarding evidence when readiness failed after navigation.
+				recTabs, recTabsData, _, recErr := execStep(command{Operation: "list_tabs"}, "reconcile_after_navigate_list", "none")
+				if recErr == nil && recTabs.OK {
+					for _, tb := range recTabsData.Tabs {
+						if originHostMatches(tb.Origin, c.TargetSite) {
+							if !tb.Active {
+								_, _, _, _ = execStep(command{Operation: "switch_tab", Value: tb.ID}, "reconcile_after_navigate_switch", "none")
 							}
+							world.TabID = tb.ID
+							world.Memory.addFact("Reconciled destination tab for " + c.TargetSite)
+							setMilestone(cp, "site_opened", "verified", c.TargetSite)
+							break
 						}
 					}
 				}
@@ -1524,6 +1572,8 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			}
 			if targetTabID > 0 {
 				_, _, _, _ = execStep(command{Operation: "switch_tab", Value: targetTabID}, "agent_reconnect_switch_tab", "none")
+			} else if c.TargetSite != "" {
+				_, _, _, _ = execStep(command{Operation: "navigate", URL: c.TargetSite}, "agent_reconnect_navigate", "none")
 			}
 		}
 		recObsReply, recObsData, _, recObsErr := execStep(command{Operation: "observe"}, "agent_reconnect_observe", "none")

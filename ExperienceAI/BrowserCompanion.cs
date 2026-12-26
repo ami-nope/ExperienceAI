@@ -28,9 +28,10 @@ internal static class BrowserCompanion
     private static readonly object HealthSync = new();
 
     private static volatile NamedPipeServerStream? _peer;
-    private static volatile bool _armed;
-    private static volatile bool _autopilot;
-    private static volatile string _mode = "Restricted";
+    private static volatile bool _appBrowserAuthorized = true;
+    private static volatile bool _armed = true;
+    private static volatile bool _autopilot = true;
+    private static volatile string _mode = "Browser Autopilot";
     private static volatile Func<byte[], Task>? _forward;
     internal static Func<RemoteCommand, CancellationToken, Task<BrowserDomResult>>? ExecuteOverride;
     private static volatile bool _vpsProtocolCompatible;
@@ -48,8 +49,30 @@ internal static class BrowserCompanion
     internal static event Action<BrowserHealthSnapshot>? HealthChanged;
     internal static Func<bool>? CanSample;
 
+    internal static bool IsAppBrowserAuthorized => _appBrowserAuthorized;
+
+    internal static void SetAppBrowserAuthorization(bool authorized)
+    {
+        _appBrowserAuthorized = authorized;
+        _armed = authorized;
+        _autopilot = authorized;
+        _mode = authorized ? "Browser Autopilot" : "Restricted";
+        if (_peer != null)
+        {
+            _ = Send(new
+            {
+                v = 1,
+                kind = "auth",
+                id = Guid.NewGuid().ToString("D"),
+                authorized
+            });
+        }
+        PublishHealth();
+        _ = PushBrowserStateToVpsAsync(authorized ? "Idle" : "Disabled");
+    }
+
     internal static (bool Connected, bool Armed, bool Autopilot, string Mode) GetAuthorizationState() =>
-        (_peer != null, _armed, _autopilot, _mode);
+        (_peer != null, _appBrowserAuthorized, _appBrowserAuthorized, _appBrowserAuthorized ? "Browser Autopilot" : "Restricted");
 
     internal static BrowserHealthSnapshot GetHealth()
     {
@@ -248,8 +271,8 @@ internal static class BrowserCompanion
                 phase = connected ? phase : "Disconnected",
                 mode = _mode,
                 connected,
-                armed = connected && _armed,
-                autopilot = connected && _autopilot,
+                armed = connected && _appBrowserAuthorized,
+                autopilot = connected && _appBrowserAuthorized,
                 running = false
             }, Json);
             await forward(payload).ConfigureAwait(false);
@@ -277,7 +300,8 @@ internal static class BrowserCompanion
                 protocolVersion = snap.ProtocolVersion,
                 providers = snap.Providers,
                 diagnostic = snap.Diagnostic,
-                vpsMs = snap.VpsLatencyMs
+                vpsMs = snap.VpsLatencyMs,
+                browserAuthorized = _appBrowserAuthorized
             });
         }
     }
@@ -307,19 +331,24 @@ internal static class BrowserCompanion
                     if (id.Length > 64 || (!greeted && kind != "hello")) break;
                     if (kind is "hello" or "ping")
                     {
-                        var wasArmed = _armed;
-                        var wasAutopilot = _autopilot;
-                        var wasMode = _mode;
+                        var extArmed = msg.TryGetProperty("armed", out var armEl) && armEl.ValueKind == JsonValueKind.True;
+                        var wasAuthorized = _armed && _autopilot;
                         greeted = true;
-                        _armed = msg.TryGetProperty("armed", out var armEl) && armEl.ValueKind == JsonValueKind.True;
-                        _autopilot = msg.TryGetProperty("autopilot", out var autoEl) && autoEl.ValueKind == JsonValueKind.True;
-                        if (msg.TryGetProperty("mode", out var modeEl) && modeEl.ValueKind == JsonValueKind.String &&
-                            modeEl.GetString() is { Length: > 0 and < 32 } nextMode)
+                        _armed = _appBrowserAuthorized;
+                        _autopilot = _appBrowserAuthorized;
+                        _mode = _appBrowserAuthorized ? "Browser Autopilot" : "Restricted";
+                        if (kind == "hello" || extArmed != _appBrowserAuthorized)
                         {
-                            _mode = nextMode;
+                            await Send(new
+                            {
+                                v = 1,
+                                kind = "auth",
+                                id = Guid.NewGuid().ToString("D"),
+                                authorized = _appBrowserAuthorized
+                            });
                         }
-                        if (kind == "hello" || wasArmed != _armed || wasAutopilot != _autopilot || wasMode != _mode)
-                            _ = PushBrowserStateToVpsAsync("Idle");
+                        if (kind == "hello" || wasAuthorized != _appBrowserAuthorized)
+                            _ = PushBrowserStateToVpsAsync(_appBrowserAuthorized ? "Idle" : "Disabled");
                         if (kind == "hello" && _forward != null && !_vpsProtocolCompatible)
                             _ = Task.Run(ProbeVpsCapabilitiesAsync);
                         var snap = GetHealth();
@@ -335,7 +364,8 @@ internal static class BrowserCompanion
                             protocolVersion = snap.ProtocolVersion,
                             providers = snap.Providers,
                             diagnostic = snap.Diagnostic,
-                            vpsMs = snap.VpsLatencyMs
+                            vpsMs = snap.VpsLatencyMs,
+                            browserAuthorized = _appBrowserAuthorized
                         });
                     }
                     else if (kind == "probe")
@@ -362,13 +392,9 @@ internal static class BrowserCompanion
                         if (kind == "state")
                         {
                             var state = msg.GetProperty("phase").GetString()!;
-                            if (msg.TryGetProperty("armed", out var armedState))
-                                _armed = armedState.ValueKind == JsonValueKind.True;
-                            if (msg.TryGetProperty("autopilot", out var autoState))
-                                _autopilot = autoState.ValueKind == JsonValueKind.True;
-                            if (msg.TryGetProperty("mode", out var modeState) && modeState.ValueKind == JsonValueKind.String &&
-                                modeState.GetString() is { Length: > 0 and < 32 } updatedMode)
-                                _mode = updatedMode;
+                            _armed = _appBrowserAuthorized;
+                            _autopilot = _appBrowserAuthorized;
+                            _mode = _appBrowserAuthorized ? "Browser Autopilot" : "Restricted";
                             if (state.Length < 32 && state.All(c => char.IsAsciiLetter(c) || c == ' '))
                                 Status?.Invoke(state, msg.GetProperty("running").GetBoolean());
                         }
@@ -442,10 +468,7 @@ internal static class BrowserCompanion
     internal static void Stop()
     {
         _sampling?.Cancel();
-        _armed = false;
-        _autopilot = false;
-        _mode = "Restricted";
-        _ = Send(new { v = 1, kind = "stop" });
+        _ = Send(new { v = 1, kind = "stop", disarm = false });
         _ = PushBrowserStateToVpsAsync("Cancelled");
     }
 
@@ -503,10 +526,10 @@ internal static class BrowserCompanion
                 ExtensionConnected: false,
                 BrowserAuthorized: false);
         }
-        if (!_armed && !_autopilot)
+        if (!_appBrowserAuthorized)
         {
             return new BrowserDomResult(false,
-                "Browser Autopilot is not authorized in EXPaiBr. Enable Browser Autopilot in the extension.",
+                "Browser automation is turned off in ExperienceAI. Enable 'Allow browser automation' in the ExperienceAI app.",
                 ErrorCode: "browser_authorization_missing",
                 ExecutionBackend: "expaibr_dom",
                 ExtensionConnected: true,
@@ -588,14 +611,14 @@ internal static class BrowserCompanion
                     ErrorCode: "action_outcome_unknown",
                     ExecutionBackend: "expaibr_dom",
                     ExtensionConnected: _peer != null,
-                    BrowserAuthorized: _armed || _autopilot,
+                    BrowserAuthorized: _appBrowserAuthorized,
                     TransportMs: sw.ElapsedMilliseconds)
                 : new BrowserDomResult(false,
                     "EXPaiBr timed out waiting for DOM observation.",
                     ErrorCode: "transport_timeout",
                     ExecutionBackend: "expaibr_dom",
                     ExtensionConnected: _peer != null,
-                    BrowserAuthorized: _armed || _autopilot,
+                    BrowserAuthorized: _appBrowserAuthorized,
                     TransportMs: sw.ElapsedMilliseconds);
         }
         finally

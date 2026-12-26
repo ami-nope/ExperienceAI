@@ -33,6 +33,7 @@ internal sealed record NativeSettingsSnapshot
     public Dictionary<string, string> ApplicationPaths { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public string DocumentFolder { get; init; } = NativeSettingsStore.DefaultDocumentFolder;
     public string ScreenshotFolder { get; init; } = NativeSettingsStore.DefaultScreenshotFolder;
+    public bool BrowserAccessAuthorized { get; init; } = true;
     public Dictionary<string, List<NativeRoutineStep>> Routines { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -199,6 +200,7 @@ internal sealed class NativeSettingsStore
             ApplicationPaths = paths,
             DocumentFolder = ValidateLocalPath(settings.DocumentFolder),
             ScreenshotFolder = screenshotFolder,
+            BrowserAccessAuthorized = settings.BrowserAccessAuthorized,
             Routines = routines
         };
     }
@@ -217,6 +219,7 @@ internal sealed class NativeSettingsStore
             ApplicationPaths = new Dictionary<string, string>(settings.ApplicationPaths, StringComparer.OrdinalIgnoreCase),
             DocumentFolder = settings.DocumentFolder,
             ScreenshotFolder = settings.ScreenshotFolder,
+            BrowserAccessAuthorized = settings.BrowserAccessAuthorized,
             Routines = settings.Routines.ToDictionary(
                 pair => pair.Key,
                 pair => new List<NativeRoutineStep>(pair.Value),

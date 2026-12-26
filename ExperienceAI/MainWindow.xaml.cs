@@ -33,6 +33,7 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _session;
     private TaskCompletionSource<bool>? _pendingApproval;
     private bool _allowClose;
+    private bool _initializingBrowserAccess = true;
     private enum ConnectionState { Disconnected, Connecting, Connected, Stopping }
     private ConnectionState _state = ConnectionState.Disconnected;
 
@@ -47,13 +48,21 @@ public partial class MainWindow : Window
         RestoreConnection();
         try
         {
-            _ = _nativeSettings.Current;
+            var browserAuthorized = _nativeSettings.Current.BrowserAccessAuthorized;
+            BrowserAccessCheckBox.IsChecked = browserAuthorized;
+            BrowserCompanion.SetAppBrowserAuthorization(browserAuthorized);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
                                    System.Text.Json.JsonException or ArgumentException)
         {
+            BrowserAccessCheckBox.IsChecked = true;
+            BrowserCompanion.SetAppBrowserAuthorization(true);
             ShowFeedback("Native capability settings could not be loaded. Open Native settings to repair them.");
             LogActivity("Native capability settings could not be loaded: " + ex.Message);
+        }
+        finally
+        {
+            _initializingBrowserAccess = false;
         }
         _manualInputMonitor = new ManualInputMonitor(_visualGate, () => IsActive, LogActivity);
         DeviceNameText.Text = $"{Environment.MachineName} · {_deviceId[..8]}";
@@ -314,6 +323,16 @@ public partial class MainWindow : Window
             ShowFeedback(ex.Message);
             LogActivity("Connection error: " + ex.Message);
         }
+        catch (OperationCanceledException)
+        {
+            ShowFeedback("The connection was cancelled unexpectedly.");
+            LogActivity("The connection was cancelled unexpectedly.");
+        }
+        catch (Exception ex)
+        {
+            ShowFeedback("Connection ended unexpectedly: " + ex.Message);
+            LogActivity("Connection error: " + ex.Message);
+        }
         finally
         {
             _visualGate.EmergencyStop();
@@ -498,6 +517,26 @@ public partial class MainWindow : Window
         _diagnostics.Activate();
     }
 
+    private void BrowserAccessCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_initializingBrowserAccess) return;
+        var authorized = BrowserAccessCheckBox.IsChecked == true;
+        BrowserCompanion.SetAppBrowserAuthorization(authorized);
+        try
+        {
+            _nativeSettings.Save(_nativeSettings.Current with { BrowserAccessAuthorized = authorized });
+            LogActivity(authorized
+                ? "Browser automation enabled (always allowed across tabs)."
+                : "Browser automation disabled in ExperienceAI.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
+                                   System.Text.Json.JsonException or ArgumentException)
+        {
+            ShowFeedback("Could not save browser automation setting: " + ex.Message);
+            LogActivity("Could not save browser automation setting: " + ex.Message);
+        }
+    }
+
     private void ConfigureNative_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -601,6 +640,10 @@ public partial class MainWindow : Window
                 PrependActivity(DateTimeOffset.Now, "In-app task: " + text,
                     new ActivityEntry(DateTimeOffset.Now.ToString("HH:mm:ss"), "In-app: " + text, "RUN", true, "Sent to ExperienceAI bridge."));
         }
+        catch (Exception ex)
+        {
+            LogActivity("Could not send command: " + ex.Message);
+        }
         finally
         {
             RunInAppTaskButton.IsEnabled = _state == ConnectionState.Connected;
@@ -616,6 +659,10 @@ public partial class MainWindow : Window
         {
             if (!string.IsNullOrEmpty(taskId) && _connection.IsConnected)
                 await _connection.SendAppTaskAsync(Guid.NewGuid().ToString("N"), "cancel", taskId: taskId);
+        }
+        catch (Exception ex)
+        {
+            LogActivity("Could not cancel browser task: " + ex.Message);
         }
         finally
         {

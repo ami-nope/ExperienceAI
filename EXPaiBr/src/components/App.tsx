@@ -4,14 +4,14 @@ import {motion,MotionConfig} from 'motion/react'
 import {ArrowUp,PanelRightOpen,ShieldCheck,Settings2,OctagonX,Pause,Play,X,Globe2,Check,ChevronRight,History,Activity,Unplug,Link2,RefreshCw,Eye,AlertTriangle,Terminal} from 'lucide-react'
 import {initial,type State} from '../background/state'
 import {Orb} from '../animations/Orb'
-import {active,broad,host} from '../permissions/access'
-import {site,type AccessMode} from '../browser/schema'
+import {active} from '../permissions/access'
+import {site} from '../browser/schema'
 import '../styles/app.css'
 
 function App({panel}:{panel:boolean}){
  const [s,set]=useState(initial),[error,report]=useState(''),[text,input]=useState(''),[settings,show]=useState(false)
  const {p}=s
- const [mode,choose]=useState<AccessMode>(p.mode),[origin,current]=useState('')
+ const [origin,current]=useState('')
  async function act(kind:string,extra:object={}){
   try{
    report('')
@@ -19,7 +19,6 @@ function App({panel}:{panel:boolean}){
    if(reply?.failure)throw Error(reply.failure)
    if(reply&&!reply.failure){
     set(reply)
-    if(kind==='get'||kind==='arm'||kind==='revoke')choose(reply.p.mode)
    }
   }catch(e){report((e as Error).message)}
  }
@@ -41,18 +40,6 @@ function App({panel}:{panel:boolean}){
    for(const name of ['focus','blur','visibilitychange'])window.removeEventListener(name,refresh)
   }
  },[])
- async function authorize(targetMode:AccessMode=mode){
-  try{
-   report('')
-   if(targetMode==='Trusted sites'){
-    if(!origin)throw Error('Open an HTTP/HTTPS website to add it to Trusted sites.')
-    if(!await chrome.permissions.request({origins:[host(origin)]}))throw Error('Host permission declined.')
-   }else if(targetMode==='Browser Autopilot'){
-    if(!await chrome.permissions.request({origins:broad}))throw Error('Broad HTTP/HTTPS permission declined.')
-   }
-   await act('arm',{mode:targetMode})
-  }catch(e){report((e as Error).message)}
- }
  function config(change:object){void act('settings',{value:{share:p.share,overlay:p.overlay,capture:p.capture,...change}})}
  const working=s.running||s.taskActive
  const inactive=!p.armed||working
@@ -88,38 +75,28 @@ function App({panel}:{panel:boolean}){
    <div className="flex items-center gap-3">
     <span className="glyph"><Globe2/></span>
     <div className="min-w-0 grow">
-     <h3 className="truncate">{p.armed?(s.title||p.origin||'All HTTP/HTTPS tabs'):'Browser access'}</h3>
-     <p className="truncate">{origin||p.origin||'Open a web page to begin'}</p>
+     <h3 className="truncate">{autopilotActive?'Managed by ExperienceAI':'Disabled in ExperienceAI app'}</h3>
+     <p className="truncate">{autopilotActive?'Authorized (always)':(origin||p.origin||'Turn on Allow browser automation in ExperienceAI')}</p>
     </div>
-    <button role="switch" aria-label="Browser Autopilot" aria-checked={p.armed} className="toggle" onClick={()=>p.armed?act('stop'):authorize('Browser Autopilot')}><i/></button>
    </div>
-   {!s.connected&&<p className="local-note">Desktop offline · {p.armed?'Local commands available':'Connect for Siri and desktop tasks'}</p>}
+   {!s.connected&&<p className="local-note">Desktop offline · {p.armed?'Local commands available':'Open ExperienceAI to connect'}</p>}
    {(s.connected||p.armed)&&<div className="status-grid">
     {s.connected&&<><div><span>Local</span><b className={s.connected?'ok':'bad'}>{s.connected?'Connected'+(s.nativeMs?' ('+s.nativeMs+' ms)':''):'Disconnected'}</b></div>
     <div><span>VPS</span><b className={s.vpsConnected?'ok':'bad'}>{s.vpsConnected?'Connected'+(s.vpsMs?' ('+s.vpsMs+' ms)':''):'Disconnected'}</b></div>
     <div><span>AI Assist</span><b className={s.serverAssistance?'ok':s.vpsConnected&&!s.vpsProtocolCompatible?'warn':'bad'}>{assistLabel}</b></div></>}
-    <div><span>Access</span><b className={autopilotActive?'ok':p.armed?'warn':'muted'}>{autopilotActive?'Autopilot':p.armed?p.mode:'Disabled'}</b></div>
+    <div><span>Access</span><b className={autopilotActive?'ok':'muted'}>{autopilotActive?'Authorized (always)':'Disabled in app'}</b></div>
     <div><span>Current tab</span><b className={s.currentTabStatus==='Authorized'?'ok':'muted'}>{s.currentTabStatus}</b></div>
    </div>}
    {s.connected&&s.serverDiagnostic&&<div className="diag-note"><AlertTriangle size={13}/>{s.serverDiagnostic}</div>}
   </section>
 
   {(settings||panel)&&<details open={settings} onToggle={e=>show(e.currentTarget.open)}>
-   <summary><ShieldCheck/> Permissions & privacy <ChevronRight/></summary>
+   <summary><ShieldCheck/> Preferences <ChevronRight/></summary>
    <div className="stack">
-    <label>Access mode
-     <select value={mode} onChange={e=>choose(e.target.value as AccessMode)}>
-      {(['Restricted','Trusted sites','Browser Autopilot'] as AccessMode[]).map(v=><option key={v} value={v}>{v}</option>)}
-     </select>
-    </label>
-    <p>{mode==='Restricted'?'One pinned tab on its current origin.':mode==='Trusted sites'?'Persistent access for selected origins.':'Persistent broad HTTP/HTTPS access for routine Siri and ExperienceAI browser tasks.'}</p>
-    {mode!==p.mode&&<p className="pending-mode">Selected: {mode} · Active: {p.armed?p.mode:'Disabled'}. Click Apply to update Chrome permissions.</p>}
-    <button disabled={working} onClick={()=>authorize(mode)}>{mode==='Browser Autopilot'?'Enable & Authorize Browser Autopilot':'Apply '+mode}</button>
-    {p.origins.length>0&&<div className="chips">{p.origins.map(o=><span key={o}>{o}</span>)}</div>}
+    <p>Browser authorization is managed once in the ExperienceAI desktop app (Allow browser automation).</p>
     <label>Task glow and click cursor<input type="checkbox" checked={p.overlay} onChange={()=>config({overlay:!p.overlay})}/></label>
     <label>Share commands & labels with AI<input type="checkbox" checked={p.share} onChange={()=>config({share:!p.share})}/></label>
     <label>Tab capture<select value={p.capture} onChange={e=>config({capture:e.target.value})}>{['Off','On demand','Change-gated'].map(v=><option key={v}>{v}</option>)}</select></label>
-    <button onClick={()=>act('revoke')}>Revoke all sites & clear history</button>
    </div>
   </details>}
 

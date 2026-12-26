@@ -256,3 +256,53 @@ func TestSanitizeUntrustedBrowserTextStripsInjectionMarkers(t *testing.T) {
 		t.Fatalf("expected injection markers stripped, got %q", out)
 	}
 }
+
+func TestUnifiedBrowserAgentNavigatesWhenOnlyBlankNewTabIsOpen(t *testing.T) {
+	var turn atomic.Int32
+	var navigatedURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := turn.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n >= 1 {
+			_, _ = w.Write([]byte(`{"id":"nt1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"finish\":{\"result\":\"Opened Netflix\",\"evidence\":\"Netflix home\",\"verified\":true}}"}]}],"usage":{"input_tokens":50,"output_tokens":20,"total_tokens":70}}`))
+		}
+	}))
+	defer srv.Close()
+
+	b := newBridge(testToken, testAPIToken, nil)
+	b.visualAICfg = defaultVisualAIConfig()
+	b.visualAICfg.provider = "openai_compatible"
+	b.visualAICfg.apiKey = "mock-key"
+	b.visualAICfg.baseURL = srv.URL
+	b.visualAICfg.lunaEnabled = true
+	b.visualAICfg.browserAgentV2Enabled = true
+
+	var listCalls atomic.Int32
+	b.visualExecutor = func(_ context.Context, _ string, cmd command) (commandReply, bool, error) {
+		switch cmd.Operation {
+		case "list_tabs":
+			// First call fails with non-fatal blank-tab error; must still proceed to navigate!
+			if listCalls.Add(1) == 1 {
+				return commandReply{OK: false, ErrorCode: "action_verification_failed", Message: "No authorized HTTP/HTTPS tab is open."}, true, nil
+			}
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"tabs": []map[string]any{}})}, true, nil
+		case "navigate":
+			navigatedURL = cmd.URL
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{"page_url": cmd.URL, "page_title": "Netflix"})}, true, nil
+		case "observe":
+			return commandReply{OK: true, Data: mustMarshal(map[string]any{
+				"observation_id": "obs-nf",
+				"page_url":       "https://www.netflix.com/browse",
+				"page_title":     "Netflix",
+				"visible_text":   "Netflix home",
+			})}, true, nil
+		}
+		return commandReply{OK: true}, true, nil
+	}
+
+	task, _, _ := b.visualTasks.create("owner", testDeviceID, "uni-blank-tab", "open brave open netflix and play BB in 2", time.Now())
+	b.runVisualTask(task)
+	if !strings.Contains(navigatedURL, "netflix.com") {
+		t.Fatalf("expected navigate to netflix.com even when list_tabs had no HTTP/HTTPS tab, got %q (status=%+v)", navigatedURL, task.snapshot())
+	}
+}

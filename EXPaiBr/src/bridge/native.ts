@@ -11,7 +11,8 @@ const healthFields={
  protocolVersion:z.number().int().nullish(),
  providers:providersSchema,
  diagnostic:z.string().nullish(),
- vpsMs:z.number().nullish()
+ vpsMs:z.number().nullish(),
+ browserAuthorized:z.boolean().nullish()
 }
 const executeOps=z.enum([
  'navigate','select_profile','search','click_element','read_visible_text','find_elements','wait_transition',
@@ -30,7 +31,8 @@ const message=z.discriminatedUnion('kind',[
  z.object({...base,kind:z.literal('task_end'),phase:z.string()}),
  z.object({...base,kind:z.literal('execute'),taskId:z.string().max(64).nullish(),operation:executeOps,target:z.string().nullish(),query:z.string().nullish(),url:z.string().nullish(),browser:z.string().nullish(),direction:z.string().nullish(),value:z.number().nullish(),rate:z.number().min(0.25).max(4).nullish(),limit:z.number().int().positive().max(4000).nullish(),offset:z.number().int().min(0).max(50000).nullish(),elementId:z.string().nullish(),group:z.string().nullish(),key:z.string().nullish(),condition:z.string().nullish(),observationId:z.string().nullish(),timeoutMs:z.number().int().min(100).max(12000).nullish()}),
  z.object({...base,kind:z.literal('cancel')}),
- z.object({v:z.literal(1),kind:z.literal('stop')})
+ z.object({...base,kind:z.literal('auth'),authorized:z.boolean()}),
+ z.object({v:z.literal(1),kind:z.literal('stop'),disarm:z.boolean().optional()})
 ])
 type Msg=z.infer<typeof message>
 export type Request=Extract<Msg,{kind:'execute'}>
@@ -45,6 +47,7 @@ export type HealthUpdate={
  diagnostic:string
  nativeMs:number
  vpsMs:number
+ browserAuthorized?:boolean
 }
 
 type PendingEntry={
@@ -82,7 +85,7 @@ export function connect(
  dispatch:(m:Exclude<Msg,{kind:'answer'|'pong'|'health'|'capabilities'}>)=>void
 ){
  statusFlags=enabled
- function emitHealth(raw:{online:boolean,vpsConnected?:boolean|null,vpsProtocolCompatible?:boolean|null,serverAssistance?:boolean|null,protocolVersion?:number|null,providers?:Record<string,boolean>|null,diagnostic?:string|null,vpsMs?:number|null},nativeMs:number){
+ function emitHealth(raw:{online:boolean,vpsConnected?:boolean|null,vpsProtocolCompatible?:boolean|null,serverAssistance?:boolean|null,protocolVersion?:number|null,providers?:Record<string,boolean>|null,diagnostic?:string|null,vpsMs?:number|null,browserAuthorized?:boolean|null},nativeMs:number){
   const vpsConnected=raw.vpsConnected??raw.online
   const compat=raw.vpsProtocolCompatible??(raw.protocolVersion!=null?raw.protocolVersion>=PROTOCOL_VERSION:raw.online)
   const assist=raw.serverAssistance??(vpsConnected&&compat&&raw.online)
@@ -95,7 +98,8 @@ export function connect(
    providers:raw.providers??{},
    diagnostic:raw.diagnostic??'',
    nativeMs,
-   vpsMs:raw.vpsMs??0
+   vpsMs:raw.vpsMs??0,
+   browserAuthorized:raw.browserAuthorized??undefined
   })
  }
  function dial(){
