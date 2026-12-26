@@ -170,7 +170,7 @@ func (b *bridge) execBrowser(ctx context.Context, deviceID string, cmd command) 
 	if !validCommand(cmd) {
 		return commandReply{}, false, errors.New("command is not allowlisted")
 	}
-	return b.sendCommandWithMode(ctx, deviceID, cmd, browserCommandTimeout, true)
+	return b.sendCommandWithMode(ctx, deviceID, cmd, browserCommandTimeout, !isParallelBrowserCommand(cmd))
 }
 
 func parseBrowserReplyData(raw json.RawMessage) browserReplyData {

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {ExecutionQueues, classifyLane} from '../src/background/queues.ts'
+import {ExecutionQueues, TabObservationCache, classifyLane} from '../src/background/queues.ts'
 import {step} from '../src/browser/schema.ts'
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -87,4 +87,56 @@ test('schema accepts awareness_snapshot and capture_region ops', () => {
   step.parse({ op: 'capture_region', rect: { x: 10, y: 20, width: 100, height: 50 } }),
   { op: 'capture_region', rect: { x: 10, y: 20, width: 100, height: 50 } }
  )
+})
+
+test('ExecutionQueues runs 3 concurrent mutations on 3 different tabs in parallel', async () => {
+ const q = new ExecutionQueues(6)
+ let peak = 0
+ let active = 0
+ const started = performance.now()
+ const results = await Promise.all([101, 202, 303].map(tabId =>
+  q.enqueue(`mut-${tabId}`, 'mutate', tabId, async () => {
+   active++
+   peak = Math.max(peak, active)
+   await delay(60)
+   active--
+   return tabId
+  })
+ ))
+ const elapsed = performance.now() - started
+ assert.deepEqual(results, [101, 202, 303])
+ assert.equal(peak, 3, `expected 3 parallel tab mutations, got peak=${peak}`)
+ assert.ok(elapsed < 160, `expected parallel overlap (<160ms), took ${elapsed.toFixed(1)}ms`)
+})
+
+test('ExecutionQueues runs 3 open_tab operations concurrently with unique negative keys', async () => {
+ const q = new ExecutionQueues(6)
+ let peak = 0
+ let active = 0
+ await Promise.all([-1, -2, -3].map(key =>
+  q.enqueue(`open-${key}`, 'mutate', key, async () => {
+   active++
+   peak = Math.max(peak, active)
+   await delay(50)
+   active--
+  })
+ ))
+ assert.equal(peak, 3)
+})
+
+test('TabObservationCache isolates observations per tab so parallel reads do not drop click controls', () => {
+ const cache = new TabObservationCache()
+ const obsA = { observationId: 'obs-a', tabId: 11, controls: [{ id: 'el_1', name: 'Search' }] }
+ const obsB = { observationId: 'obs-b', tabId: 22, controls: [{ id: 'el_9', name: 'Play' }] }
+ cache.record(11, obsA, true)
+ cache.record(22, obsB, false)
+ assert.equal(cache.get(11)?.observationId, 'obs-a')
+ assert.equal(cache.get(22)?.observationId, 'obs-b')
+ assert.equal(cache.get(0)?.observationId, 'obs-a')
+ assert.equal(cache.size(), 2)
+ cache.delete(22)
+ assert.equal(cache.get(22), undefined)
+ assert.equal(cache.get(11)?.observationId, 'obs-a')
+ cache.clear()
+ assert.equal(cache.size(), 0)
 })

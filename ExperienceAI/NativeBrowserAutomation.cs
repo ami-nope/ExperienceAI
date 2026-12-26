@@ -630,6 +630,8 @@ internal sealed class NativeBrowserAutomationCapability(
 
     private async Task EnsureInteractiveBrowserForegroundAsync(RemoteCommand command, string op, CancellationToken cancellationToken)
     {
+        if (command.TabId is > 0 || op is "open_tab" or "close_tab" or "read_tab")
+            return;
         if (!InteractiveForegroundOps.Contains(op))
             return;
         var taskKey = string.IsNullOrEmpty(command.TaskId) ? null : command.TaskId;

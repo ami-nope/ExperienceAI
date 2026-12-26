@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // contextScoringWeights controls deterministic BM25 + structural relevance ranking.
@@ -634,6 +635,8 @@ type researchCandidate struct {
 // researchTaskMemory preserves verified, deduplicated evidence independently of
 // volatile page observations, tracking progress toward multi-item comparison and research tasks.
 type researchTaskMemory struct {
+	productTerms      []string
+	maxINR            int
 	Intent            taskIntent
 	RequiredCount     int
 	RequiredFields    []string
@@ -669,7 +672,17 @@ func newResearchTaskMemory(objective string) *researchTaskMemory {
 		addField("price")
 		addField("specifications")
 	}
+	var terms []string
+	var limit int
+	if intent.RequiredCount >= 2 && containsStr(reqFields, "price") {
+		var query string
+		query, limit = splitINRLimit(extractSearchQuery(objective))
+		if limit > 0 || strings.Contains(strings.ToLower(objective), "amazon") {
+			terms = productWords(query)
+		}
+	}
 	return &researchTaskMemory{
+		productTerms: terms, maxINR: limit,
 		Intent:           intent,
 		RequiredCount:    intent.RequiredCount,
 		RequiredFields:   reqFields,
@@ -716,6 +729,9 @@ func (m *researchTaskMemory) findExistingCandidate(title, canonURL string) *rese
 	if len(lowTitle) >= 12 {
 		for _, c := range m.Candidates {
 			ct := strings.ToLower(c.Title)
+			if len(m.productTerms) > 0 && (ct != lowTitle || (canonURL != "" && c.URL != "")) {
+				continue
+			}
 			if ct == lowTitle || (len(ct) >= 16 && (strings.Contains(ct, lowTitle[:min(24, len(lowTitle))]) || strings.Contains(lowTitle, ct[:min(24, len(ct))]))) {
 				return c
 			}
@@ -819,6 +835,29 @@ func extractFactsFromText(raw string) map[string]string {
 	return out
 }
 
+func productWords(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+}
+
+func (m *researchTaskMemory) matchesProduct(title string) bool {
+	if len(m.productTerms) == 0 {
+		return true
+	}
+	label := strings.ToLower(title)
+	if strings.Contains(label, "removed from") || ctxChromeBoilerplateRe.MatchString(label) {
+		return false
+	}
+	words := productWords(label)
+	for _, term := range m.productTerms {
+		if !containsStr(words, term) && !containsStr(words, strings.TrimSuffix(term, "s")) {
+			return false
+		}
+	}
+	return true
+}
+
+var inrPrice = regexp.MustCompile(`(?i)^(?:₹|rs\.?|inr)\s*([0-9][0-9,]*(?:\.\d{1,2})?)$`)
+
 func (m *researchTaskMemory) IngestObservation(pageURL, pageTitle, visibleText string, items []browserStructuredItem, isDetailPage bool) {
 	if m == nil {
 		return
@@ -839,7 +878,7 @@ func (m *researchTaskMemory) IngestObservation(pageURL, pageTitle, visibleText s
 	ranked := rankBrowserRecords(items, m.Intent, m.VisitedURLs, m.aggregateMissingFields(), m.weights)
 	for _, rr := range ranked {
 		it := rr.Item
-		if it.Title == "" || it.Kind == "table" || it.Kind == "form" || it.Kind == "pagination" || it.Kind == "meta" {
+		if it.Title == "" || !m.matchesProduct(it.Title) || it.Kind == "table" || it.Kind == "form" || it.Kind == "pagination" || it.Kind == "meta" {
 			continue
 		}
 		canonURL := canonicalizeURL(it.URL)
@@ -899,7 +938,7 @@ func (m *researchTaskMemory) IngestObservation(pageURL, pageTitle, visibleText s
 			}
 		}
 		textBlob := it.Title + " " + it.Meta
-		if cand.Investigated && isDetailPage {
+		if cand.Investigated && isDetailPage && (len(m.productTerms) == 0 || canonURL == canonPage || sharesResourceID(canonPage, canonURL)) {
 			textBlob += " " + visibleText
 		}
 		for k, v := range extractFactsFromText(textBlob) {
@@ -945,6 +984,18 @@ func (m *researchTaskMemory) recomputeProgress() {
 		c := m.Candidates[key]
 		if c == nil || !c.Relevant {
 			continue
+		}
+		if m.maxINR > 0 && c.Facts["price"] != "" {
+			match := inrPrice.FindStringSubmatch(c.Facts["price"])
+			if match == nil {
+				c.Relevant = false
+				continue
+			}
+			price, err := strconv.ParseFloat(strings.ReplaceAll(match[1], ",", ""), 64)
+			if err != nil || price <= 0 || price >= float64(m.maxINR) {
+				c.Relevant = false
+				continue
+			}
 		}
 		m.DiscoveredCount++
 		c.MissingFields = nil
@@ -1015,12 +1066,12 @@ func (m *researchTaskMemory) HasSufficientEvidence() (bool, string) {
 	}
 	var missing []string
 	for _, c := range top {
-		if len(c.MissingFields) > 0 && !c.Investigated {
+		if len(c.MissingFields) > 0 {
 			missing = append(missing, fmt.Sprintf("%s missing [%s]", c.ID, strings.Join(c.MissingFields, ",")))
 		}
 	}
 	if len(missing) > 0 {
-		return false, "Incomplete required fields on uninspected candidates: " + strings.Join(missing, "; ")
+		return false, "Incomplete required fields on candidates: " + strings.Join(missing, "; ")
 	}
 	return true, ""
 }
@@ -1097,7 +1148,12 @@ func (m *researchTaskMemory) BuildGroundedComparisonAnswer() string {
 		return ""
 	}
 	var sb strings.Builder
+	complete, _ := m.HasSufficientEvidence()
+	if complete {
 	fmt.Fprintf(&sb, "Comparison of %d verified item(s):\n", len(top))
+	} else {
+		fmt.Fprintf(&sb, "Partial comparison of %d of %d requested items:\n", len(top), m.RequiredCount)
+	}
 	var anyMissing []string
 	for i, c := range top {
 		price := firstNonEmpty(c.Facts["price"], "not listed on observed page")
@@ -1127,7 +1183,7 @@ func (m *researchTaskMemory) BuildGroundedComparisonAnswer() string {
 	}
 	if len(anyMissing) > 0 {
 		fmt.Fprintf(&sb, "Missing observed data: %s.\n", strings.Join(anyMissing, "; "))
-	} else {
+	} else if complete {
 		sb.WriteString("Conclusion: All requested attributes were verified directly from observed pages.")
 	}
 	return strings.TrimSpace(sb.String())

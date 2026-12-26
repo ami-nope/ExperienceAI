@@ -146,6 +146,18 @@ public sealed class AwarenessAndMemoryTests
         Assert.True(sw.Elapsed.TotalMilliseconds < 100.0, $"Emergency cancel took {sw.Elapsed.TotalMilliseconds:F2} ms (target < 100 ms)");
     }
 
+    [Fact]
+    public void IsConcurrentReadOnlyCommand_AllowsParallelReadsAndExplicitTabMutations()
+    {
+        Assert.True(RestrictedCommandDispatcher.IsConcurrentReadOnlyCommand(new RemoteCommand { Command = "browser_dom_action", Operation = "observe" }));
+        Assert.True(RestrictedCommandDispatcher.IsConcurrentReadOnlyCommand(new RemoteCommand { Command = "browser_dom_action", Operation = "list_tabs" }));
+        Assert.True(RestrictedCommandDispatcher.IsConcurrentReadOnlyCommand(new RemoteCommand { Command = "browser_dom_action", Operation = "read_tab", Value = 12 }));
+        Assert.True(RestrictedCommandDispatcher.IsConcurrentReadOnlyCommand(new RemoteCommand { Command = "browser_dom_action", Operation = "open_tab", Url = "https://github.com" }));
+        Assert.True(RestrictedCommandDispatcher.IsConcurrentReadOnlyCommand(new RemoteCommand { Command = "browser_dom_action", Operation = "close_tab", Value = 12 }));
+        Assert.True(RestrictedCommandDispatcher.IsConcurrentReadOnlyCommand(new RemoteCommand { Command = "browser_dom_action", Operation = "search", TabId = 42, Query = "rust" }));
+        Assert.False(RestrictedCommandDispatcher.IsConcurrentReadOnlyCommand(new RemoteCommand { Command = "browser_dom_action", Operation = "click_element", Target = "Submit" }));
+    }
+
     private sealed class NullEmbedder : ITextEmbedder
     {
         public bool IsReady => false;

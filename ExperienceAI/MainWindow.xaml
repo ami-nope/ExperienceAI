@@ -258,12 +258,27 @@
                     </Border>
                 </Grid>
 
-                <Border Grid.Row="3" Style="{StaticResource Card}" MinHeight="140">
+                <Border Grid.Row="3" Style="{StaticResource Card}" MinHeight="160">
                     <Grid>
-                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
                         <DockPanel Margin="0,0,0,9">
-                            <TextBlock DockPanel.Dock="Right" Text="Select an activity for details" Style="{StaticResource Note}" VerticalAlignment="Center"/>
-                            <TextBlock Text="Recent activity" Style="{StaticResource Heading}"/>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button Content="Compare" Click="CompareInspectorVersions_Click" MinHeight="26" Padding="10,2"
+                                        FontSize="11.5" Background="#192F40" BorderBrush="#345066" Foreground="#C8E1F8" Margin="0,0,6,0"/>
+                                <Button Content="Export .md" Click="ExportInspectorMarkdown_Click" MinHeight="26" Padding="10,2"
+                                        FontSize="11.5" Background="#192F40" BorderBrush="#345066" Foreground="#C8E1F8" Margin="0,0,6,0"/>
+                                <Button Content="Save logs" Click="SaveAllInspectorLogs_Click" MinHeight="26" Padding="10,2"
+                                        FontSize="11.5" Background="#232B45" BorderBrush="#4C4A7E" Foreground="#E1DAFF"/>
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="Agent Inspector" Style="{StaticResource Heading}"/>
+                                <TextBlock Text="Click any task to expand timeline" Style="{StaticResource Note}" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
                         </DockPanel>
                         <Grid Grid.Row="1" Margin="0,0,0,10">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -278,9 +293,18 @@
                             <Button x:Name="RunInAppTaskButton" Grid.Column="2" Content="Run" MinHeight="34" Padding="18,4"
                                     IsEnabled="False" Click="RunInAppTask_Click"/>
                         </Grid>
-                        <ListBox x:Name="ActivityList" Grid.Row="2" Background="Transparent" BorderThickness="0" MaxHeight="300"
+                        <Border x:Name="InspectorBanner" Grid.Row="2" Background="#0D2030" BorderBrush="#3B5B78" BorderThickness="1"
+                                CornerRadius="9" Padding="10,7" Margin="0,0,0,8" Visibility="Collapsed">
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="✕" Click="DismissInspectorBanner_Click" MinHeight="22" Padding="7,0"
+                                        FontSize="11" Background="Transparent" Foreground="#A8BDCF" VerticalAlignment="Top"/>
+                                <TextBox x:Name="InspectorBannerText" IsReadOnly="True" Background="Transparent" BorderThickness="0"
+                                         Foreground="#D2E8F8" FontFamily="Consolas" FontSize="11.5" TextWrapping="Wrap" Padding="0"/>
+                            </DockPanel>
+                        </Border>
+                        <ListBox x:Name="ActivityList" Grid.Row="3" Background="Transparent" BorderThickness="0" MaxHeight="340"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch"
-                                 AutomationProperties.Name="Recent activity">
+                                 AutomationProperties.Name="Agent Inspector">
                             <ListBox.ItemContainerStyle>
                                 <Style TargetType="ListBoxItem">
                                     <Setter Property="Padding" Value="0"/>
@@ -301,7 +325,7 @@
                                 <DataTemplate>
                                     <StackPanel>
                                         <Button Click="ActivityRow_Click" Tag="{Binding}" Background="Transparent"
-                                                BorderThickness="0" Padding="4,4" MinHeight="26"
+                                                BorderThickness="0" Padding="4,4" MinHeight="28"
                                                 HorizontalContentAlignment="Stretch" Foreground="#DAD8E7"
                                                 FontWeight="Normal" Cursor="Hand">
                                             <Button.Template>
@@ -322,33 +346,45 @@
                                             </Button.Template>
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="72"/>
+                                                    <ColumnDefinition Width="22"/>
+                                                    <ColumnDefinition Width="68"/>
                                                     <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
                                                     <ColumnDefinition Width="Auto"/>
                                                     <ColumnDefinition Width="20"/>
                                                 </Grid.ColumnDefinitions>
-                                                <TextBlock Text="{Binding Time}" Foreground="#ACA3C5" FontFamily="Consolas"
-                                                           FontSize="12.5" VerticalAlignment="Center"/>
-                                                <TextBlock Grid.Column="1" Text="{Binding Message}" Foreground="#E2E0EE"
+                                                <TextBlock Text="{Binding StatusDot}" FontSize="11.5" VerticalAlignment="Center"/>
+                                                <TextBlock Grid.Column="1" Text="{Binding Time}" Foreground="#ACA3C5" FontFamily="Consolas"
+                                                           FontSize="12" VerticalAlignment="Center"/>
+                                                <TextBlock Grid.Column="2" Text="{Binding Message}" Foreground="#E2E0EE"
                                                            TextTrimming="CharacterEllipsis" FontSize="13" VerticalAlignment="Center"
                                                            Margin="0,0,8,0"/>
-                                                <Border Grid.Column="2" Background="{Binding BadgeBackground}" CornerRadius="6"
+                                                <TextBlock Grid.Column="3" Text="{Binding MetaSummary}" Foreground="#96B8D4"
+                                                           FontFamily="Consolas" FontSize="11" VerticalAlignment="Center"
+                                                           Margin="0,0,8,0" Visibility="{Binding MetaVisibility}"/>
+                                                <Border Grid.Column="4" Background="{Binding BadgeBackground}" CornerRadius="6"
                                                         Padding="7,2" VerticalAlignment="Center" Visibility="{Binding BadgeVisibility}">
                                                     <TextBlock Text="{Binding StatusLabel}" Foreground="{Binding BadgeForeground}"
                                                                FontSize="10.5" FontWeight="SemiBold" FontFamily="Consolas"/>
                                                 </Border>
-                                                <TextBlock Grid.Column="3" Text="{Binding ChevronText}" Foreground="#8FA7BE"
+                                                <TextBlock Grid.Column="5" Text="{Binding ChevronText}" Foreground="#8FA7BE"
                                                            FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center"
                                                            Visibility="{Binding ChevronVisibility}"/>
                                             </Grid>
                                         </Button>
                                         <Border Background="#0B1925" BorderBrush="{Binding AccentBrush}" BorderThickness="2,0,0,0"
-                                                CornerRadius="0,7,7,0" Padding="10,7" Margin="72,2,4,4"
+                                                CornerRadius="0,7,7,0" Padding="10,7" Margin="22,2,4,4"
                                                 Visibility="{Binding DetailsVisibility}">
-                                            <TextBox Text="{Binding Details, Mode=OneWay}" IsReadOnly="True"
-                                                     Background="Transparent" BorderThickness="0" Foreground="#C8D7E6"
-                                                     FontFamily="Consolas" FontSize="12" TextWrapping="Wrap"
-                                                     Padding="0" Cursor="IBeam"/>
+                                            <StackPanel>
+                                                <TextBox Text="{Binding Details, Mode=OneWay}" IsReadOnly="True"
+                                                         Background="Transparent" BorderThickness="0" Foreground="#C8D7E6"
+                                                         FontFamily="Consolas" FontSize="11.5" TextWrapping="Wrap"
+                                                         Padding="0" Cursor="IBeam"/>
+                                                <Button Content="Export task .md" Click="ExportSingleTrace_Click" Tag="{Binding}"
+                                                        HorizontalAlignment="Left" Margin="0,6,0,0" MinHeight="24" Padding="10,2"
+                                                        FontSize="11" Background="#1B3044" BorderBrush="#395A77" Foreground="#CBE4FA"
+                                                        Visibility="{Binding ExportVisibility}"/>
+                                            </StackPanel>
                                         </Border>
                                     </StackPanel>
                                 </DataTemplate>

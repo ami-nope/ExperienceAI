@@ -3,7 +3,7 @@ import {arm,check,list,hasBroadPermission,resolveTargetTab,active,describeTabSta
 import {clean,defaults,plan,site,allowed,danger,BrowserActionError,type Step,type Phase,type Control,type Evidence} from '../browser/schema.ts'
 import {ask,send,connect,ping,probeCapabilities,type Request} from '../bridge/native'
 import {endOverlay,dom,transition,dispatchNavigationSafe,snapshotDocument,frame,captureRegionFrame,digest} from '../browser/observe'
-import {ExecutionQueues,classifyLane} from './queues'
+import {ExecutionQueues,TabObservationCache,classifyLane} from './queues'
 import {parse,enforce} from '../intelligence/plan'
 import {matchingTitles} from '../intelligence/media'
 import {initial} from './state'
@@ -80,11 +80,20 @@ function save(){
 }
 
 let task:AbortController|undefined,run='',remote='',generation=0,confirmAction:(()=>void)|undefined,resume:(()=>void)|undefined
-const queues=new ExecutionQueues(4)
+const queues=new ExecutionQueues(6)
+const lastObservationByTab=new TabObservationCache<Evidence>()
+let activeRemoteMutations=0
+let openTabKeySeq=-1
 const tabNavGenerations=new Map<number,number>()
 const agentCreatedTabs=new Set<number>()
 function getTabNavGen(tabId:number){return tabNavGenerations.get(tabId)??1}
 function bumpTabNavGen(tabId:number){tabNavGenerations.set(tabId,getTabNavGen(tabId)+1)}
+function recordObservedEvidence(tabId:number,ev:Evidence|undefined){
+ if(!ev?.observationId)return
+ const isPrimary=!p.tab||tabId===p.tab
+ lastObservationByTab.record(tabId,ev,isPrimary)
+ if(isPrimary)lastRemoteObservation=ev
+}
 
 function phase(value:Phase){
  s.phase=value
@@ -186,6 +195,7 @@ async function observe(a:Step,signal:AbortSignal,id?:string,approved=false,waitM
  const evidence=await dom(p,a,run,signal,id,approved,waitMs)
  await boundary(signal)
  if(p.tab)await attachDocumentIdentity(evidence,p.tab,generation)
+ recordObservedEvidence(p.tab||evidence.tabId||0,evidence)
  s.observed=evidence;s.title=evidence.title
  if(evidence.text)s.result=evidence.text
  return evidence
@@ -780,6 +790,7 @@ function endTask(){
  s.taskActive=false
  parentTask=''
  lastRemoteObservation=undefined
+ lastObservationByTab.clear()
  update()
 }
 function formatRemoteReply(m:Request,ok:boolean,message:string,ev:Evidence|undefined,errorCode?:string,elapsed?:number){
@@ -837,7 +848,8 @@ function formatRemoteReply(m:Request,ok:boolean,message:string,ev:Evidence|undef
   }))
  }
 }
-// Isolated parallel read-only lane execution: never blocks on or mutates global s.running/s.observed.
+// Isolated parallel read-only lane execution: never blocks on or mutates global s.running/s.observed,
+// while updating the per-tab observation cache so subsequent click_element/search always resolve controls.
 async function runParallelRead(m:Request,signal:AbortSignal){
  if(!p.armed)throw new BrowserActionError('browser_authorization_missing','Authorize a tab or enable Browser Autopilot first.')
  const started=Date.now()
@@ -849,17 +861,20 @@ async function runParallelRead(m:Request,signal:AbortSignal){
   return formatRemoteReply(m,true,ev.text||'No authorized tabs open.',ev,undefined,Date.now()-started)
  }
  if(op==='read_tab'){
-  const targetTabId=Number(m.value)
+  const targetTabId=Number(m.value||m.tabId)
   const targetTab=await check(p,targetTabId);signal.throwIfAborted()
   const subOp=m.target==='extract'?'extract_structured':m.target==='text'?'read':'observe'
   const tempSettings={...p,tab:targetTabId,origin:site(targetTab.url)}
   const ev=await dom(tempSettings,{op:subOp},readRun,signal)
   await attachDocumentIdentity(ev,targetTabId,generation)
   ev.navigationGeneration=ev.navigationGeneration??getTabNavGen(targetTabId)
+  recordObservedEvidence(targetTabId,ev)
   return formatRemoteReply(m,true,ev.text||ev.title||('Read tab '+targetTabId),ev,undefined,Date.now()-started)
  }
- const t=await resolveTargetTab(p,false,false)
+ const explicitTabId=m.tabId??undefined
+ const t=explicitTabId?await check(p,explicitTabId):await resolveTargetTab(p,false,false)
  const tabId=t.id!
+ if(!explicitTabId&&!p.tab&&tabId){p.tab=tabId;p.origin=site(t.url)}
  const tempSettings={...p,tab:tabId,origin:site(t.url)}
  if(op==='capture_region'){
   const stepObj=remotePlan(m)[0]
@@ -879,10 +894,370 @@ async function runParallelRead(m:Request,signal:AbortSignal){
  const ev=await dom(tempSettings,stepObj,readRun,signal,m.elementId||undefined,false,m.timeoutMs??undefined,m.observationId||undefined,m.elementIdentity||undefined,m.navigationGeneration??getTabNavGen(tabId))
  await attachDocumentIdentity(ev,tabId,generation)
  ev.navigationGeneration=ev.navigationGeneration??getTabNavGen(tabId)
+ recordObservedEvidence(tabId,ev)
+ if(!explicitTabId&&tabId===p.tab){s.observed=ev;s.title=ev.title}
  return formatRemoteReply(m,true,ev.text||ev.outcomeSummary||ev.title||('EXPaiBr verified '+op),ev,undefined,Date.now()-started)
 }
+
+// Isolated per-tab remote mutation execution: allows 2-3 tabs to open, navigate, search,
+// click, and extract genuinely in parallel while ExecutionQueues serializes same-tab writes.
+async function runRemoteMutation(m:Request,signal:AbortSignal){
+ if(!p.armed)throw new BrowserActionError('browser_authorization_missing','Authorize a tab or enable Browser Autopilot first.')
+ const started=Date.now()
+ const reqRun=m.taskId||crypto.randomUUID()
+ const explicitTabId=m.tabId??undefined
+ const reqObsId=m.observationId||undefined
+ const reqElIdentity=m.elementIdentity||undefined
+ const reqNavGen=m.navigationGeneration??undefined
+ const stepObj=plan.parse(remotePlan(m))[0]
+
+ if(m.taskId){
+  if(parentTask&&parentTask!==m.taskId&&activeRemoteMutations===0)endTask()
+  parentTask=m.taskId
+  s.taskActive=true
+  clearTimeout(taskExpiry)
+  taskExpiry=setTimeout(endTask,190000)
+ }
+ activeRemoteMutations++
+ try{
+  await boundary(signal)
+  const op=stepObj.op
+
+  if(op==='switch'){
+   let destId=0
+   if('tab' in stepObj){destId=stepObj.tab}
+   else{
+    const matched=await findAuthorizedTabByTarget(p,stepObj.target)
+    if(!matched?.id)throw new BrowserActionError('target_tab_unavailable','No authorized tab matched "'+stepObj.target+'".')
+    destId=matched.id
+   }
+   const dest=await check(p,destId);signal.throwIfAborted()
+   await chrome.tabs.update(destId,{active:true})
+   if(!(await check(p,destId)).active)throw new BrowserActionError('action_verification_failed','Tab switch not verified')
+   await focusTabWindow(destId)
+   p.tab=destId;p.origin=site(dest.url);save()
+   const ev:Evidence={controls:[],text:clean(dest.title||''),url:p.origin,title:clean(dest.title||''),tabId:destId,readyMs:0,queryMs:0,actionMs:Date.now()-started,verifyMs:0,loading:false,dialogs:0}
+   s.observed=ev;s.title=ev.title
+   return formatRemoteReply(m,true,'Switched to '+(ev.title||p.origin),ev,undefined,Date.now()-started)
+  }
+
+  if(op==='close_tab'){
+   const closeId=Number(stepObj.tab||explicitTabId)
+   if(!agentCreatedTabs.has(closeId))throw new BrowserActionError('permission_denied','Refused to close a tab not created by the agent.')
+   await chrome.tabs.remove(closeId)
+   agentCreatedTabs.delete(closeId)
+   lastObservationByTab.delete(closeId)
+   if((await chrome.tabs.query({})).some(x=>x.id===closeId))throw new BrowserActionError('action_verification_failed','Temporary tab still open')
+   const ev:Evidence={controls:[],text:'Closed temporary tab '+closeId,url:p.origin,title:s.title,tabId:p.tab||undefined,readyMs:0,queryMs:0,actionMs:Date.now()-started,verifyMs:0,loading:false,dialogs:0}
+   return formatRemoteReply(m,true,ev.text,ev,undefined,Date.now()-started)
+  }
+
+  if(op==='open'){
+   if(p.mode!=='Browser Autopilot'&&!allowed(p,p.tab,stepObj.url))throw new BrowserActionError('permission_denied','Destination outside authorized origins')
+   if(p.mode==='Browser Autopilot'&&!p.autopilotGranted)throw new BrowserActionError('browser_authorization_missing','Browser Autopilot host permission is not granted')
+   if(p.mode==='Restricted')throw new BrowserActionError('permission_denied','Opening another tab needs Trusted sites or Browser Autopilot access')
+   const created=await chrome.tabs.create({active:false,url:'about:blank'})
+   const navigating=created.id!
+   agentCreatedTabs.add(navigating)
+   let transitionMs=0
+   let navBlocker:string|undefined
+   const navStart=Date.now()
+   try{
+    transitionMs=await transition(navigating,signal,()=>chrome.tabs.update(navigating,{url:stepObj.url}),stepObj.url)
+   }catch(navErr){
+    signal.throwIfAborted()
+    const errMsg=(navErr as Error)?.message||''
+    if(/Browser refused navigation|History navigation left authorized/i.test(errMsg))throw navErr
+    const destCheck=await check(p,navigating).catch(()=>undefined)
+    const destOrigin=destCheck?.url?site(destCheck.url):''
+    if(!destOrigin||destOrigin!==site(stepObj.url)){
+     throw new BrowserActionError('page_loading',errMsg||'Page load not verified. Check the requested route.')
+    }
+    transitionMs=Date.now()-navStart
+    navBlocker='navigation_readiness_timeout'
+   }
+   const dest=await check(p,navigating)
+   signal.throwIfAborted()
+   const tabSettings={...p,tab:navigating,origin:site(dest.url)}
+   const ev=await dom(tabSettings,{op:'observe'},reqRun,signal)
+   ev.transitionMs=transitionMs
+   await attachDocumentIdentity(ev,navigating,++generation)
+   ev.navigationGeneration=ev.navigationGeneration??getTabNavGen(navigating)
+   if(navBlocker&&dest.status==='loading'){
+    ev.readinessBlocker=navBlocker
+    if(ev.world)ev.world.readinessBlocker=navBlocker
+   }
+   recordObservedEvidence(navigating,ev)
+   return formatRemoteReply(m,true,ev.title+' · '+ev.url,ev,undefined,Date.now()-started)
+  }
+
+  // Resolve target tab without colliding with concurrent tabs when explicitTabId is set.
+  let t:chrome.tabs.Tab
+  if(explicitTabId){
+   t=await check(p,explicitTabId)
+  }else{
+   if(op==='navigate'){
+    if(p.mode!=='Browser Autopilot'&&!allowed(p,p.tab,stepObj.url))throw new BrowserActionError('permission_denied','Destination outside authorized origins')
+    if(p.mode==='Browser Autopilot'&&!p.autopilotGranted)throw new BrowserActionError('browser_authorization_missing','Browser Autopilot host permission is not granted')
+    const existing=await findAuthorizedTabByTarget(p,stepObj.url)
+    if(existing?.id){
+     const targetOrigin=site(stepObj.url)
+     p.tab=existing.id;p.origin=site(existing.url)||targetOrigin;save()
+     const normPath=(raw?:string)=>{try{const u=new URL(raw||'');return u.origin+u.pathname.replace(/\/+$/,'')+u.search}catch{return ''}}
+     if(site(existing.url)===targetOrigin&&existing.status!=='loading'&&normPath(existing.url)===normPath(stepObj.url)){
+      await focusTabWindow(existing.id)
+      const tabSettings={...p,tab:existing.id,origin:site(existing.url)}
+      const ev=await dom(tabSettings,{op:'status'},reqRun,signal)
+      await attachDocumentIdentity(ev,existing.id,++generation)
+      ev.tabId=existing.id
+      ev.alreadyCompleted=true
+      recordObservedEvidence(existing.id,ev)
+      s.observed=ev;s.title=ev.title
+      return formatRemoteReply(m,true,ev.title+' · '+ev.url,ev,undefined,Date.now()-started)
+     }
+    }
+   }
+   const allowCreate=op==='navigate'
+   t=await resolveTargetTab(p,allowCreate,op==='navigate')
+  }
+  const tabId=t.id!
+  const tabSettings={...p,tab:tabId,origin:site(t.url)}
+  const isBgTab=!!explicitTabId&&explicitTabId!==p.tab
+
+  if(op==='navigate'||op==='back'||op==='forward'||op==='reload'){
+   if('url' in stepObj&&p.mode!=='Browser Autopilot'&&!allowed(p,tabId,stepObj.url))throw new BrowserActionError('permission_denied','Destination outside authorized origins')
+   if('url' in stepObj&&p.mode==='Browser Autopilot'&&!p.autopilotGranted)throw new BrowserActionError('browser_authorization_missing','Browser Autopilot host permission is not granted')
+   let transitionMs=0
+   let navBlocker:string|undefined
+   const navStart=Date.now()
+   try{
+    transitionMs=await transition(tabId,signal,async()=>{
+     if('url' in stepObj)return chrome.tabs.update(tabId,{url:stepObj.url})
+     if(op==='reload')return chrome.tabs.reload(tabId)
+     const dir:'back'|'forward'=op==='back'?'back':'forward'
+     try{
+      return await chrome.scripting.executeScript({target:{tabId},func:(d:'back'|'forward')=>{d==='back'?history.back():history.forward()},args:[dir]})
+     }catch{
+      return dir==='back'?chrome.tabs.goBack(tabId):chrome.tabs.goForward(tabId)
+     }
+    },'url' in stepObj?stepObj.url:undefined,(op==='back'||op==='forward'||(op==='navigate'&&t.url!==stepObj.url))?t.url:undefined)
+   }catch(navErr){
+    signal.throwIfAborted()
+    const errMsg=(navErr as Error)?.message||''
+    if(/Browser refused navigation|History navigation left authorized/i.test(errMsg))throw navErr
+    const destCheck=await check(p,tabId).catch(()=>undefined)
+    const destOrigin=destCheck?.url?site(destCheck.url):''
+    const reachedWeb=!!destOrigin&&((!('url' in stepObj))||destOrigin===site(stepObj.url)||destCheck?.url!==t.url)
+    if(!reachedWeb)throw new BrowserActionError('page_loading',errMsg||'Page load not verified. Check the requested route.')
+    transitionMs=Date.now()-navStart
+    navBlocker='navigation_readiness_timeout'
+   }
+   const dest=await check(p,tabId)
+   if(['back','forward'].includes(op)&&t.url===dest.url)throw new BrowserActionError('action_verification_failed','History navigation did not change the URL')
+   signal.throwIfAborted()
+   const destSettings={...tabSettings,origin:site(dest.url)}
+   if(!isBgTab){p.tab=tabId;p.origin=site(dest.url);save();await focusTabWindow(tabId)}
+   const ev=await dom(destSettings,{op:'status'},reqRun,signal)
+   ev.transitionMs=transitionMs
+   await attachDocumentIdentity(ev,tabId,++generation)
+   ev.navigationGeneration=ev.navigationGeneration??getTabNavGen(tabId)
+   if(navBlocker&&dest.status==='loading'){
+    ev.readinessBlocker=navBlocker
+    if(ev.world)ev.world.readinessBlocker=navBlocker
+   }
+   recordObservedEvidence(tabId,ev)
+   if(!isBgTab){s.observed=ev;s.title=ev.title}
+   return formatRemoteReply(m,true,ev.title+' · '+ev.url,ev,undefined,Date.now()-started)
+  }
+
+  // Helper to dispatch an action locally against tabSettings with single safe stale_observation rebind.
+  const dispatchLocal=async(act:Step,elId:string|undefined,approved:boolean,obsId?:string,prior?:Evidence,control?:Control)=>{
+   const elIdentity=reqElIdentity||control?.elementIdentity
+   const navGen=reqNavGen??getTabNavGen(tabId)
+   const sendAct=(id?:string,oId?:string)=>dispatchNavigationSafe(
+    tabSettings,
+    id&&'elementId' in act?{...act,elementId:id}:act,
+    reqRun,signal,id,approved,++generation,oId,elIdentity,navGen
+   )
+   try{
+    return await sendAct(elId,obsId)
+   }catch(err){
+    if(!(err instanceof BrowserActionError)||err.code!=='stale_observation'||!control||!prior||
+       prior.observationId!==obsId||prior.tabId!==tabId||!['click','hover','focus','expand'].includes(act.op)||danger.test(control.name))throw err
+    await boundary(signal)
+    const fresh=await dom(tabSettings,{op:'wait_condition',condition:'control_appears',target:control.name,timeoutMs:2200},reqRun,signal)
+    await attachDocumentIdentity(fresh,tabId,generation)
+    recordObservedEvidence(tabId,fresh)
+    const matches=fresh.controls.filter(c=>sameControl(control,c))
+    if(!sameContext(prior,fresh)||matches.length!==1)throw err
+    return sendAct(matches[0].id,fresh.observationId)
+   }
+  }
+
+  if(op==='search'&&isAutopilot()){
+   if(!isBgTab)await focusTabWindow(tabId)
+   let navRes
+   try{
+    navRes=await dispatchNavigationSafe(tabSettings,stepObj,reqRun,signal,undefined,true,++generation)
+   }catch(searchErr){
+    signal.throwIfAborted()
+    if(!(searchErr instanceof BrowserActionError)||searchErr.code!=='dom_element_not_found')throw searchErr
+    // SPA toggle fallback: click search trigger button once to reveal hidden search input, then retry search.
+    const pre=await dom(tabSettings,{op:'controls'},reqRun,signal)
+    await attachDocumentIdentity(pre,tabId,generation)
+    recordObservedEvidence(tabId,pre)
+    const toggle=pre.controls.find(c=>c.kind==='search_trigger'||(/^(button|link)$/.test(c.role)&&/\bsearch\b/i.test(c.name)))
+    if(!toggle)throw searchErr
+    await dispatchLocal({op:'click',target:toggle.name},toggle.id,true,pre.observationId,pre,toggle)
+    navRes=await dispatchNavigationSafe(tabSettings,stepObj,reqRun,signal,undefined,true,++generation)
+   }
+   await boundary(signal)
+   const after=navRes.evidence
+   after.documentId=navRes.documentId;after.generation=generation;after.tabId=tabId;after.transitionMs=navRes.transitionMs
+   after.navigationGeneration=after.navigationGeneration??getTabNavGen(tabId)
+   const destOrigin=site(after.url)
+   if(!isBgTab&&destOrigin&&destOrigin!==p.origin){p.origin=destOrigin;save()}
+   recordObservedEvidence(tabId,after)
+   if(!isBgTab){s.observed=after;s.title=after.title}
+   return formatRemoteReply(m,true,'Verified search · '+stepObj.value+(after.title?' ('+after.title+')':''),after,undefined,Date.now()-started)
+  }
+
+  if(('elementId' in stepObj&&stepObj.elementId)||('group' in stepObj&&stepObj.group&&['click','expand','focus','hover','inspect','insert','select'].includes(op))){
+   const id='elementId' in stepObj?stepObj.elementId:undefined
+   const prior=lastObservationByTab.get(tabId)??lastRemoteObservation
+   let control=prior?.observationId===reqObsId&&prior?.tabId===tabId?prior?.controls.find(c=>c.id===id):undefined
+   if(!control&&id&&prior?.tabId===tabId){
+    control=prior.controls.find(c=>(reqElIdentity&&c.elementIdentity===reqElIdentity)||c.id===id)
+   }
+   if(control?.ambiguous&&op==='click')throw new BrowserActionError('dom_element_not_found','Multiple controls share this label.')
+   if(id&&!reqObsId&&!reqElIdentity)throw new BrowserActionError('stale_observation','A current observation ID is required.')
+   const targetLabel=control?.name||m.target||''
+   const confirm=op==='click'&&!!targetLabel&&danger.test(targetLabel)
+   if(confirm)await waitForUser('Click '+targetLabel+' on '+tabSettings.origin+'?',signal)
+   const approved=!!confirm||(isAutopilot()&&(!targetLabel||!danger.test(targetLabel)))
+   const navRes=await dispatchLocal(stepObj,id,approved,reqObsId,prior,control)
+   await boundary(signal)
+   const after=navRes.evidence
+   const destOrigin=site(after.url)
+   if(!isBgTab&&destOrigin&&destOrigin!==p.origin){p.origin=destOrigin;save()}
+   after.tabId=tabId;after.transitionMs=navRes.transitionMs;after.documentId=navRes.documentId;after.generation=generation
+   after.navigationGeneration=after.navigationGeneration??getTabNavGen(tabId)
+   if(after.world){after.world.tabId=tabId;after.world.windowId=t.windowId;after.world.documentId=navRes.documentId;after.world.generation=generation}
+   recordObservedEvidence(tabId,after)
+   if(!isBgTab){s.observed=after;s.title=after.title}
+   return formatRemoteReply(m,true,after.outcomeSummary||('Verified '+op),after,undefined,Date.now()-started)
+  }
+
+  if(op==='click'&&'target' in stepObj&&stepObj.target&&/^(?:(?:this|that)(?: button| link)?|ordinal:\d+)$/i.test(stepObj.target)){
+   const pointed=/^(this|that)( button| link)?$/i.test(stepObj.target)
+   if(pointed&&!t.active)throw new BrowserActionError('target_tab_unavailable','Point to a control on the authorized active tab.')
+   const navRes=await dispatchLocal(stepObj,undefined,isAutopilot(),undefined,undefined,undefined)
+   await boundary(signal)
+   const after=navRes.evidence
+   const destOrigin=site(after.url)
+   if(!isBgTab&&destOrigin&&destOrigin!==p.origin){p.origin=destOrigin;save()}
+   after.tabId=tabId;after.transitionMs=navRes.transitionMs;after.documentId=navRes.documentId;after.generation=generation
+   after.navigationGeneration=after.navigationGeneration??getTabNavGen(tabId)
+   recordObservedEvidence(tabId,after)
+   if(!isBgTab){s.observed=after;s.title=after.title}
+   return formatRemoteReply(m,true,after.outcomeSummary||('Verified '+op),after,undefined,Date.now()-started)
+  }
+
+  if(op==='insert'&&'target' in stepObj&&stepObj.target&&/^(this|that|focused|here)$/i.test(stepObj.target)){
+   const navRes=await dispatchLocal(stepObj,undefined,isAutopilot(),undefined,undefined,undefined)
+   await boundary(signal)
+   const after=navRes.evidence
+   after.tabId=tabId;after.transitionMs=navRes.transitionMs;after.documentId=navRes.documentId;after.generation=generation
+   recordObservedEvidence(tabId,after)
+   if(!isBgTab){s.observed=after;s.title=after.title}
+   return formatRemoteReply(m,true,after.outcomeSummary||('Verified '+op),after,undefined,Date.now()-started)
+  }
+
+  if(op==='play_media'){
+   if(!isBgTab)await focusTabWindow(tabId)
+   const nav=await dispatchNavigationSafe(tabSettings,stepObj,reqRun,signal,undefined,isAutopilot(),++generation)
+   await boundary(signal)
+   if(site(nav.evidence.url)!==site(t.url))throw new BrowserActionError('permission_denied','Player opened on another origin.')
+   const ev=nav.evidence.playback?nav.evidence:await dom(tabSettings,{op:'check_playback'},reqRun,signal)
+   if(!ev.playback?.playing||!ev.playback.advancing)throw new BrowserActionError('action_verification_failed','Player opened but playback is not advancing.')
+   recordObservedEvidence(tabId,ev)
+   if(!isBgTab){s.observed=ev;s.title=ev.title}
+   return formatRemoteReply(m,true,ev.outcomeSummary||ev.text||'Playing media',ev,undefined,Date.now()-started)
+  }
+
+  if(op==='select_profile'||(op==='search'||('target' in stepObj&&stepObj.target&&op!=='wait'&&op!=='section'&&op!=='wait_condition'&&op!=='scroll_to'))){
+   // Profile selection keeps the rich existing profile chooser logic via start() when no explicit background tab.
+   if(op==='select_profile'&&!isBgTab){
+    return await start(m.operation+' '+(m.target||''),m,undefined,signal)
+   }
+   let pre=await dom(tabSettings,{op:'controls'},reqRun,signal)
+   await attachDocumentIdentity(pre,tabId,generation)
+   recordObservedEvidence(tabId,pre)
+   let candidates=pre.controls
+   let options=op==='search'
+    ?candidates.filter(c=>c.kind==='search_input'||/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
+    :candidates.filter(c=>c.name.toLowerCase()===((stepObj as {target?:string}).target||'').toLowerCase())
+   if(op==='search'&&!options.length){
+    const toggle=candidates.find(c=>c.kind==='search_trigger'||(/^(button|link)$/.test(c.role)&&/\bsearch\b/i.test(c.name)))
+    if(toggle){
+     const toggleRes=await dispatchLocal({op:'click',target:toggle.name},toggle.id,isAutopilot(),pre.observationId,pre,toggle)
+     pre=toggleRes.evidence
+     candidates=pre.controls
+     options=candidates.filter(c=>c.kind==='search_input'||/^(search|searchbox)$/.test(c.role)||(/search/i.test(c.name)&&/text|search/.test(c.role)))
+    }
+   }
+   if(!options.length&&'target' in stepObj&&stepObj.target)options=candidates.filter(c=>c.name.toLowerCase().includes(stepObj.target!.toLowerCase()))
+   if(!options.length&&op==='click'&&'target' in stepObj&&stepObj.target){
+    try{
+     pre=await dom(tabSettings,{op:'wait',target:stepObj.target},reqRun,signal,undefined,false,2500)
+     await attachDocumentIdentity(pre,tabId,generation)
+     recordObservedEvidence(tabId,pre)
+     candidates=pre.controls
+     options=candidates.filter(c=>c.name.toLowerCase()===stepObj.target!.toLowerCase())
+     if(!options.length)options=candidates.filter(c=>c.name.toLowerCase().includes(stepObj.target!.toLowerCase()))
+    }catch(waitErr){
+     signal.throwIfAborted()
+     if(!(waitErr instanceof BrowserActionError)||waitErr.code!=='action_verification_failed')throw waitErr
+    }
+   }
+   const target=options[0]
+   if(!target)throw new BrowserActionError('dom_element_not_found','No matching control found. Use "controls" to inspect visible elements.')
+   if(target.ambiguous)throw new BrowserActionError('dom_element_not_found','Multiple controls have the same label. Specify a group.')
+   const isRisky=danger.test(target.name)
+   let approved=isAutopilot()&&!isRisky
+   if(isRisky||!isAutopilot()){
+    await waitForUser(op+' '+target.name+('value' in stepObj?' · '+stepObj.value:'')+' on '+tabSettings.origin+'?',signal)
+    approved=true
+   }
+   const navRes=await dispatchLocal(stepObj,target.id,approved,pre.observationId,pre,target)
+   await boundary(signal)
+   const after=navRes.evidence
+   const destOrigin=site(after.url)
+   if(!isBgTab&&destOrigin&&destOrigin!==p.origin){p.origin=destOrigin;save()}
+   after.tabId=tabId;after.transitionMs=navRes.transitionMs;after.documentId=navRes.documentId;after.generation=generation
+   after.navigationGeneration=after.navigationGeneration??getTabNavGen(tabId)
+   recordObservedEvidence(tabId,after)
+   if(!isBgTab){s.observed=after;s.title=after.title}
+   return formatRemoteReply(m,true,'Verified '+op+' · '+target.name+(after.title?' ('+after.title+')':''),after,undefined,Date.now()-started)
+  }
+
+  // Remaining direct tab operations (scroll, scroll_to, press_key, wait_condition, set_playback_rate, etc.)
+  const ev=await dom(tabSettings,stepObj,reqRun,signal,m.elementId||undefined,isAutopilot(),m.timeoutMs??undefined,reqObsId,reqElIdentity,reqNavGen??getTabNavGen(tabId))
+  await attachDocumentIdentity(ev,tabId,generation)
+  ev.navigationGeneration=ev.navigationGeneration??getTabNavGen(tabId)
+  recordObservedEvidence(tabId,ev)
+  if(!isBgTab){s.observed=ev;s.title=ev.title}
+  return formatRemoteReply(m,true,ev.outcomeSummary||ev.text||('Verified '+op),ev,undefined,Date.now()-started)
+ }catch(e){
+  const msg=signal.aborted?'Stopped locally. Inspect the tab before retrying.':e instanceof z.ZodError?'Invalid or unsupported browser plan.':(e as Error).message
+  const code=signal.aborted?'action_verification_failed':e instanceof BrowserActionError?e.code:e instanceof z.ZodError?'unsupported_operation':'action_verification_failed'
+  return formatRemoteReply(m,false,msg,undefined,code,Date.now()-started)
+ }finally{
+  activeRemoteMutations=Math.max(0,activeRemoteMutations-1)
+ }
+}
 async function start(text:string,m?:Request,remaining?:Step[],externalSignal?:AbortSignal){
- if(s.running||parentTask&&!m)throw new BrowserActionError('action_verification_failed','A browser task is already running.')
+ if(s.running||(activeRemoteMutations>0&&!m))throw new BrowserActionError('action_verification_failed','A browser task is already running.')
  if(!p.armed)throw new BrowserActionError('browser_authorization_missing','Authorize a tab or enable Browser Autopilot first.')
  task=new AbortController()
  if(externalSignal){
@@ -1003,13 +1378,16 @@ const reconnect=connect(
   if(m.kind==='stop')stop(m.disarm??false)
   if(m.kind==='cancel'){if(!queues.cancel(m.id)&&m.id===remote)stop()}
   if(m.kind==='execute'){
-   const text=m.operation+' '+(m.target||m.query||'')
    const isSens=!!m.target&&danger.test(m.target)
    const lane=classifyLane(m.operation,isSens)
-   const tabKey=m.operation==='read_tab'||m.operation==='switch_tab'||m.operation==='close_tab'?(Number(m.value)||p.tab||0):(p.tab||0)
+   const tabKey=m.operation==='open_tab'
+    ? (openTabKeySeq--)
+    : m.tabId
+     ? m.tabId
+     : (m.operation==='read_tab'||m.operation==='switch_tab'||m.operation==='close_tab'?(Number(m.value)||p.tab||0):(p.tab||0))
    const job=lane==='read'
     ? queues.enqueue(m.id,'read',tabKey,sig=>runParallelRead(m,sig))
-    : queues.enqueue(m.id,lane,tabKey,sig=>start(text,m,undefined,sig))
+    : queues.enqueue(m.id,lane,tabKey,sig=>runRemoteMutation(m,sig))
    void job.catch(err=>({
     success:false,
     message:(err as Error).message||'Browser busy or access disabled',
@@ -1026,6 +1404,7 @@ ready.then(()=>ping(true))
 chrome.commands.onCommand.addListener(c=>{if(c==='stop')stop(true)})
 chrome.tabs.onRemoved.addListener(id=>{
  agentCreatedTabs.delete(id)
+ lastObservationByTab.delete(id)
  if(p.tab===id){
   p.tab=0;p.origin=''
   if(!isAutopilot()&&s.steps[s.index]?.op!=='close')stop(true)

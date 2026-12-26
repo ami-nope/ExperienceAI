@@ -71,7 +71,23 @@ Consistent task phases:
 
 `MainWindow.xaml.cs` treats all active states (including `planning`, `observing`, `executing`, `verifying`, `recovering`, and `waiting_for_user`) as running in the in-app HUD. Terminal tasks produce `unifiedTaskResult` containing concise `siri_reply`, detailed `windows_reply`, `verified_results`, `incomplete_milestones`, `failure_reason`, `outcome`, and `unified_telemetry` alongside `completion_semantics` (`native_launch_confirmed`, `state_change_verified`, `read_only_verified`, `compound_verified`).
 
-## 7. Future Live Interaction Interface
+## 7. Execution Roadmap
+
+### Agent intelligence
+
+Before enabling continuous voice interaction, verify these execution requirements.
+
+| Capability | Acceptance criteria |
+| --- | --- |
+| Working memory | Keep the objective, constraints, verified steps and pending work per task. Resume without repeating completed steps. |
+| Parallel execution | Read two independent, authorized tabs concurrently. Keep results tied to each tab and serialize writes and focus changes. |
+| Self-correction | If a step makes no progress, refresh the observation and try a different safe strategy. Never replay an action whose outcome is unknown. |
+| Predictive context | While interpreting a command, prefetch relevant authorized tab metadata. Discard it if the tab or document changes. |
+| Adaptive reasoning | Use zero model calls for deterministic commands. Use a costlier model only when cheaper methods fall short, respect existing budgets and log the reason. |
+| Interruption handling | On a correction, pause new actions, reconcile any in-flight action and replan only the affected steps. Cancel stops the task. |
+| Outcome verification | Check the requested result with a fresh, independent observation. For playback, confirm the requested title and advancing playhead. Report any unverified steps. |
+
+### Continuous voice interaction
 
 [live_session.go](server/live_session.go) defines the provider-neutral `liveSession`, `liveSessionConfig`, `liveTurnInput`, `liveTurnEvent`, `liveOverlayHint`, and `liveSessionHost` interfaces for future Gemini Live, continuous voice, streaming STT, interruptible TTS, on-demand/change-gated screen observations (`max_fps` ≤ 2), and Guide Mode overlays. All Live sessions reuse `defaultCapabilityRegistry()` and `bridge.routeRequest()`. Full Live streaming runtime is deferred to a future phase.
 

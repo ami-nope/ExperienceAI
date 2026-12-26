@@ -58,8 +58,102 @@ type browserApproachRecord struct {
 	Reason   string `json:"reason"`
 }
 
+var browserStrategyLadder = []string{
+	"dom_semantic",
+	"element_identity_rebind",
+	"direct_url_or_site_search",
+	"find_in_page_or_keyboard",
+	"cropped_visual_region",
+}
+
+var (
+	constraintPriceRe   = regexp.MustCompile(`(?i)\b(?:under|below|less\s+than|max|at\s+most|budget)\s*(?:rs\.?|inr|₹|\$|usd|eur|€)?\s*(\d[\d,]*(?:\.\d{1,2})?)`)
+	constraintCountRe   = regexp.MustCompile(`(?i)\b(?:top|first|compare|list|find|show|get)\s+(\d{1,2})\b`)
+	constraintExcludeRe = regexp.MustCompile(`(?i)\b(?:without|exclude|excluding|except|avoid|no)\s+([a-z0-9][a-z0-9\s-]{1,28}?)(?:[,.;]|\s+(?:and|or|on|in|under|below)\b|$)`)
+	constraintLangRe    = regexp.MustCompile(`(?i)\b(?:in\s+(?:go|golang|python|rust|typescript|javascript|c\+\+|c#|java|sql|markdown|json|bullet\s+points?|a\s+table|table\s+format)|under\s+\d{1,4}\s+words?)\b`)
+)
+
+func extractTaskConstraints(text string) []string {
+	clean := strings.TrimSpace(localHandoffStripRe.ReplaceAllString(text, ""))
+	if clean == "" {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		val := strings.TrimSpace(sanitizeUntrustedBrowserText(s, 80))
+		if val == "" {
+			return
+		}
+		key := strings.ToLower(val)
+		if seen[key] || len(out) >= 10 {
+			return
+		}
+		seen[key] = true
+		out = append(out, val)
+	}
+	for _, m := range constraintPriceRe.FindAllString(clean, 3) {
+		add("budget: " + m)
+	}
+	for _, m := range constraintCountRe.FindAllString(clean, 2) {
+		add("count: " + m)
+	}
+	for _, m := range constraintExcludeRe.FindAllStringSubmatch(clean, 3) {
+		if len(m) == 2 {
+			add("exclude: " + strings.TrimSpace(m[1]))
+		}
+	}
+	for _, m := range constraintLangRe.FindAllString(clean, 3) {
+		add("format: " + m)
+	}
+	return out
+}
+
+func mergeTaskConstraints(existing, incoming []string) []string {
+	out := make([]string, 0, len(existing)+len(incoming))
+	seen := make(map[string]bool)
+	incomingPrefixes := make(map[string]bool)
+	for _, inc := range incoming {
+		if idx := strings.IndexByte(inc, ':'); idx > 0 {
+			prefix := strings.ToLower(inc[:idx])
+			if prefix == "budget" || prefix == "count" {
+				incomingPrefixes[prefix] = true
+			}
+		}
+	}
+	for _, ex := range existing {
+		if idx := strings.IndexByte(ex, ':'); idx > 0 {
+			prefix := strings.ToLower(ex[:idx])
+			if incomingPrefixes[prefix] {
+				// Newer correction replaces conflicting budget/count constraint.
+				continue
+			}
+		}
+		k := strings.ToLower(strings.TrimSpace(ex))
+		if k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, ex)
+		}
+	}
+	for _, inc := range incoming {
+		k := strings.ToLower(strings.TrimSpace(inc))
+		if k != "" && !seen[k] && len(out) < 12 {
+			seen[k] = true
+			out = append(out, inc)
+		}
+	}
+	return out
+}
+
 type browserTaskMemory struct {
 	Objective                      string                    `json:"objective"`
+	Constraints                    []string                  `json:"constraints,omitempty"`
+	CompletedSteps                 []string                  `json:"completed_steps,omitempty"`
+	ActiveTabIDs                   []int                     `json:"active_tab_ids,omitempty"`
+	Corrections                    []string                  `json:"corrections,omitempty"`
+	CurrentStrategy                string                    `json:"current_strategy,omitempty"`
+	StrategyHistory                []string                  `json:"strategy_history,omitempty"`
+	IneffectiveActions             int                       `json:"ineffective_actions,omitempty"`
 	ImmutableEntities              []string                  `json:"immutable_entities,omitempty"`
 	RequiredDeliverables           []string                  `json:"required_deliverables,omitempty"`
 	VerifiedFacts                  []string                  `json:"verified_facts,omitempty"`
@@ -82,6 +176,73 @@ type browserTaskMemory struct {
 	ReasoningEffort                string                    `json:"reasoning_effort,omitempty"`
 	EscalatedToTerra               bool                      `json:"escalated_to_terra,omitempty"`
 	EscalationReason               string                    `json:"escalation_reason,omitempty"`
+}
+
+func (m *browserTaskMemory) addCompletedStep(step string) {
+	s := strings.TrimSpace(step)
+	if s == "" {
+		return
+	}
+	for _, existing := range m.CompletedSteps {
+		if existing == s {
+			return
+		}
+	}
+	if len(m.CompletedSteps) >= 24 {
+		m.CompletedSteps = append(m.CompletedSteps[1:], s)
+		return
+	}
+	m.CompletedSteps = append(m.CompletedSteps, s)
+}
+
+func (m *browserTaskMemory) trackActiveTab(tabID int) {
+	if tabID <= 0 {
+		return
+	}
+	for _, id := range m.ActiveTabIDs {
+		if id == tabID {
+			return
+		}
+	}
+	m.ActiveTabIDs = append(m.ActiveTabIDs, tabID)
+}
+
+func (m *browserTaskMemory) untrackActiveTab(tabID int) {
+	if tabID <= 0 || len(m.ActiveTabIDs) == 0 {
+		return
+	}
+	out := m.ActiveTabIDs[:0]
+	for _, id := range m.ActiveTabIDs {
+		if id != tabID {
+			out = append(out, id)
+		}
+	}
+	m.ActiveTabIDs = out
+}
+
+func (m *browserTaskMemory) advanceStrategy(reason string) (string, bool) {
+	cur := m.CurrentStrategy
+	if cur == "" {
+		cur = browserStrategyLadder[0]
+		m.CurrentStrategy = cur
+	}
+	idx := -1
+	for i, s := range browserStrategyLadder {
+		if s == cur {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || idx+1 >= len(browserStrategyLadder) {
+		return cur, false
+	}
+	next := browserStrategyLadder[idx+1]
+	m.StrategyHistory = append(m.StrategyHistory, cur+"->"+next+": "+sanitizeUntrustedBrowserText(reason, 80))
+	if len(m.StrategyHistory) > 8 {
+		m.StrategyHistory = m.StrategyHistory[len(m.StrategyHistory)-8:]
+	}
+	m.CurrentStrategy = next
+	return next, true
 }
 
 func (m *browserTaskMemory) addFact(fact string) {
@@ -230,6 +391,8 @@ func newBrowserWorldState(deviceID, taskID, objective string) *browserWorldState
 		LoopGuard:       newBrowserLoopGuard(),
 		Memory: browserTaskMemory{
 			Objective:            objective,
+			Constraints:          extractTaskConstraints(objective),
+			CurrentStrategy:      browserStrategyLadder[0],
 			ImmutableEntities:    extractImmutableEntities(objective),
 			RequiredDeliverables: extractDeliverables(objective),
 			CurrentApproach:      1,
@@ -663,6 +826,24 @@ func (w *browserWorldState) CompactPromptSummary(prevSentHash string) string {
 	}
 	if w.ObservedQuery != "" {
 		fmt.Fprintf(&b, "Observed query: %q\n", w.ObservedQuery)
+	}
+	if len(w.Memory.Constraints) > 0 || len(w.Memory.CompletedSteps) > 0 || len(w.Memory.Corrections) > 0 || len(w.Memory.ActiveTabIDs) > 1 {
+		b.WriteString("[Working Memory]\n")
+		if len(w.Memory.Constraints) > 0 {
+			fmt.Fprintf(&b, "Constraints: %s\n", strings.Join(w.Memory.Constraints, " | "))
+		}
+		if len(w.Memory.CompletedSteps) > 0 {
+			fmt.Fprintf(&b, "Completed steps: %s\n", strings.Join(w.Memory.CompletedSteps, " -> "))
+		}
+		if len(w.Memory.ActiveTabIDs) > 0 {
+			fmt.Fprintf(&b, "Active tabs: %v\n", w.Memory.ActiveTabIDs)
+		}
+		if len(w.Memory.Corrections) > 0 {
+			fmt.Fprintf(&b, "User corrections (MUST HONOR): %s\n", strings.Join(w.Memory.Corrections, " | "))
+		}
+		if w.Memory.CurrentStrategy != "" {
+			fmt.Fprintf(&b, "Strategy: %s (ineffective=%d)\n", w.Memory.CurrentStrategy, w.Memory.IneffectiveActions)
+		}
 	}
 	if len(w.Memory.ImmutableEntities) > 0 {
 		fmt.Fprintf(&b, "Exact entities (preserve verbatim): %s\n", strings.Join(w.Memory.ImmutableEntities, ", "))

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -171,6 +172,30 @@ func (b *bridge) decide(ctx context.Context, t *visualTask, budget *visualTokenB
 			LatencyMS:           latencyMS,
 			ProviderErrorCode:   errCode,
 			ProviderErrorDetail: errDetail,
+		})
+		outText := fmt.Sprintf("answers=%d", len(d.Answers))
+		if err != nil {
+			outText = errDetail
+		} else {
+			for k, ans := range d.Answers {
+				outText = fmt.Sprintf("%s=%s (%.2f)", k, ans.Choice, ans.Confidence)
+				break
+			}
+		}
+		b.inspector.recordAICall(status.TaskID, inspectorAICall{
+			Provider:         "decisions",
+			Model:            q.Model,
+			Tier:             "L2",
+			LatencyMS:        latencyMS,
+			PromptTokens:     d.Usage.Input,
+			CandidateTokens:  d.Usage.Output,
+			TotalTokens:      d.Usage.Input + d.Usage.Output,
+			EstimatedCostINR: d.INR,
+			InputSummary:     truncateUTF8(q.State, 180),
+			OutputSummary:    outText,
+			ParseOutcome:     func() string { if err != nil { return "decision_failed" }; return "ok" }(),
+			FallbackReason:   errCode,
+			Wasted:           err != nil,
 		})
 	}
 	t.addCostINR(d.INR, time.Now())

@@ -454,6 +454,57 @@ func matchSiteInText(text string) (siteEntry, bool) {
 	return bestSite, found
 }
 
+// extractMentionedSites returns distinct registered sites mentioned in text,
+// ordered by first appearance (up to maxCount). Useful for parallel multi-tab workflows.
+func extractMentionedSites(text string, maxCount int) []siteEntry {
+	cleaned := strings.TrimSpace(localHandoffStripRe.ReplaceAllString(text, ""))
+	if cleaned == "" || maxCount <= 0 {
+		return nil
+	}
+	lower := strings.ToLower(cleaned)
+	globalSites.mu.RLock()
+	bindings := globalSites.aliases
+	globalSites.mu.RUnlock()
+
+	type siteHit struct {
+		pos  int
+		site siteEntry
+	}
+	seen := make(map[string]bool)
+	var hits []siteHit
+	for _, b := range bindings {
+		if seen[b.site.ID] {
+			continue
+		}
+		// Skip short 1-2 char aliases in multi-site scan to avoid false positives like "in"/"x".
+		if len(b.alias) <= 2 {
+			continue
+		}
+		if b.site.DesktopPreferred && !strings.Contains(lower, b.alias) {
+			continue
+		}
+		loc := b.re.FindStringIndex(lower)
+		if loc == nil {
+			continue
+		}
+		seen[b.site.ID] = true
+		pos := loc[0]
+		if pos < len(lower) && (lower[pos] < 'a' || lower[pos] > 'z') && (lower[pos] < '0' || lower[pos] > '9') {
+			pos++
+		}
+		hits = append(hits, siteHit{pos: pos, site: b.site})
+	}
+	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
+	if len(hits) > maxCount {
+		hits = hits[:maxCount]
+	}
+	out := make([]siteEntry, len(hits))
+	for i, h := range hits {
+		out[i] = h.site
+	}
+	return out
+}
+
 func buildSiteSearchURL(site siteEntry, query string) (string, bool) {
 	q := strings.TrimSpace(query)
 	if q == "" || len(q) > 200 || containsCredentialKeyword(q) {

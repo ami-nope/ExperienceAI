@@ -5,3 +5,6 @@ powershell -ExecutionPolicy Bypass -File C:\Users\amiya\Desktop\Experience\scrip
 
 Server: 
 deploy-experienceai
+
+Save logs (local .md / .txt / .jsonl + version compare):
+powershell -ExecutionPolicy Bypass -File C:\Users\amiya\Desktop\Experience\scripts\Save-AgentLogs.ps1 -Compare

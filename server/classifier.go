@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -49,7 +50,7 @@ var (
 	browserOrdinalPattern = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:open|click|select|pick)(?:\s+on)?\s+(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\s+(?:one|item|option)\s*[.!?]*\s*$`)
 	browserListTabs       = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:list|show)\s+(?:my\s+|all\s+)?(?:open\s+|authorized\s+)?(?:browser\s+)?tabs\s*[.!?]*\s*$`)
 	browserSwitchTabName  = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:switch|go|change)\s+to\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 ._-]{1,64})\s+tab\s*[.!?]*\s*$`)
-	browserPlayPattern          = regexp.MustCompile(`(?i)\b(?:play|watch)\s+[A-Za-z0-9]|\b(?:and|then)\s+(?:play|watch)[.!?]*\s*$`)
+	browserPlayPattern          = regexp.MustCompile(`(?i)\b(?:play|watch)\s+[A-Za-z0-9]|\bstart\s+(?:playing\s+it|playback)\b|\b(?:and|then)\s+(?:play|watch)[.!?]*\s*$`)
 	browserShowPattern          = regexp.MustCompile(`(?i)\b(?:show(?:'s)?\s+page|open\s+the\s+show|open\s+(?:the|that|this)\s+(?:matching\s+)?article|open\s+(?:the\s+)?first\s+result|title\s+page|details\s+page)\b`)
 	explicitBrowserMediaPattern = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:play|watch|search(?:\s+for)?|find|open|continue)\s+(.+?)\s+(?:on|in)\s+([A-Za-z0-9.+() ]{2,40}?)\s*[.!?]*\s*$`)
 	complexSiteVerbPattern      = regexp.MustCompile(`(?i)\b(?:and|then|click|select|pick|choose|profile|play|watch|search|find|read|check|compare|order|add\s+to\s+cart|book|track|message|dm|dms|send|reply|post|submit|filter|sort|scroll|summarize|list|status|price|prices|score|scores|match|matches|live|deploy|deployment|logs|section|glossary|article|repo|repos|repositories|issue|issues|pull\s+request|pull\s+requests|pr|prs|latest|top|best|cheapest|unread|today|tonight|upcoming|leaderboard|stats)\b`)
@@ -68,7 +69,7 @@ var (
 	extendedTaskPattern   = regexp.MustCompile(`(?i)\b(extended|thorough|long[- ]running|keep trying|complete workflow|multi[- ]step)\b`)
 	profileSelectPattern  = regexp.MustCompile(`(?i)\b(?:select|pick|choose)\s+(?:my\s+|the\s+)?(?:profile\s+)?["']?([A-Za-z0-9_-]{2,24})["']?(?:\s+profile)?\b`)
 	searchQuotedPattern   = regexp.MustCompile(`(?i)\bsearch\s+(?:for\s+)?["']([^"']{1,100})["']`)
-	searchQueryPattern    = regexp.MustCompile(`(?i)\bsearch\s+(?:for\s+)?([^,;.\n!?]{1,120})`)
+	searchQueryPattern          = regexp.MustCompile(`(?i)\bsearch\s+(?:for\s+)?((?:[^,;.\n!?]|,[0-9]{3}){1,120})`)
 	searchTailPattern     = regexp.MustCompile(`(?i)\s+(?:and|then)\b.*$|\s+(?:open|click|select|choose|pick|find|locate|go\s+to|jump\s+to|play|watch|read|scroll|explain|verify|check)\s+(?:the|a|an|my|this|that|first|matching|requested|it)\b.*$|\s+(?:open|play|watch|read)\s+(?:it|this|that)\b.*$`)
 	knownSiteURLs         = map[string]string{
 		"netflix":     "https://www.netflix.com/",
@@ -209,6 +210,20 @@ func extractPlayTarget(objective string) string {
 		return ""
 	}
 	return raw
+}
+
+var inrLimit = regexp.MustCompile(`(?i)\s+(?:under|below|less than)\s+(?:(?:₹|rs\.?|inr)\s*([0-9][0-9,]*)|([0-9][0-9,]*)\s*(?:rupees|rs|inr|₹))\s*$`)
+
+func splitINRLimit(q string) (string, int) {
+	match := inrLimit.FindStringSubmatch(q)
+	if match == nil {
+		return q, 0
+	}
+	n, err := strconv.Atoi(strings.ReplaceAll(match[1]+match[2], ",", ""))
+	if err != nil || n <= 0 {
+		return q, 0
+	}
+	return strings.TrimSpace(strings.TrimSuffix(q, match[0])), n
 }
 
 func extractSearchQuery(objective string) string {
@@ -357,6 +372,9 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 }
 
 func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCtx browserServiceContext) taskClassification {
+	if i := strings.LastIndex(message, "\n[Local handoff: Foreground:"); i >= 0 && strings.HasSuffix(strings.TrimSpace(message), "]") && !strings.Contains(message[i+1:], "\n") {
+		message = strings.TrimSpace(message[:i])
+	}
 	if steps := parseCompoundWorkflow(message, visualCfg, browserCtx); len(steps) >= 2 {
 		return taskClassification{
 			Kind:               taskKindNativeRoutine,

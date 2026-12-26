@@ -22,9 +22,15 @@ public sealed class ActivityEntry : INotifyPropertyChanged
     public string StatusLabel { get; }
     public bool? Passed { get; }
     public string Details { get; }
+    public InspectorTaskTrace? Trace { get; }
 
     public bool HasDetails => !string.IsNullOrWhiteSpace(Details);
     public bool HasStatus => !string.IsNullOrEmpty(StatusLabel);
+    public bool HasTrace => Trace is not null;
+    public string StatusDot => Trace is not null ? AgentInspectorStore.StatusDot(Trace.Status) : (Passed switch { true => "🟢", false => "🔴", _ => "⚪" });
+    public string MetaSummary => Trace is not null ? AgentInspectorStore.FormatCompactMeta(Trace) : string.Empty;
+    public Visibility MetaVisibility => Trace is not null ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ExportVisibility => HasTrace ? Visibility.Visible : Visibility.Collapsed;
 
     public bool IsExpanded
     {
@@ -55,13 +61,14 @@ public sealed class ActivityEntry : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    public ActivityEntry(string time, string message, string statusLabel = "", bool? passed = null, string details = "")
+    public ActivityEntry(string time, string message, string statusLabel = "", bool? passed = null, string details = "", InspectorTaskTrace? trace = null)
     {
         Time = time;
         Message = message;
         StatusLabel = statusLabel;
         Passed = passed;
         Details = details;
+        Trace = trace;
     }
 
     private static SolidColorBrush Freeze(SolidColorBrush brush)

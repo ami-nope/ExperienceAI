@@ -253,12 +253,28 @@ func extractProfileCountsFromText(text string) map[string]string {
 	return out
 }
 
+var openFirstRepo = regexp.MustCompile(`(?i)\bopen\s+(?:the\s+)?(?:top|first)\s+(?:result|repo(?:sitory)?)\b`)
+
+func wantsRepoDetail(objective string) bool {
+	return strings.Contains(strings.ToLower(objective), "github") && openFirstRepo.MatchString(objective)
+}
+
 // checkDeliverablesSatisfied detects when all required facts for the objective
 // are already verified in working memory so the agent can finalize immediately
 // instead of burning turns re-observing.
 func checkDeliverablesSatisfied(world *browserWorldState, c taskClassification) (bool, []string, []string) {
 	if world == nil || len(world.Memory.RequiredDeliverables) == 0 {
 		return false, nil, nil
+	}
+	// List metrics alone cannot answer a request to open and explain one repository.
+	if wantsRepoDetail(world.Memory.Objective) || (c.WantsPlay && !playbackTitleMatches(c, world)) {
+		return false, nil, world.Memory.RequiredDeliverables
+	}
+	// Raw page counts can include unrelated recommendations and cart messages.
+	if world.Research != nil && world.Research.RequiredCount >= 2 {
+		if ok, _ := world.Research.HasSufficientEvidence(); !ok {
+			return false, nil, world.Memory.RequiredDeliverables
+		}
 	}
 	// Collect all observed profile metrics + text into searchable maps.
 	metrics := make(map[string]string)

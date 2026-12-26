@@ -255,6 +255,7 @@ type command struct {
 	Group               string  `json:"group,omitempty"`
 	Condition           string `json:"condition,omitempty"`
 	TimeoutMs           int    `json:"timeout_ms,omitempty"`
+	TabID               int    `json:"tab_id,omitempty"`
 	AllowLegacyFallback bool   `json:"allow_legacy_fallback,omitempty"`
 
 	// Only the bridge may derive this selector from the current UIA observation.
@@ -289,6 +290,8 @@ type bridge struct {
 	costLedger       *costLedger
 	workflows        *workflowStore
 	memoryTiers      *memoryTierStore
+	inspector        *agentInspectorStore
+	predictiveCache  *predictiveContextCache
 	dashboardEnabled bool
 	dashboardToken   string
 	aiSessions       *aiSessionStore
@@ -359,6 +362,8 @@ func newBridgeWithConfig(token, apiToken string, logger *jsonLineLogger, aiCfg a
 		costLedger:      newCostLedger("", defaultVisualAIConfig()),
 		workflows:       newWorkflowStore(""),
 		memoryTiers:     newMemoryTierStore(""),
+		inspector:       newAgentInspectorStore(""),
+		predictiveCache: newPredictiveContextCache(),
 		aiSessions:      newAISessionStore(aiCfg.maxSessions, aiCfg.historyTurns, aiCfg.sessionTTL),
 		aiSemaphore:     make(chan struct{}, aiCfg.maxConcurrent),
 		aiLimiter:       newAIRateLimiter(aiCfg.requestsPerMinute),
@@ -399,6 +404,7 @@ func configuredBridge(cfg config, logger *jsonLineLogger) *bridge {
 	b.workflows = newWorkflowStore(cfg.dataDir)
 	if cfg.dataDir != "" {
 		_ = loadSiteRegistryOverrides(cfg.dataDir + "/sites.json")
+		b.inspector = newAgentInspectorStore(cfg.dataDir + "/inspector_traces.jsonl")
 	}
 	if customPath := envOrDefault("EXPERIENCE_SITES_PATH", ""); customPath != "" {
 		_ = loadSiteRegistryOverrides(customPath)
@@ -428,10 +434,15 @@ func (b *bridge) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/tasks/{taskID}", b.getVisualTask)
 	mux.HandleFunc("POST /api/v1/tasks/{taskID}/pause", b.pauseVisualTask)
 	mux.HandleFunc("POST /api/v1/tasks/{taskID}/resume", b.resumeVisualTask)
+	mux.HandleFunc("POST /api/v1/tasks/{taskID}/correct", b.correctVisualTask)
 	mux.HandleFunc("DELETE /api/v1/tasks/{taskID}", b.cancelVisualTask)
 	mux.HandleFunc("GET /api/v1/workflows", b.listWorkflows)
 	mux.HandleFunc("PATCH /api/v1/workflows/{workflowID}", b.updateWorkflow)
 	mux.HandleFunc("DELETE /api/v1/workflows/{workflowID}", b.deleteWorkflow)
+	mux.HandleFunc("GET /api/v1/inspector/tasks", b.inspectorListTasks)
+	mux.HandleFunc("GET /api/v1/inspector/tasks/{taskID}", b.inspectorGetTask)
+	mux.HandleFunc("GET /api/v1/inspector/tasks/{taskID}/export.md", b.inspectorExportMarkdown)
+	mux.HandleFunc("GET /api/v1/inspector/compare", b.inspectorCompare)
 	return mux
 }
 
@@ -596,9 +607,31 @@ func isConcurrentReadOnlyCommand(requested command) bool {
 		return op == "list"
 	case "open_folder":
 		return op == "list"
+	case "browser_dom_action":
+		switch op {
+		case "read_tab", "list_tabs", "observe", "extract_structured",
+			"read_content", "read_visible_text", "read_article", "read_title",
+			"read_headings", "read_links", "read_tables", "read_section", "find_section",
+			"find_controls", "find_elements", "inspect_element", "awareness_snapshot",
+			"check_playback", "capture_region", "capture_tab", "wait_transition", "wait_for_condition":
+			return true
+		default:
+			return false
+		}
 	default:
 		return false
 	}
+}
+
+func isParallelBrowserCommand(requested command) bool {
+	if !strings.EqualFold(requested.Command, "browser_dom_action") {
+		return false
+	}
+	if isConcurrentReadOnlyCommand(requested) {
+		return true
+	}
+	op := strings.ToLower(requested.Operation)
+	return requested.TabID > 0 || op == "open_tab" || op == "close_tab"
 }
 
 func (b *bridge) executeVisualCommand(ctx context.Context, deviceID string, requested command) (commandReply, bool, error) {
@@ -1019,6 +1052,9 @@ func validCommand(requested command) bool {
 			return false
 		}
 		if requested.TimeoutMs < 0 || requested.TimeoutMs > 12000 {
+			return false
+		}
+		if requested.TabID < 0 {
 			return false
 		}
 		switch op {

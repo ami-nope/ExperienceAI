@@ -59,6 +59,9 @@ public sealed class RemoteCommand
     [JsonPropertyName("task_id")]
     public string? TaskId { get; set; }
 
+    [JsonPropertyName("tab_id")]
+    public int? TabId { get; set; }
+
     [JsonPropertyName("objective")]
     public string? Objective { get; set; }
 
@@ -285,7 +288,14 @@ public sealed class RestrictedCommandDispatcher
             "document_action" => op == "list",
             "open_folder" => op == "list",
             "bluetooth_action" => op is "status" or "list" or "device_status" or null or "",
-            "browser_dom_action" => op is "read_tab" or "extract_structured",
+            "browser_dom_action" => op is
+                "read_tab" or "list_tabs" or "observe" or "extract_structured" or
+                "read_content" or "read_visible_text" or "read_article" or "read_title" or
+                "read_headings" or "read_links" or "read_tables" or "read_section" or "find_section" or
+                "find_controls" or "find_elements" or "inspect_element" or "awareness_snapshot" or
+                "check_playback" or "capture_region" or "capture_tab" or "wait_transition" or
+                "wait_for_condition" or "open_tab" or "close_tab" ||
+                command.TabId is > 0,
             "calculator_read_display" => true,
             _ => false
         };

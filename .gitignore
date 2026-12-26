@@ -3,6 +3,7 @@
 .vs/
 /server/.env
 /server/logs/
+/logs/
 ExperienceAI/LocalModels/
 ExperienceAI/LocalRuntime/
 *.gguf

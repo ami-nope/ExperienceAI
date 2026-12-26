@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,8 +32,9 @@ type browserAgentAction struct {
 	Target    string   `json:"target,omitempty"`
 	Query     string   `json:"query,omitempty"`
 	Text      string   `json:"text,omitempty"`
-	URL       string   `json:"url,omitempty"`
-	URLs      []string `json:"urls,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	URLs      []string          `json:"urls,omitempty"`
+	Tabs      []parallelTabSpec `json:"tabs,omitempty"`
 	Direction string   `json:"direction,omitempty"`
 	Key       string   `json:"key,omitempty"`
 	Condition string   `json:"condition,omitempty"`
@@ -67,7 +70,7 @@ func (b *bridge) runBrowserAgentEntry(ctx context.Context, task *visualTask, c t
 var browserAllowedOps = []string{
 	"observe", "find_controls", "inspect_element", "extract_structured",
 	"read_content", "read_article", "read_title", "read_headings", "read_section", "read_tables", "read_links",
-	"list_tabs", "switch_tab", "open_tab", "read_tab", "close_tab", "investigate_links", "navigate", "go_back", "go_forward",
+	"list_tabs", "switch_tab", "open_tab", "read_tab", "close_tab", "investigate_links", "parallel_tabs", "navigate", "go_back", "go_forward",
 	"click_element", "expand_element", "focus_element", "hover_element",
 	"insert_text", "select_option", "search", "find_in_page", "press_allowed_key",
 	"scroll", "scroll_to", "wait_for_condition", "check_playback", "play_media", "set_playback_rate", "capture_tab", "awareness_snapshot", "capture_region",
@@ -84,6 +87,7 @@ Call browser_next_action with one decision:
 Rules:
 - Use ALL available senses: DOM Controls/Records, op="find_in_page" (Ctrl+F across text, headings, and poster img alt text), scroll, and op="capture_tab" (visual screenshot inspection) before ever giving up.
 - For multi-item comparisons, use op="investigate_links" with up to 3 observed urls.
+- To open/search/read up to 3 independent sites in parallel, use op="parallel_tabs" with tabs=[{url,query,mode}].
 - Prefer global search; never repeat an already-run search or unchanged observe.
 - If OPEN MODAL blocks an action, close/dismiss it (click Close/Dismiss, press Escape, or navigate to the site home) unless it asks for login/CAPTCHA/payment (use ask_user).
 - After selecting a profile, ignore corner profile menus and pick the requested main content.
@@ -130,6 +134,7 @@ func browserNextActionResponsesTool() []any {
 				"text":       map[string]any{"type": "string"},
 				"url":        map[string]any{"type": "string"},
 				"urls":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Max 3 observed URLs"},
+				"tabs":       map[string]any{"type": "array", "description": "Max 3 independent tabs to run in parallel", "items": map[string]any{"type": "object", "properties": map[string]any{"url": map[string]any{"type": "string"}, "query": map[string]any{"type": "string"}, "mode": map[string]any{"type": "string", "enum": []any{"extract", "text", "observe"}}}, "required": []string{"url"}}},
 				"direction":  map[string]any{"type": "string", "enum": []any{"up", "down", "top", "bottom"}},
 				"key":        map[string]any{"type": "string", "enum": []any{"Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Space", "PageDown", "PageUp", "Home", "End"}},
 				"condition":  map[string]any{"type": "string", "enum": []any{"settled", "url_changed", "text_appears", "control_appears", "dialog_closed"}},
@@ -163,6 +168,18 @@ func browserNextActionGeminiTool() []geminiToolSet {
 					"text":       map[string]any{"type": "STRING"},
 					"url":        map[string]any{"type": "STRING"},
 					"urls":       map[string]any{"type": "ARRAY", "items": map[string]any{"type": "STRING"}},
+					"tabs": map[string]any{
+						"type": "ARRAY",
+						"items": map[string]any{
+							"type": "OBJECT",
+							"properties": map[string]any{
+								"url":   map[string]any{"type": "STRING"},
+								"query": map[string]any{"type": "STRING"},
+								"mode":  map[string]any{"type": "STRING", "enum": []string{"extract", "text", "observe"}},
+							},
+							"required": []string{"url"},
+						},
+					},
 					"direction":  map[string]any{"type": "STRING", "enum": []string{"up", "down", "top", "bottom"}},
 					"key":        map[string]any{"type": "STRING", "enum": []string{"Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Space", "PageDown", "PageUp", "Home", "End"}},
 					"condition":  map[string]any{"type": "STRING", "enum": []string{"settled", "url_changed", "text_appears", "control_appears", "dialog_closed"}},
@@ -196,8 +213,9 @@ type browserNextActionPayload struct {
 	Group     string   `json:"group,omitempty"`
 	Query     string   `json:"query,omitempty"`
 	Text      string   `json:"text,omitempty"`
-	URL       string   `json:"url,omitempty"`
-	URLs      []string `json:"urls,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	URLs      []string          `json:"urls,omitempty"`
+	Tabs      []parallelTabSpec `json:"tabs,omitempty"`
 	Direction string   `json:"direction,omitempty"`
 	Key       string   `json:"key,omitempty"`
 	Condition string   `json:"condition,omitempty"`
@@ -239,6 +257,7 @@ func parseBrowserNextActionArgs(raw json.RawMessage) (browserAgentPlan, string, 
 				Text:      strings.TrimSpace(payload.Text),
 				URL:       strings.TrimSpace(payload.URL),
 				URLs:      payload.URLs,
+				Tabs:      payload.Tabs,
 				Direction: strings.TrimSpace(payload.Direction),
 				Key:       strings.TrimSpace(payload.Key),
 				Condition: strings.TrimSpace(payload.Condition),
@@ -344,6 +363,20 @@ func (b *bridge) logBrowserPlannerAttempt(task *visualTask, d plannerAttemptDiag
 		CompressedObservationBytes: d.ctxStats.CompressedObservationBytes,
 		ToolSchemaTokens:           d.ctxStats.ToolSchemaTokens,
 		EstimatedInputTokens:       d.ctxStats.EstimatedInputTokens,
+	})
+	b.inspector.recordAICall(status.TaskID, inspectorAICall{
+		Provider:        d.provider,
+		Model:           d.model,
+		Tier:            "L3",
+		LatencyMS:       d.latencyMS,
+		PromptTokens:    d.usage.PromptTokens,
+		CandidateTokens: d.usage.CandidateTokens,
+		TotalTokens:     d.usage.TotalTokens,
+		InputSummary:    fmt.Sprintf("dom=%d filtered=%d obs=%dB", d.ctxStats.RawDOMElements, d.ctxStats.FilteredElements, d.ctxStats.CompressedObservationBytes),
+		OutputSummary:   firstNonEmpty(d.responseShape, d.completionStatus),
+		ParseOutcome:    d.parseOutcome,
+		FallbackReason:  d.fallbackReason,
+		Wasted:          !ok,
 	})
 }
 
@@ -837,9 +870,55 @@ func parseBrowserAgentPlanStrict(raw, completionStatus, incompleteReason string)
 	return p, "ok", nil
 }
 
+var githubLanguageQuery = regexp.MustCompile(`(?i)^(.+?)\s+(?:repositories|repos)\s+in\s+([a-z][a-z0-9+#-]*)$`)
+
+// Only skip the home page for explicit searches with a known same-site results URL.
+func initialBrowserURL(c taskClassification, objective string) string {
+	if c.SearchQuery == "" || c.ProfileName != "" || c.WantsPlay || negativeAction.MatchString(objective) || restrictedMediaAction.MatchString(objective) {
+		return c.TargetSite
+	}
+	site, ok := lookupSiteByURL(c.TargetSite)
+	if !ok || c.TargetSite != site.URL {
+		return c.TargetSite
+	}
+	q := c.SearchQuery
+	switch site.ID {
+	case "amazon_india":
+		q, _ = splitINRLimit(q)
+	case "github":
+		if m := githubLanguageQuery.FindStringSubmatch(q); m != nil {
+			q = m[1] + " language:" + m[2]
+		}
+	default:
+		return c.TargetSite
+	}
+	if target, ok := buildSiteSearchURL(site, q); ok && originHostMatches(target, c.TargetSite) {
+		return target
+	}
+	return c.TargetSite
+}
+
+func playbackTitleMatches(c taskClassification, world *browserWorldState) bool {
+	if c.SearchQuery == "" {
+		return true
+	}
+	for _, sep := range []string{" - ", " | ", " — "} {
+		if mediaMatch(c.SearchQuery, strings.SplitN(world.Title, sep, 2)[0]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func validateBrowserFinish(c taskClassification, objective string, world *browserWorldState, evidence, result string) string {
 	if c.WantsPlay && (world.LastPlayback == nil || !world.LastPlayback.Playing || !world.LastPlayback.Advancing || world.LastPlayback.Paused) {
 		return "Playback is not verified as actively advancing yet."
+	}
+	if c.WantsPlay && !playbackTitleMatches(c, world) {
+		return "The player title does not verify the requested media."
+	}
+	if wantsRepoDetail(objective) && isSearchResultsPage(browserReplyData{PageURL: world.URL, PageTitle: world.Title}) {
+		return "Open the requested repository before reporting its details."
 	}
 	if c.PlaybackRate > 0 && (world.LastPlayback == nil || math.Abs(world.LastPlayback.PlaybackRate-c.PlaybackRate) > 0.005) {
 		return fmt.Sprintf("Requested playback speed %.2gx has not been verified yet.", c.PlaybackRate)
@@ -868,7 +947,7 @@ func validateBrowserFinish(c taskClassification, objective string, world *browse
 		}
 	}
 	if c.SearchQuery != "" {
-		searched := false
+		searched := world.SearchDone
 		for _, a := range world.Memory.RecentActions {
 			if a.OK && a.Operation == "search" {
 				searched = true
@@ -916,7 +995,7 @@ func validateBrowserFinish(c taskClassification, objective string, world *browse
 		}
 	}
 	if world.Research != nil && (world.Research.Intent.IsComparison || world.Research.RequiredCount >= 2) {
-		if ok, reason := world.Research.HasSufficientEvidence(); !ok && len(world.Research.NextCandidates) > 0 {
+		if ok, reason := world.Research.HasSufficientEvidence(); !ok && (len(world.Research.Candidates) > 0 || containsStr(world.Research.RequiredFields, "price")) {
 			return reason
 		}
 	}
@@ -952,6 +1031,26 @@ func (b *bridge) validateAndBuildBrowserCommand(action browserAgentAction, world
 	op := strings.ToLower(strings.TrimSpace(action.Op))
 	if op == "" {
 		return command{}, "", errors.New("missing action op")
+	}
+	if op == "parallel_tabs" {
+		if len(action.Tabs) == 0 {
+			return command{}, "", errors.New("parallel_tabs requires 1 to 3 tab specs")
+		}
+		if len(action.Tabs) > 3 {
+			action.Tabs = action.Tabs[:3]
+		}
+		var labels []string
+		for _, tb := range action.Tabs {
+			u := strings.TrimSpace(tb.URL)
+			if !safeHTTPURL(u) {
+				return command{}, "", errors.New("unsafe or invalid URL in parallel_tabs")
+			}
+			if containsCredentialKeyword(tb.Query) {
+				return command{}, "", errors.New("credential-related query blocked in parallel_tabs")
+			}
+			labels = append(labels, u)
+		}
+		return command{Command: "browser_dom_action", Operation: "parallel_tabs"}, strings.Join(labels, ","), nil
 	}
 	if op == "investigate_links" {
 		if len(action.URLs) == 0 {
@@ -1211,6 +1310,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	status := task.snapshot()
 	taskID := status.TaskID
 	objective := status.Objective
+	b.inspector.beginTask(taskID, task.deviceID, objective, "browser_agent:"+firstNonEmpty(c.SiteName, "generic"), "L2/L3", "expaibr_dom")
 	world := newBrowserWorldState(task.deviceID, taskID, objective)
 	defer world.Release()
 	if c.TargetSite != "" {
@@ -1277,16 +1377,23 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 	lastObservedStateHash := ""
 	mutatedSinceObserve := true
 
+	var stateMu sync.Mutex
+	predictiveCacheHits := 0
+
 	execStep := func(stepCmd command, stepRoute, stepProv string) (commandReply, browserReplyData, bool, error) {
 		if stepProv == "" {
 			stepProv = "none"
 		}
+		stateMu.Lock()
+		curInf := inferenceRequests
+		curTotTok := totalUsage.TotalTokens
+		stateMu.Unlock()
 		if err := agentCtx.Err(); err != nil {
-			b.logBrowserOperation(taskID, "", task.deviceID, stepRoute, stepCmd.Operation, commandReply{}, browserReplyData{}, inferenceRequests, stepProv, totalUsage.TotalTokens, "cancelled_before_dispatch", err)
+			b.logBrowserOperation(taskID, "", task.deviceID, stepRoute, stepCmd.Operation, commandReply{}, browserReplyData{}, curInf, stepProv, curTotTok, "cancelled_before_dispatch", err)
 			return commandReply{}, browserReplyData{}, false, err
 		}
 		if err := task.waitIfPaused(agentCtx); err != nil {
-			b.logBrowserOperation(taskID, "", task.deviceID, stepRoute, stepCmd.Operation, commandReply{}, browserReplyData{}, inferenceRequests, stepProv, totalUsage.TotalTokens, "cancelled_before_dispatch", err)
+			b.logBrowserOperation(taskID, "", task.deviceID, stepRoute, stepCmd.Operation, commandReply{}, browserReplyData{}, curInf, stepProv, curTotTok, "cancelled_before_dispatch", err)
 			return commandReply{}, browserReplyData{}, false, err
 		}
 		stepCmd.TaskID = taskID
@@ -1294,13 +1401,16 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		if stepCmd.Browser == "" {
 			stepCmd.Browser = "default"
 		}
+		stateMu.Lock()
 		browserOpsCount++
+		stateMu.Unlock()
 		task.setStatus("running", "Browser: "+stepCmd.Operation, time.Now())
 		b.notifyBrowserTask(task.deviceID, taskID, "running", objective, "Browser: "+stepCmd.Operation, "")
 		stepCtx, cancelStep := context.WithTimeout(agentCtx, browserCommandTimeout)
 		stepStarted := time.Now()
+		// Never hold stateMu across b.execBrowser network I/O so parallel tabs truly overlap!
 		reply, attempted, err := b.execBrowser(stepCtx, task.deviceID, stepCmd)
-		nativeLatencyMS += time.Since(stepStarted).Milliseconds()
+		stepDur := time.Since(stepStarted).Milliseconds()
 		cancelStep()
 
 		cancelledInFlight := errors.Is(agentCtx.Err(), context.Canceled) || errors.Is(err, context.Canceled)
@@ -1318,8 +1428,10 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		}
 
 		data := parseBrowserReplyData(reply.Data)
-		data.stepLatency = time.Since(stepStarted).Milliseconds()
+		data.stepLatency = stepDur
+		stateMu.Lock()
 		data.recoveries = cp.RecoveryAttempts
+		stateMu.Unlock()
 		data.targetResolution = "semantic"
 		if stepCmd.ElementID != "" {
 			data.targetResolution = "observed_control"
@@ -1330,9 +1442,64 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		if data.ExecutionBackend != "" {
 			task.setBackend(data.ExecutionBackend, stepRoute, time.Now())
 		}
+		stateMu.Lock()
+		nativeLatencyMS += stepDur
 		if err == nil && reply.OK {
-			world.UpdateFromReply(stepCmd.Operation, data, time.Now())
+			isBgExplicit := stepCmd.TabID > 0 && world.TabID > 0 && stepCmd.TabID != world.TabID
+			if isBgExplicit || stepCmd.Operation == "read_tab" {
+				tID := stepCmd.TabID
+				if tID <= 0 {
+					tID = stepCmd.Value
+				}
+				if tID > 0 {
+					if world.Memory.Tabs == nil {
+						world.Memory.Tabs = make(map[int]*tabResearchState)
+					}
+					ts := world.Memory.Tabs[tID]
+					if ts == nil {
+						ts = &tabResearchState{TabID: tID}
+						world.Memory.Tabs[tID] = ts
+					}
+					if data.PageURL != "" {
+						ts.URL = data.PageURL
+					}
+					if data.PageTitle != "" {
+						ts.Title = data.PageTitle
+					}
+					world.Memory.trackActiveTab(tID)
+				}
+			} else if stepCmd.Operation == "open_tab" && data.TabID > 0 {
+				if world.Memory.Tabs == nil {
+					world.Memory.Tabs = make(map[int]*tabResearchState)
+				}
+				ts := world.Memory.Tabs[data.TabID]
+				if ts == nil {
+					ts = &tabResearchState{TabID: data.TabID, AgentCreated: true}
+					world.Memory.Tabs[data.TabID] = ts
+				}
+				if data.PageURL != "" {
+					ts.URL = data.PageURL
+				}
+				if data.PageTitle != "" {
+					ts.Title = data.PageTitle
+				}
+				world.Memory.trackActiveTab(data.TabID)
+			} else if stepCmd.Operation == "close_tab" && stepCmd.Value > 0 {
+				world.Memory.untrackActiveTab(stepCmd.Value)
+				if ts := world.Memory.Tabs[stepCmd.Value]; ts != nil {
+					ts.AgentCreated = false
+				}
+			} else {
+				world.UpdateFromReply(stepCmd.Operation, data, time.Now())
+				if world.TabID > 0 {
+					world.Memory.trackActiveTab(world.TabID)
+				}
+			}
+			world.Memory.addCompletedStep(browserStepKey(stepCmd))
 		}
+		curInf = inferenceRequests
+		curTotTok = totalUsage.TotalTokens
+		stateMu.Unlock()
 		term := ""
 		if err != nil {
 			term = "transport_error"
@@ -1347,7 +1514,26 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		} else if !reply.OK {
 			term = firstNonEmpty(reply.ErrorCode, "action_verification_failed")
 		}
-		b.logBrowserOperation(taskID, reply.ID, task.deviceID, stepRoute, stepCmd.Operation, reply, data, inferenceRequests, stepProv, totalUsage.TotalTokens, term, err)
+		b.logBrowserOperation(taskID, reply.ID, task.deviceID, stepRoute, stepCmd.Operation, reply, data, curInf, stepProv, curTotTok, term, err)
+		b.inspector.recordStep(taskID, inspectorStep{
+			Label:           friendlyStepLabel(stepCmd.Operation, stepRoute),
+			Operation:       stepCmd.Operation,
+			OK:              reply.OK && err == nil,
+			DurationMS:      data.stepLatency,
+			NetworkMS:       data.TransportMS,
+			DomMS:           data.DomExecutionMS,
+			PageWaitMS:      data.PageWaitMS,
+			VerifyMS:        data.VerificationMS,
+			RouteReason:     stepRoute,
+			FallbackReason:  data.FallbackReason,
+			ExpectedOutcome: expectedBrowserOutcome(stepCmd.Operation),
+			ObservedOutcome: func() string {
+				if err != nil {
+					return err.Error()
+				}
+				return firstNonEmpty(firstNonEmpty(data.OutcomeSummary, reply.Message), term)
+			}(),
+		})
 		okVal := reply.OK && err == nil
 		outcome := "executed"
 		msg := reply.Message
@@ -1369,9 +1555,13 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		if world.LoopGuard != nil {
 			dupActions = world.LoopGuard.suppressed
 		}
-		cacheHits := 0
+		cacheHits := predictiveCacheHits
 		if world.Snapshots != nil {
-			cacheHits = world.Snapshots.hits
+			cacheHits += world.Snapshots.hits
+		}
+		effectiveTier := reasoningTier
+		if inferenceRequests == 0 && decisionRequests == 0 {
+			effectiveTier = 0
 		}
 		reqComp, reqTot := 0, 0
 		if world.Research != nil {
@@ -1383,7 +1573,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			NativeLatencyMS:                nativeLatencyMS,
 			AIInferenceLatencyMS:           aiLatencyMS,
 			ReasoningEffort:                world.Memory.ReasoningEffort,
-			ReasoningTier:                  reasoningTier,
+			ReasoningTier:                  effectiveTier,
 			EscalationReason:               world.Memory.EscalationReason,
 			UniquePagesVisited:             len(world.Memory.VisitedURLs),
 			UsefulFindingsCollected:        len(world.Memory.VerifiedFacts),
@@ -1429,8 +1619,12 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			_, _ = b.workflows.SaveFromRun(objective, "browser", workflowSteps)
 		}
 		tel := buildTelemetry()
+		routingLvl := 1
+		if inferenceRequests == 0 && decisionRequests == 0 {
+			routingLvl = 0
+		}
 		uTel := &unifiedTaskTelemetry{
-			RoutingLevel:         1,
+			RoutingLevel:         routingLvl,
 			ExecutionMethod:      execBrowserDOM,
 			NativeExecutionMS:    tel.NativeLatencyMS,
 			AIInferenceLatencyMS: tel.AIInferenceLatencyMS,
@@ -1457,6 +1651,9 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			m.Step = "completed"
 		})
 		task.finish("completed", "Task completed.", truncateUTF8(sum.DetailedReply, 1200), "", "completed", usedModel, totalUsage, b.visualTasks.ttl, time.Now())
+		if tr := b.inspector.finishTask(taskID, "completed", sum.SiriSummary); tr != nil {
+			b.pushInspectorTrace(task.deviceID, tr)
+		}
 		b.notifyBrowserTask(task.deviceID, taskID, "completed", objective, sum.SiriSummary, sum.DetailedReply)
 		b.logVisualTask(task)
 	}
@@ -1503,6 +1700,9 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		cp.UpdatedAt = time.Now().UTC()
 		task.setCheckpoint(cp, time.Now())
 		task.finish(state, truncateUTF8(sum.SiriSummary, 512), truncateUTF8(sum.DetailedReply, 1200), truncateUTF8(fullMsg, 512), reason, providerUsed, totalUsage, b.visualTasks.ttl, time.Now())
+		if tr := b.inspector.finishTask(taskID, state, firstNonEmpty(sum.SiriSummary, fullMsg)); tr != nil {
+			b.pushInspectorTrace(task.deviceID, tr)
+		}
 		b.notifyBrowserTask(task.deviceID, taskID, state, objective, sum.SiriSummary, sum.DetailedReply)
 		b.logVisualTask(task)
 	}
@@ -1523,9 +1723,103 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		return
 	}
 
+	// Deterministic multi-site parallel fast path (0 AI calls):
+	// Open, search, and optionally extract 2-3 independent sites concurrently in separate tabs.
+	if sites, mpQuery, mpResearch, mpKeepOpen, mpOK := detectMultiSiteParallelGoal(objective); mpOK {
+		specs := buildParallelSpecsForSites(sites, mpQuery, mpResearch)
+		openResults := openTabsParallel(agentCtx, specs, func(pCtx context.Context, targetURL string) (commandReply, browserReplyData, error) {
+			r, d, _, e := execStep(command{Operation: "open_tab", URL: targetURL}, "parallel_multi_site_open", "none")
+			return r, d, e
+		})
+		searchResults := searchTabsParallel(agentCtx, openResults, func(pCtx context.Context, tabID int, q string) (commandReply, browserReplyData, error) {
+			r, d, _, e := execStep(command{Operation: "search", TabID: tabID, Query: q}, "parallel_multi_site_search", "none")
+			return r, d, e
+		})
+		var openedIDs []int
+		var openedNames []string
+		for i, res := range searchResults {
+			if res.Err == nil && res.Reply.OK && res.TabID > 0 {
+				openedIDs = append(openedIDs, res.TabID)
+				name := sites[i].Name
+				if res.Data.PageTitle != "" {
+					name = res.Data.PageTitle
+				}
+				openedNames = append(openedNames, name)
+				if mpKeepOpen {
+					stateMu.Lock()
+					if ts := world.Memory.Tabs[res.TabID]; ts != nil {
+						ts.AgentCreated = false
+					}
+					stateMu.Unlock()
+				}
+			}
+		}
+		if len(openedIDs) > 0 {
+			if mpResearch {
+				extractRes := extractBackgroundTabsParallel(agentCtx, openedIDs, func(pCtx context.Context, tabID int) (commandReply, browserReplyData, error) {
+					r, d, _, e := execStep(command{Operation: "read_tab", Value: tabID, Target: "extract"}, "parallel_multi_site_extract", "none")
+					return r, d, e
+				})
+				for _, er := range extractRes {
+					if er.Err == nil && er.Reply.OK {
+						stateMu.Lock()
+						if world.Research != nil {
+							var items []browserStructuredItem
+							if er.Data.StructuredData != nil {
+								items = er.Data.StructuredData.Items
+							}
+							world.Research.IngestObservation(er.Data.PageURL, er.Data.PageTitle, er.Data.VisibleText, items, true)
+						}
+						if er.Data.PageTitle != "" {
+							world.Memory.addFact(fmt.Sprintf("%s: %s", er.Data.PageTitle, truncateUTF8(er.Data.VisibleText, 120)))
+						}
+						stateMu.Unlock()
+					}
+				}
+				if !mpKeepOpen {
+					closeTabsParallel(agentCtx, openedIDs, func(pCtx context.Context, tabID int) (commandReply, browserReplyData, error) {
+						r, d, _, e := execStep(command{Operation: "close_tab", Value: tabID}, "parallel_multi_site_close", "none")
+						return r, d, e
+					})
+				}
+			}
+			setMilestone(cp, "site_opened", "verified", strings.Join(openedNames, ", "))
+			cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:parallel_tabs")
+			if !mpResearch {
+				summary := fmt.Sprintf("Opened %d tabs in parallel: %s.", len(openedIDs), strings.Join(openedNames, ", "))
+				if mpQuery != "" {
+					summary = fmt.Sprintf("Searched %q across %d tabs in parallel: %s.", mpQuery, len(openedIDs), strings.Join(openedNames, ", "))
+				}
+				finishOK(summary, "parallel-fast-path")
+				return
+			}
+			if !b.hasAnyBrowserPlanner() {
+				finishOK(fmt.Sprintf("Investigated %d tabs in parallel: %s.", len(openedIDs), strings.Join(openedNames, ", ")), "parallel-fast-path")
+				return
+			}
+		}
+	}
+
 	if hasDeterministicGoal && c.TargetSite != "" {
-		// Optional fast-path tab resolution + navigation so simple known workflows take 0 LLM turns.
-		tabsReply, tabsData, _, err := execStep(command{Operation: "list_tabs"}, "fast_path_list_tabs", "none")
+		// Predictive context hit: reuse prefetched list_tabs from command interpretation if still fresh.
+		var tabsReply commandReply
+		var tabsData browserReplyData
+		var err error
+		if prefetched, hit := b.predictiveCache.ConsumeFresh(task.deviceID, 2*time.Second); hit && prefetched.TabsOK {
+			tabsReply = prefetched.TabsReply
+			tabsData = prefetched.TabsData
+			predictiveCacheHits++
+			b.inspector.recordStep(taskID, inspectorStep{
+				Label:           "Predictive context hit",
+				Operation:       "predictive_context",
+				OK:              true,
+				RouteReason:     "prefetch_cache_hit",
+				ExpectedOutcome: "cached_tabs",
+				ObservedOutcome: fmt.Sprintf("Reused %d prefetched tabs", len(tabsData.Tabs)),
+			})
+		} else {
+			tabsReply, tabsData, _, err = execStep(command{Operation: "list_tabs"}, "fast_path_list_tabs", "none")
+		}
 		if err != nil {
 			state, reason := classifyStepError(agentCtx, err, false, false)
 			finishPartialOrFail(state, err.Error(), reason)
@@ -1592,8 +1886,13 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			setMilestone(cp, "site_opened", "verified", c.TargetSite)
 			cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:resolve_tab")
 		} else {
-			navReply, navData, _, navErr := execStep(command{Operation: "navigate", URL: c.TargetSite}, "fast_path_navigate", "none")
+			destination := initialBrowserURL(c, objective)
+			navReply, navData, _, navErr := execStep(command{Operation: "navigate", URL: destination}, "fast_path_navigate", "none")
 			if navErr == nil && navReply.OK {
+				if destination != c.TargetSite && navData.PageURL == destination {
+					world.SearchDone = true
+					setMilestone(cp, "search_submitted", "verified", c.SearchQuery)
+				}
 				world.Memory.addFact("Opened " + firstNonEmpty(navData.PageTitle, c.TargetSite))
 				setMilestone(cp, "site_opened", "verified", c.TargetSite)
 				cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:navigate")
@@ -1607,7 +1906,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					navMsg = navReply.Message
 				}
 				world.Memory.recordAction(browserActionRecord{
-					Turn: 0, Approach: world.Memory.CurrentApproach, Operation: "navigate", Target: c.TargetSite,
+					Turn: 0, Approach: world.Memory.CurrentApproach, Operation: "navigate", Target: destination,
 					OK: false, ErrorCode: navCode, Summary: navMsg, StateHash: world.StateHash,
 				})
 				// Reconcile destination tab instead of discarding evidence when readiness failed after navigation.
@@ -1755,6 +2054,9 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		}
 		plRep, plData, _, plErr := execStep(command{Operation: "check_playback"}, routeReason, "none")
 		if plErr != nil || !plRep.OK || plData.Playback == nil || !plData.Playback.Playing || !plData.Playback.Advancing || plData.Playback.Paused {
+			return false
+		}
+		if !playbackTitleMatches(c, world) {
 			return false
 		}
 		p := plData.Playback
@@ -2037,6 +2339,11 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 
 	// Persistent Observe-Plan-Act-Verify Loop (up to 3 distinct approaches, < 3 minutes).
 	for turn := 1; turn <= maxBrowserAgentTurns; turn++ {
+		if applyMidTaskCorrections(task, world, cp, b.inspector, taskID, &objective, &c) {
+			prevSentHash = ""
+			mutatedSinceObserve = true
+			lastObservedStateHash = ""
+		}
 		if err := agentCtx.Err(); err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
 				finishPartialOrFail("cancelled", "Browser task cancelled by user.", "cancelled")
@@ -2225,9 +2532,9 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		}
 
 		// Proactive change-gated visual watching: actually LOOK at the browser tab via capture_tab
-		// when a dialog is open, DOM controls are sparse, progress stalled, or right after media/search recovery.
+		// when semantic evidence is sparse, progress repeatedly stalls, or recovery needs it.
 		if !captureUnavailable && proactiveCaptures < 2 && totalCaptures < 3 && turn-lastCaptureTurn >= 2 && pendingFrame == nil && lastFrameHint == "" && b.visualAICfg.terraEnabled() && world.LastCapturedHash != world.StateHash &&
-			(world.Dialogs > 0 || len(world.Controls) < 4 || world.Memory.ConsecutiveNoProgress >= 1 || (turn == 1 && len(cp.FailedActions) > 0)) {
+			(((world.Dialogs > 0 || len(world.Controls) < 4) && len(world.StructuredItems) == 0) || world.Memory.ConsecutiveNoProgress >= 2 || (turn == 1 && len(cp.FailedActions) > 0)) {
 			proactiveCaptures++
 			totalCaptures++
 			lastCaptureTurn = turn
@@ -2302,7 +2609,31 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				ev := strings.TrimSpace(planTurn.Finish.Evidence)
 				res := strings.TrimSpace(planTurn.Finish.Result)
 				rejectReason := validateBrowserFinish(c, objective, world, ev, res)
+				// Independent outcome verification: confirm playback advancing and post-mutation state.
+				if rejectReason == "" && c.WantsPlay && (world.LastPlayback == nil || !world.LastPlayback.Playing || !world.LastPlayback.Advancing) {
+					pbRep, pbData, _, pbErr := execStep(command{Operation: "check_playback"}, "verify_outcome_playback", "none")
+					if pbErr != nil || !pbRep.OK || pbData.Playback == nil || !pbData.Playback.Playing || !pbData.Playback.Advancing {
+						rejectReason = "Independent playback verification failed: media is not actively advancing."
+					}
+				}
+				if rejectReason == "" && mutatedSinceObserve && b.visualExecutor == nil {
+					_, _, _, _ = execStep(command{Operation: "observe"}, "verify_outcome_observe", "none")
+					mutatedSinceObserve = false
+					rejectReason = validateBrowserFinish(c, objective, world, ev, res)
+				}
+				if rejectReason == "" {
+					rejectReason = verifyOutcomeConstraints(world, res, ev)
+				}
 				if rejectReason != "" {
+					b.inspector.recordStep(taskID, inspectorStep{
+						Label:           "Outcome verification",
+						Operation:       "verify_outcome",
+						OK:              false,
+						RouteReason:     "independent_verification",
+						ExpectedOutcome: "verified_completion",
+						ObservedOutcome: rejectReason,
+					})
+					world.Memory.advanceStrategy("outcome_verification_failed")
 					world.Memory.recordAction(browserActionRecord{
 						Turn: turn, Approach: world.Memory.CurrentApproach, Operation: "verify_finish",
 						OK: false, ErrorCode: "action_verification_failed", Summary: rejectReason, StateHash: world.StateHash,
@@ -2316,7 +2647,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				if res != "" {
 					world.Memory.addFact(res)
 				}
-				if world.Research != nil && (world.Research.Intent.IsComparison || world.Research.RequiredCount >= 2) && len(res) < 60 {
+				if world.Research != nil && (world.Research.Intent.IsComparison || world.Research.RequiredCount >= 2) && (len(res) < 60 || world.Research.maxINR > 0) {
 					if cmp := world.Research.BuildGroundedComparisonAnswer(); cmp != "" {
 						res = cmp
 					}
@@ -2343,6 +2674,13 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		}
 		needReplan := false
 		for _, act := range batch {
+			if applyMidTaskCorrections(task, world, cp, b.inspector, taskID, &objective, &c) {
+				prevSentHash = ""
+				mutatedSinceObserve = true
+				lastObservedStateHash = ""
+				needReplan = true
+				break
+			}
 			cmd, targetLabel, valErr := b.validateAndBuildBrowserCommand(act, world, objective)
 			if valErr != nil {
 				world.Memory.recordAction(browserActionRecord{
@@ -2417,26 +2755,101 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				break
 			}
 
+			// Parallel multi-tab execution: open, optionally search, and extract up to 3 independent tabs concurrently.
+			if cmd.Operation == "parallel_tabs" {
+				specs := act.Tabs
+				if len(specs) > 3 {
+					specs = specs[:3]
+				}
+				parStarted := time.Now()
+				openResults := openTabsParallel(agentCtx, specs, func(pCtx context.Context, targetURL string) (commandReply, browserReplyData, error) {
+					r, d, _, e := execStep(command{Operation: "open_tab", URL: targetURL}, "parallel_tab_open", "none")
+					return r, d, e
+				})
+				searchResults := searchTabsParallel(agentCtx, openResults, func(pCtx context.Context, tabID int, q string) (commandReply, browserReplyData, error) {
+					r, d, _, e := execStep(command{Operation: "search", TabID: tabID, Query: q}, "parallel_tab_search", "none")
+					return r, d, e
+				})
+				var openedTabIDs []int
+				for _, res := range searchResults {
+					if res.Err == nil && res.Reply.OK && res.TabID > 0 {
+						openedTabIDs = append(openedTabIDs, res.TabID)
+					}
+				}
+				extracted := 0
+				if len(openedTabIDs) > 0 {
+					results := extractBackgroundTabsParallel(agentCtx, openedTabIDs, func(pCtx context.Context, tabID int) (commandReply, browserReplyData, error) {
+						r, d, _, e := execStep(command{Operation: "read_tab", Value: tabID, Target: "extract"}, "parallel_tab_read", "none")
+						return r, d, e
+					})
+					for _, pr := range results {
+						if pr.Err == nil && pr.Reply.OK {
+							extracted++
+							stateMu.Lock()
+							if world.Research != nil {
+								var items []browserStructuredItem
+								if pr.Data.StructuredData != nil {
+									items = pr.Data.StructuredData.Items
+								}
+								world.Research.IngestObservation(pr.Data.PageURL, pr.Data.PageTitle, pr.Data.VisibleText, items, true)
+							}
+							if pr.Data.PageTitle != "" {
+								world.Memory.addFact(fmt.Sprintf("%s: %s", pr.Data.PageTitle, truncateUTF8(pr.Data.VisibleText, 120)))
+							}
+							stateMu.Unlock()
+						}
+					}
+					if !multiSiteKeepOpenRe.MatchString(objective) && agentCtx.Err() == nil {
+						closeTabsParallel(agentCtx, openedTabIDs, func(pCtx context.Context, tabID int) (commandReply, browserReplyData, error) {
+							r, d, _, e := execStep(command{Operation: "close_tab", Value: tabID}, "parallel_tab_close", "none")
+							return r, d, e
+						})
+					}
+				}
+				mutatedSinceObserve = true
+				world.Memory.ConsecutiveDuplicateObserves = 0
+				if extracted > 0 {
+					world.Memory.ConsecutiveNoProgress = 0
+				}
+				summary := fmt.Sprintf("Ran %d/%d tabs in parallel (%dms).", extracted, len(specs), time.Since(parStarted).Milliseconds())
+				b.inspector.recordStep(taskID, inspectorStep{
+					Label:           "Parallel tabs",
+					Operation:       "parallel_tabs",
+					OK:              extracted > 0,
+					DurationMS:      time.Since(parStarted).Milliseconds(),
+					RouteReason:     "parallel_multi_tab",
+					ExpectedOutcome: "concurrent_tab_results",
+					ObservedOutcome: summary,
+				})
+				world.Memory.recordAction(browserActionRecord{
+					Turn: turn, Approach: world.Memory.CurrentApproach, Operation: "parallel_tabs",
+					Target: fmt.Sprintf("%d tabs", len(specs)), OK: extracted > 0, Summary: summary, StateHash: world.StateHash,
+				})
+				cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:parallel_tabs")
+				break
+			}
+
 			// Bounded deterministic read-only multi-link investigation: open up to 3 observed
-			// candidate URLs in background tabs, extract structured specs + text in parallel,
-			// merge into researchTaskMemory, and close temporary agent tabs cleanly.
+			// candidate URLs in background tabs in PARALLEL, extract structured specs + text
+			// in parallel, merge into researchTaskMemory, and close temporary tabs in parallel.
 			if cmd.Operation == "investigate_links" {
 				origTabID := world.TabID
-				var openedTabIDs []int
 				urls := act.URLs
 				if len(urls) > 3 {
 					urls = urls[:3]
 				}
+				specs := make([]parallelTabSpec, 0, len(urls))
 				for _, u := range urls {
-					if browserOpsCount+2 > maxToolCalls || agentCtx.Err() != nil {
-						break
-					}
-					oRep, oData, _, oErr := execStep(command{Operation: "open_tab", URL: u}, "investigate_open_tab", "none")
-					if oErr == nil && oRep.OK && oData.TabID > 0 {
-						openedTabIDs = append(openedTabIDs, oData.TabID)
-						if world.Memory.Tabs[oData.TabID] != nil {
-							world.Memory.Tabs[oData.TabID].AgentCreated = true
-						}
+					specs = append(specs, parallelTabSpec{URL: u, Mode: "extract"})
+				}
+				openResults := openTabsParallel(agentCtx, specs, func(pCtx context.Context, targetURL string) (commandReply, browserReplyData, error) {
+					r, d, _, e := execStep(command{Operation: "open_tab", URL: targetURL}, "investigate_open_tab", "none")
+					return r, d, e
+				})
+				var openedTabIDs []int
+				for _, oRes := range openResults {
+					if oRes.Err == nil && oRes.Reply.OK && oRes.TabID > 0 {
+						openedTabIDs = append(openedTabIDs, oRes.TabID)
 					}
 				}
 				investigated := 0
@@ -2448,6 +2861,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					for _, pr := range results {
 						if pr.Err == nil && pr.Reply.OK {
 							investigated++
+							stateMu.Lock()
 							if world.Research != nil {
 								var items []browserStructuredItem
 								if pr.Data.StructuredData != nil {
@@ -2455,15 +2869,14 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 								}
 								world.Research.IngestObservation(pr.Data.PageURL, pr.Data.PageTitle, pr.Data.VisibleText, items, true)
 							}
+							stateMu.Unlock()
 						}
 					}
-					for _, tabID := range openedTabIDs {
-						if agentCtx.Err() == nil {
-							_, _, _, _ = execStep(command{Operation: "close_tab", Value: tabID}, "investigate_close_tab", "none")
-							if ts := world.Memory.Tabs[tabID]; ts != nil {
-								ts.AgentCreated = false
-							}
-						}
+					if agentCtx.Err() == nil {
+						closeTabsParallel(agentCtx, openedTabIDs, func(pCtx context.Context, tabID int) (commandReply, browserReplyData, error) {
+							r, d, _, e := execStep(command{Operation: "close_tab", Value: tabID}, "investigate_close_tab", "none")
+							return r, d, e
+						})
 					}
 					if origTabID > 0 && agentCtx.Err() == nil {
 						_, _, _, _ = execStep(command{Operation: "switch_tab", Value: origTabID}, "investigate_restore_tab", "none")
@@ -2474,7 +2887,7 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				if investigated > 0 {
 					world.Memory.ConsecutiveNoProgress = 0
 				}
-				summary := fmt.Sprintf("Investigated %d/%d candidate link(s) in background tabs.", investigated, len(urls))
+				summary := fmt.Sprintf("Investigated %d/%d candidate link(s) in parallel background tabs.", investigated, len(urls))
 				world.Memory.recordAction(browserActionRecord{
 					Turn: turn, Approach: world.Memory.CurrentApproach, Operation: "investigate_links",
 					Target: fmt.Sprintf("%d links", len(urls)), OK: investigated > 0, Summary: summary, StateHash: world.StateHash,
@@ -2560,6 +2973,39 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 					Turn: turn, Approach: world.Memory.CurrentApproach, Operation: cmd.Operation, Target: targetLabel,
 					OK: false, ErrorCode: reply.ErrorCode, Summary: reply.Message, StateHash: world.StateHash,
 				})
+				if ineff, ineffReason := isIneffectiveMutation(cmd.Operation, reply, data, priorURL, priorSemanticVer, priorNavGen, world); ineff {
+					world.Memory.IneffectiveActions++
+					nextStrat, _ := world.Memory.advanceStrategy(ineffReason)
+					b.inspector.recordStep(taskID, inspectorStep{
+						Label:           "Self-correction",
+						Operation:       "self_correction",
+						OK:              true,
+						RouteReason:     nextStrat,
+						FallbackReason:  ineffReason,
+						ExpectedOutcome: "switch_strategy",
+						ObservedOutcome: "Switched strategy to " + nextStrat,
+					})
+					if cmd.Operation == "search" {
+						if fbURL, ok := safeBuildFallbackSearchURL(c, cmd.Query); ok {
+							fbRep, _, _, fbErr := execStep(command{Operation: "navigate", URL: fbURL}, "self_correct_direct_search_url", "none")
+							if fbErr == nil && fbRep.OK {
+								world.SearchDone = true
+								setMilestone(cp, "search_submitted", "verified", cmd.Query)
+								mutatedSinceObserve = true
+								needReplan = true
+								break
+							}
+						}
+					}
+					if cmd.Operation == "click_element" && nextStrat == "cropped_visual_region" && !captureUnavailable && totalCaptures < 3 && targetLabel != "" {
+						totalCaptures++
+						lastCaptureTurn = turn
+						regRep, regData, _, regErr := execStep(command{Operation: "capture_region", Target: targetLabel}, "self_correct_capture_region", "terra")
+						if regErr == nil && regRep.OK && regData.Frame != nil && regData.Frame.Image != "" && b.visualAICfg.terraEnabled() {
+							pendingFrame = regData.Frame
+						}
+					}
+				}
 				switch reply.ErrorCode {
 				case "extension_disconnected", "browser_authorization_missing":
 					finishPartialOrFail("failed", reply.Message, reply.ErrorCode)
@@ -2640,6 +3086,25 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 				world.Memory.ConsecutiveDuplicateObserves = 0
 				if world.StateHash != prevStateBeforeAct {
 					world.Memory.ConsecutiveNoProgress = 0
+				}
+			}
+			// Self-correction: detect mutations that returned OK with zero observable state change.
+			if ineff, ineffReason := isIneffectiveMutation(cmd.Operation, reply, data, priorURL, priorSemanticVer, priorNavGen, world); ineff {
+				world.Memory.IneffectiveActions++
+				nextStrat, _ := world.Memory.advanceStrategy(ineffReason)
+				b.inspector.recordStep(taskID, inspectorStep{
+					Label:           "Self-correction",
+					Operation:       "self_correction",
+					OK:              true,
+					RouteReason:     nextStrat,
+					FallbackReason:  ineffReason,
+					ExpectedOutcome: "switch_strategy",
+					ObservedOutcome: cmd.Operation + " had no effect; switched to " + nextStrat,
+				})
+				if cmd.Operation == "search" {
+					if fbURL, ok := safeBuildFallbackSearchURL(c, cmd.Query); ok {
+						_, _, _, _ = execStep(command{Operation: "navigate", URL: fbURL}, "self_correct_direct_search_url", "none")
+					}
 				}
 			}
 			// Verify search query integrity on destination page.

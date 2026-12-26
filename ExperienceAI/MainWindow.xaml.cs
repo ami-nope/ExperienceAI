@@ -22,6 +22,7 @@ public partial class MainWindow : Window
     private readonly AgentCursorOverlay _agentCursor = new();
     private readonly ExperienceAI.LocalAI.DesktopWorldState _desktopWorld = new();
     private readonly ExperienceAI.LocalAI.MemoryStore _memoryStore = new();
+    private readonly AgentInspectorStore _inspectorStore = new();
     private readonly ExperienceAI.LocalAI.MiniLmEmbedder _miniLm;
     private readonly ExperienceAI.LocalAI.LocalLlamaRuntime _llamaRuntime;
     private readonly ExperienceAI.LocalAI.LocalGoalExecutor _localGoalExecutor;
@@ -201,6 +202,7 @@ public partial class MainWindow : Window
             _memoryStore);
         _connection.AppTaskUpdated += update => Dispatcher.BeginInvoke(() => HandleAppTaskUpdate(update));
         _connection.AppTaskReplied += reply => Dispatcher.BeginInvoke(() => HandleAppTaskReply(reply));
+        _connection.InspectorTraceReceived += trace => Dispatcher.BeginInvoke(() => HandleInspectorTrace(trace));
         _taskBorder.Failed += () => LogActivity("Windows could not display the task border.");
         _visualGate.EnabledChanged += enabled => Dispatcher.BeginInvoke(() =>
         {
@@ -717,12 +719,54 @@ public partial class MainWindow : Window
         try
         {
             var now = DateTimeOffset.Now;
+            if (_activeBrowserTaskId is { } activeTaskId && _connection.IsConnected)
+            {
+                var lowerText = text.Trim().ToLowerInvariant();
+                if (lowerText is "stop" or "cancel" or "abort" or "nevermind" or "never mind")
+                {
+                    await _connection.SendAppTaskAsync(Guid.NewGuid().ToString("N"), "cancel", taskId: activeTaskId);
+                    PrependActivity(now, "Cancellation requested for active task.",
+                        new ActivityEntry(now.ToString("HH:mm:ss"), "Cancel task", "STOP", true, "Sent cancel request."));
+                    return;
+                }
+                var steered = await _connection.SendAppTaskAsync(Guid.NewGuid().ToString("N"), "correct", message: text, taskId: activeTaskId);
+                if (steered)
+                {
+                    PrependActivity(now, "Mid-task correction: " + text,
+                        new ActivityEntry(now.ToString("HH:mm:ss"), "Steer: " + text, "STEER", true, "Applied correction to running task."));
+                    TaskProgressText.Text = "Steering: " + text;
+                    return;
+                }
+            }
             var localResult = await _localGoalExecutor.ExecuteAsync(text, cts.Token);
             if (localResult.CompletedLocally)
             {
-                var details = $"Tier: {localResult.TierUsed} · Total: {localResult.TotalMs} ms (embed {localResult.EmbedMs} ms, llm {localResult.LlmMs} ms, exec {localResult.ExecutionMs} ms, recoveries {localResult.RecoveryCount})\nSteps: {string.Join(" -> ", localResult.Steps)}";
+                var localTrace = new InspectorTaskTrace
+                {
+                    TaskId = "local-" + Guid.NewGuid().ToString("N")[..10],
+                    Version = _inspectorStore.AppVersion,
+                    Objective = text,
+                    Status = localResult.Ok ? "completed" : "failed",
+                    RoutingDecision = localResult.TierUsed,
+                    EscalationTier = localResult.TierUsed.StartsWith("L0", StringComparison.OrdinalIgnoreCase) || localResult.TierUsed.StartsWith("level0", StringComparison.OrdinalIgnoreCase) ? "L0" : "L1",
+                    ExecutionBackend = localResult.TierUsed,
+                    StartedAt = now,
+                    FinishedAt = DateTimeOffset.Now,
+                    DurationMs = localResult.TotalMs,
+                    TotalAiMs = localResult.LlmMs,
+                    TotalAiCalls = localResult.LlmMs > 0 ? 1 : 0,
+                    TotalOperationMs = localResult.ExecutionMs,
+                    Summary = localResult.Reply,
+                    Steps =
+                    [
+                        new InspectorStepRecord { Label = "Intent routing", Operation = "intent_routing", Ok = true, DurationMs = localResult.EmbedMs, ExpectedOutcome = "local_route", ObservedOutcome = localResult.TierUsed, Timestamp = now },
+                        new InspectorStepRecord { Label = "Local execution", Operation = localResult.TierUsed, Ok = localResult.Ok, DurationMs = localResult.ExecutionMs, ExpectedOutcome = "action_executed", ObservedOutcome = localResult.Reply, Timestamp = DateTimeOffset.Now }
+                    ]
+                };
+                _inspectorStore.RecordTrace(localTrace);
+                var details = AgentInspectorStore.FormatTimelineSummary(localTrace);
                 PrependActivity(now, $"Local [{localResult.TierUsed}]: {localResult.Reply}",
-                    new ActivityEntry(now.ToString("HH:mm:ss"), text, "LOCAL", true, details));
+                    new ActivityEntry(now.ToString("HH:mm:ss"), text, "LOCAL", true, details, localTrace));
                 TaskStateText.Text = "Completed locally";
                 TaskObjectiveText.Text = text;
                 TaskProgressText.Text = $"{localResult.Reply} · {localResult.TotalMs} ms";
@@ -779,6 +823,66 @@ public partial class MainWindow : Window
         {
             CancelInAppTaskButton.IsEnabled = true;
         }
+    }
+
+    private void HandleInspectorTrace(InspectorTaskTrace trace)
+    {
+        _inspectorStore.RecordTrace(trace);
+        var now = DateTimeOffset.Now;
+        var passed = string.Equals(trace.Status, "completed", StringComparison.OrdinalIgnoreCase);
+        var badge = passed ? "PASS" : trace.Status.ToUpperInvariant().Replace('_', ' ');
+        if (badge.Length > 10) badge = badge[..10];
+        var summary = AgentInspectorStore.FormatTimelineSummary(trace);
+        PrependActivity(now, $"Inspector [{trace.Status}]: {trace.Objective}",
+            new ActivityEntry(now.ToString("HH:mm:ss"), trace.Objective, badge, passed, summary, trace));
+    }
+
+    private void ShowInspectorBanner(string text)
+    {
+        InspectorBannerText.Text = text;
+        InspectorBanner.Visibility = Visibility.Visible;
+    }
+
+    private void DismissInspectorBanner_Click(object sender, RoutedEventArgs e)
+    {
+        InspectorBanner.Visibility = Visibility.Collapsed;
+    }
+
+    private void ExportSingleTrace_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: ActivityEntry { Trace: { } trace } })
+        {
+            var md = AgentInspectorStore.ExportTraceToMarkdown(trace);
+            var safeId = new string(trace.TaskId.Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_').Take(24).ToArray());
+            var path = _inspectorStore.SaveExportFile(md, $"inspector-{safeId}-{DateTime.Now:yyyyMMdd-HHmmss}.md");
+            ShowInspectorBanner($"Exported sanitized task Markdown to:\n{path}");
+        }
+    }
+
+    private void ExportInspectorMarkdown_Click(object sender, RoutedEventArgs e)
+    {
+        var traces = _inspectorStore.ListTraces(50);
+        if (traces.Count == 0)
+        {
+            ShowInspectorBanner("No inspector traces recorded yet. Run a command or task first.");
+            return;
+        }
+        var cmp = _inspectorStore.CompareVersions();
+        var md = AgentInspectorStore.ExportAllToMarkdown(traces, cmp);
+        var path = _inspectorStore.SaveExportFile(md, $"inspector-report-{DateTime.Now:yyyyMMdd-HHmmss}.md");
+        ShowInspectorBanner($"Exported {traces.Count} sanitized task(s) to:\n{path}");
+    }
+
+    private void CompareInspectorVersions_Click(object sender, RoutedEventArgs e)
+    {
+        var cmp = _inspectorStore.CompareVersions();
+        ShowInspectorBanner(AgentInspectorStore.RenderComparisonMarkdown(cmp).TrimEnd());
+    }
+
+    private void SaveAllInspectorLogs_Click(object sender, RoutedEventArgs e)
+    {
+        var mdPath = _inspectorStore.SaveBundle();
+        ShowInspectorBanner($"Saved .md + .txt + .jsonl inspector bundle to:\n{System.IO.Path.GetDirectoryName(mdPath)}");
     }
 
     private void HandleAppTaskReply(AppTaskReply reply)

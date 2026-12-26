@@ -36,6 +36,7 @@ public sealed class WebSocketConnection
 
     public event Action<AppTaskUpdate>? AppTaskUpdated;
     public event Action<AppTaskReply>? AppTaskReplied;
+    public event Action<InspectorTaskTrace>? InspectorTraceReceived;
 
     public bool IsConnected => Volatile.Read(ref _sendRaw) is not null;
 
@@ -118,7 +119,7 @@ public sealed class WebSocketConnection
     {
         using var dispatchCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var sendLock = new SemaphoreSlim(1, 1);
-        using var readOnlySlots = new SemaphoreSlim(3, 3);
+        using var readOnlySlots = new SemaphoreSlim(6, 6);
         var readOnlyTasks = new List<Task>();
         var dispatchQueue = Channel.CreateBounded<RemoteCommand>(new BoundedChannelOptions(8)
         {
@@ -213,6 +214,12 @@ public sealed class WebSocketConnection
                     {
                         var appReply = JsonSerializer.Deserialize<AppTaskReply>(replyEl.GetRawText(), JsonOptions);
                         if (appReply is not null) AppTaskReplied?.Invoke(appReply);
+                        continue;
+                    }
+                    if (envelope.RootElement.TryGetProperty("inspector_trace", out var traceEl))
+                    {
+                        var trace = JsonSerializer.Deserialize<InspectorTaskTrace>(traceEl.GetRawText(), JsonOptions);
+                        if (trace is not null) InspectorTraceReceived?.Invoke(trace);
                         continue;
                     }
                 }

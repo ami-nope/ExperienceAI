@@ -200,8 +200,41 @@ type visualTask struct {
 	paused         bool
 	resumeCh       chan struct{}
 	expiresAt      time.Time
-	phaseSamples   map[string][]int64
-	localContext   string
+	phaseSamples       map[string][]int64
+	localContext       string
+	pendingCorrections []string
+}
+
+func (t *visualTask) pushCorrection(message string) bool {
+	trimmed := strings.TrimSpace(message)
+	if trimmed == "" || len(trimmed) > maxVisualObjectiveBytes {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.status.Status != "queued" && t.status.Status != "running" {
+		return false
+	}
+	if len(t.pendingCorrections) >= 8 {
+		t.pendingCorrections = append(t.pendingCorrections[1:], trimmed)
+	} else {
+		t.pendingCorrections = append(t.pendingCorrections, trimmed)
+	}
+	t.status.Progress = "Correction received: " + truncateUTF8(trimmed, 120)
+	t.status.UpdatedAt = time.Now().UTC()
+	return true
+}
+
+func (t *visualTask) drainCorrections() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.pendingCorrections) == 0 {
+		return nil
+	}
+	out := make([]string, len(t.pendingCorrections))
+	copy(out, t.pendingCorrections)
+	t.pendingCorrections = nil
+	return out
 }
 
 func (t *visualTask) setLocalContext(ctx string) {
@@ -801,6 +834,37 @@ func (b *bridge) getVisualTask(response http.ResponseWriter, request *http.Reque
 		return
 	}
 	response.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(response).Encode(task.snapshot())
+}
+
+func (b *bridge) correctVisualTask(response http.ResponseWriter, request *http.Request) {
+	if !b.authorizedAPIOrDashboard(response, request) {
+		return
+	}
+	response.Header().Set("Cache-Control", "no-store")
+	if request.Method != http.MethodPost {
+		writeAPIError(response, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(response, request.Body, maxVisualTaskRequest)).Decode(&body); err != nil {
+		writeAPIError(response, http.StatusBadRequest, "invalid correction payload")
+		return
+	}
+	task, err := b.visualTasks.getAny(request.PathValue("taskID"))
+	if err != nil {
+		writeAPIError(response, http.StatusNotFound, "visual task not found")
+		return
+	}
+	if !task.pushCorrection(body.Message) {
+		writeAPIError(response, http.StatusConflict, "task is not accepting corrections")
+		return
+	}
+	b.notifyBrowserTask(task.deviceID, task.snapshot().TaskID, "running", task.snapshot().Objective, "Mid-task correction: "+truncateUTF8(strings.TrimSpace(body.Message), 120), "")
+	response.Header().Set("Content-Type", "application/json")
+	response.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(response).Encode(task.snapshot())
 }
 

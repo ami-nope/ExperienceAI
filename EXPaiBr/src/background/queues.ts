@@ -38,7 +38,7 @@ export class ExecutionQueues {
  private sensitiveChain: Promise<void> = Promise.resolve()
  private controllers = new Map<string, AbortController>()
 
- constructor(maxParallelReads = 4) {
+ constructor(maxParallelReads = 6) {
   this.maxParallelReads = Math.max(1, maxParallelReads)
  }
 
@@ -172,5 +172,47 @@ export class ExecutionQueues {
   })
   this.sensitiveChain = result.then(() => undefined, () => undefined)
   return result
+ }
+}
+
+/**
+ * Per-tab observation cache so parallel reads on tab B never overwrite or drop
+ * the cached observation and control metadata needed by clicks/searches on tab A.
+ */
+export class TabObservationCache<T extends { observationId?: string; tabId?: number }> {
+ private readonly byTab = new Map<number, T>()
+ private activeFallback: T | undefined
+
+ record(tabId: number, ev: T | undefined, isPrimaryTab: boolean): void {
+  if (!ev?.observationId) return
+  if (tabId > 0) {
+   this.byTab.set(tabId, ev)
+  }
+  if (isPrimaryTab || !this.activeFallback) {
+   this.activeFallback = ev
+  }
+ }
+
+ get(tabId: number): T | undefined {
+  if (tabId > 0) {
+   return this.byTab.get(tabId)
+  }
+  return this.activeFallback
+ }
+
+ delete(tabId: number): void {
+  this.byTab.delete(tabId)
+  if (this.activeFallback?.tabId === tabId) {
+   this.activeFallback = undefined
+  }
+ }
+
+ clear(): void {
+  this.byTab.clear()
+  this.activeFallback = undefined
+ }
+
+ size(): number {
+  return this.byTab.size
  }
 }

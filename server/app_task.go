@@ -59,6 +59,19 @@ func (b *bridge) sendAppTaskEnvelope(session *deviceSession, payload any) {
 	_ = session.connection.SetWriteDeadline(time.Time{})
 }
 
+func (b *bridge) pushInspectorTrace(deviceID string, trace *inspectorTaskTrace) {
+	if b.visualExecutor != nil || deviceID == "" || trace == nil {
+		return
+	}
+	b.sessionsM.RLock()
+	session := b.sessions[deviceID]
+	b.sessionsM.RUnlock()
+	if session == nil {
+		return
+	}
+	b.sendAppTaskEnvelope(session, map[string]any{"inspector_trace": trace})
+}
+
 func (b *bridge) notifyBrowserTask(deviceID, taskID, phase, objective, progress, result string) {
 	// Skip in mock/unit tests that inject visualExecutor directly.
 	if b.visualExecutor != nil || deviceID == "" || taskID == "" {
@@ -119,6 +132,31 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 		}
 		b.notifyBrowserTask(session.deviceID, taskID, "cancelled", task.snapshot().Objective, "Cancelled from ExperienceAI.", "")
 		reply(appTaskReply{OK: cancelled, TaskID: taskID, Reply: "Cancellation requested."})
+		return
+	}
+
+	if action == "correct" {
+		taskID := strings.TrimSpace(req.TaskID)
+		message := strings.TrimSpace(req.Message)
+		if taskID == "" || message == "" || len(message) > maxVisualObjectiveBytes {
+			reply(appTaskReply{OK: false, TaskID: taskID, Error: "task_id and message (1-4096 bytes) are required to correct"})
+			return
+		}
+		task, err := b.visualTasks.getAny(taskID)
+		if err != nil {
+			reply(appTaskReply{OK: false, TaskID: taskID, Error: "task not found"})
+			return
+		}
+		if task.deviceID != session.deviceID {
+			reply(appTaskReply{OK: false, TaskID: taskID, Error: "task belongs to a different device"})
+			return
+		}
+		if !task.pushCorrection(message) {
+			reply(appTaskReply{OK: false, TaskID: taskID, Error: "task is no longer running"})
+			return
+		}
+		b.notifyBrowserTask(session.deviceID, taskID, "running", task.snapshot().Objective, "Mid-task correction: "+truncateUTF8(message, 120), "")
+		reply(appTaskReply{OK: true, TaskID: taskID, Backend: "expaibr_dom", Reply: "Correction applied to running task."})
 		return
 	}
 
@@ -187,9 +225,40 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 				return b.sendCommand(cCtx, devID, cmd, deadline)
 			}
 		}
+		execStarted := time.Now()
 		out, cls, _ := b.executeUnifiedNativeCall(ctx, session.deviceID, classified.NativeCall, execFn)
+		execMS := time.Since(execStarted).Milliseconds()
 		cancel()
 		okVal := out.action.OK != nil && *out.action.OK
+		traceID := "native-" + reqID
+		if reqID == "" {
+			traceID = "native-" + time.Now().Format("150405.000")
+		}
+		b.inspector.beginTask(traceID, session.deviceID, message, "L0:"+classified.NativeCall.Name, "L0", "native")
+		b.inspector.recordStep(traceID, inspectorStep{
+			Label:           "Intent routing",
+			Operation:       "intent_routing",
+			OK:              true,
+			DurationMS:      route.RoutingLatencyMS,
+			RouteReason:     string(route.ExecutionMethod),
+			ExpectedOutcome: "deterministic_route",
+			ObservedOutcome: classified.NativeCall.Name,
+		})
+		b.inspector.recordStep(traceID, inspectorStep{
+			Label:           friendlyStepLabel(classified.NativeCall.Name, "native"),
+			Operation:       classified.NativeCall.Name,
+			OK:              okVal,
+			DurationMS:      execMS,
+			ExpectedOutcome: "action_executed",
+			ObservedOutcome: firstNonEmpty(out.action.Result, string(cls)),
+		})
+		status := "completed"
+		if !okVal {
+			status = "failed"
+		}
+		if tr := b.inspector.finishTask(traceID, status, firstNonEmpty(out.action.Result, string(cls))); tr != nil {
+			b.pushInspectorTrace(session.deviceID, tr)
+		}
 		if !okVal {
 			reply(appTaskReply{OK: false, Backend: "native", Error: firstNonEmpty(out.action.Result, string(cls))})
 			return
@@ -207,6 +276,10 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 
 	// Compound, complex browser, visual task, or escalated local Windows task: execute asynchronously and stream live updates.
 	if req.Escalation != nil || len(classified.CompoundSteps) >= 2 || classified.Kind == taskKindComplexBrowser || classified.Kind == taskKindVisualAutopilot {
+		// Predictive context: prefetch browser tabs and awareness while setting up the async task.
+		if shouldPrefetchBrowserContext(message) {
+			b.PrefetchBrowserContext(session.deviceID)
+		}
 		callerID := callerFingerprint(b.token)
 		key := "app-" + fingerprintChatRequest(reqID+"|"+message, session.deviceID, "in-app")
 		localContext := ""
@@ -336,8 +409,37 @@ func (b *bridge) runGenerateAndWriteTask(deviceID, message, genPrompt, genApp st
 	if genApp != "" {
 		typeArgs["app"] = genApp
 	}
+	typeStarted := time.Now()
 	tOut, tCls, _ := b.executeUnifiedNativeCall(ctx, deviceID, nativeCall("type_text", typeArgs), execFn)
-	if tOut.action.OK == nil || !*tOut.action.OK {
+	typeMS := time.Since(typeStarted).Milliseconds()
+	traceID := "gen-" + time.Now().Format("150405.000")
+	b.inspector.beginTask(traceID, deviceID, message, "generate_and_write", "L3", "gemini+native")
+	b.inspector.recordAICall(traceID, inspectorAICall{
+		Provider:        "gemini",
+		Model:           b.ai.model,
+		Tier:            "L3",
+		LatencyMS:       0,
+		InputSummary:    genPrompt,
+		OutputSummary:   truncateUTF8(generated, 200),
+		ParseOutcome:    "ok",
+	})
+	tOK := tOut.action.OK != nil && *tOut.action.OK
+	b.inspector.recordStep(traceID, inspectorStep{
+		Label:           "Insert generated text",
+		Operation:       "type_text",
+		OK:              tOK,
+		DurationMS:      typeMS,
+		ExpectedOutcome: "multiline_text_inserted",
+		ObservedOutcome: firstNonEmpty(tOut.action.Result, string(tCls)),
+	})
+	status := "completed"
+	if !tOK {
+		status = "failed"
+	}
+	if tr := b.inspector.finishTask(traceID, status, firstNonEmpty(tOut.action.Result, string(tCls))); tr != nil {
+		b.pushInspectorTrace(deviceID, tr)
+	}
+	if !tOK {
 		return appTaskReply{OK: false, Backend: "native", Error: firstNonEmpty(tOut.action.Result, string(tCls))}
 	}
 	targetName := firstNonEmpty(genApp, "active window")
