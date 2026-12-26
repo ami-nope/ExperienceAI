@@ -95,9 +95,9 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	intentStarted := time.Now()
-	classified := classifyTaskWithContext(body.Message, b.visualAICfg, b.getBrowserServiceContext(body.DeviceID))
-	if classified.Kind == taskKindVisualAutopilot || classified.Kind == taskKindComplexBrowser {
+	route := b.routeRequest(body.DeviceID, body.Message)
+	classified := route.Classification
+	if len(classified.CompoundSteps) >= 2 || classified.Kind == taskKindVisualAutopilot || classified.Kind == taskKindComplexBrowser {
 		if len(body.Message) > maxVisualObjectiveBytes {
 			writeAPIError(response, http.StatusBadRequest, "visual objective exceeds 4096 bytes")
 			return
@@ -124,7 +124,7 @@ func (b *bridge) chat(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 	call, matched := classified.NativeCall, classified.HasNativeCall
-	intentParseMS := time.Since(intentStarted).Milliseconds()
+	intentParseMS := route.RoutingLatencyMS
 	if matched {
 		started := time.Now()
 		var execLat latencyBreakdown

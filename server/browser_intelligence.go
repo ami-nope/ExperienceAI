@@ -503,6 +503,53 @@ func buildStructuredBrowserSummary(
 	}
 }
 
+var destOpenOnlyIntent = regexp.MustCompile(`(?i)\b(?:open|go\s+to|find|show|visit|load)\b`)
+
+// isVerifiedDestinationReached detects when an open-destination objective (such
+// as opening a LeetCode problem "/problems/two-sum/" or a Wikipedia article)
+// has already landed on the exact requested page, even without a separate button click.
+func isVerifiedDestinationReached(objective string, c taskClassification, w *browserWorldState) (bool, string) {
+	if w == nil || strings.TrimSpace(w.URL) == "" {
+		return false, ""
+	}
+	if c.WantsPlay || c.PlaybackRate > 0 || c.TargetSection != "" || c.WantsGlossary {
+		return false, ""
+	}
+	if w.Research != nil && (w.Research.Intent.IsComparison || w.Research.RequiredCount >= 2) {
+		return false, ""
+	}
+	if !destOpenOnlyIntent.MatchString(objective) {
+		return false, ""
+	}
+	lowerURL := strings.ToLower(w.URL)
+	if isSearchResultsPage(browserReplyData{PageURL: w.URL, PageTitle: w.Title}) {
+		return false, ""
+	}
+	// Check explicit problem/article/item target phrase (e.g. "Two Sum" -> /problems/two-sum/ + title "Two Sum - LeetCode").
+	target := strings.TrimSpace(firstNonEmpty(c.ClickTarget, c.SearchQuery))
+	if target == "" {
+		// Extract trailing target from "open <site> and open <target>"
+		if idx := strings.LastIndex(strings.ToLower(objective), " open "); idx >= 0 {
+			cand := strings.TrimSpace(strings.TrimRight(objective[idx+6:], ".!?"))
+			if len(cand) >= 3 && len(cand) <= 64 && !containsCredentialKeyword(cand) {
+				target = cand
+			}
+		}
+	}
+	if target == "" {
+		return false, ""
+	}
+	lowTarget := strings.ToLower(target)
+	lowTitle := strings.ToLower(w.Title)
+	slug := strings.ReplaceAll(strings.Join(strings.Fields(lowTarget), " "), " ", "-")
+	if strings.Contains(lowerURL, "/problems/"+slug) || (strings.Contains(lowTitle, lowTarget) && !strings.Contains(lowerURL, "/search") && lowerURL != strings.ToLower(strings.TrimRight(c.TargetSite, "/"))+"/") {
+		if strings.Contains(lowTitle, lowTarget) || strings.Contains(lowerURL, slug) {
+			return true, fmt.Sprintf("Opened %s (%s)", firstNonEmpty(w.Title, target), w.URL)
+		}
+	}
+	return false, ""
+}
+
 type parallelTabResult struct {
 	TabID int
 	Reply commandReply

@@ -642,7 +642,7 @@ public partial class MainWindow : Window
     {
         var now = DateTimeOffset.Now;
         var time = now.ToString("HH:mm:ss");
-        var isRunning = update.Phase is "queued" or "running" or "waiting" or "paused";
+        var isRunning = update.Phase is "queued" or "running" or "planning" or "observing" or "executing" or "verifying" or "recovering" or "waiting" or "waiting_for_user" or "paused";
         if (isRunning)
         {
             _activeBrowserTaskId = update.TaskId;

@@ -233,9 +233,9 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 	detailed := siriDetailedRequestPattern.MatchString(message)
 	var lat latencyBreakdown
 
-	intentStarted := time.Now()
-	classified := classifyTaskWithContext(message, b.visualAICfg, b.getBrowserServiceContext(b.siriDeviceID))
-	lat.IntentParseMS = time.Since(intentStarted).Milliseconds()
+	route := b.routeRequest(b.siriDeviceID, message)
+	classified := route.Classification
+	lat.IntentParseMS = route.RoutingLatencyMS
 
 	if classified.HasNativeCall {
 		call := classified.NativeCall
@@ -369,7 +369,7 @@ func (b *bridge) runSiri(parent context.Context, message string) siriResponse {
 		return res
 	}
 
-	if classified.Kind == taskKindComplexBrowser || (classified.Kind == taskKindVisualAutopilot &&
+	if len(classified.CompoundSteps) >= 2 || classified.Kind == taskKindComplexBrowser || (classified.Kind == taskKindVisualAutopilot &&
 		((b.terra != nil && (b.visualAICfg.terraEnabled() || b.visualAICfg.azureConfigured())) || (b.ai != nil && b.ai.apiKey != ""))) {
 		if classified.Kind == taskKindVisualAutopilot && b.terra != nil && b.visualAICfg.visualPrimary() == "aicredits" && b.costLedger != nil && !(classified.ExecutionMode == "semantic" && len(controlList(message)) > 0) {
 			if err := b.costLedger.CanSpendVisual(0); err != nil {

@@ -855,15 +855,17 @@ func validateBrowserFinish(c taskClassification, objective string, world *browse
 		}
 	}
 	if c.ClickTarget != "" {
-		clicked := false
-		for _, a := range world.Memory.RecentActions {
-			if a.OK && a.Operation != "observe" && a.Operation != "list_tabs" && a.Operation != "switch_tab" && a.Operation != "navigate" {
-				clicked = true
-				break
+		if ok, _ := isVerifiedDestinationReached(objective, c, world); !ok {
+			clicked := false
+			for _, a := range world.Memory.RecentActions {
+				if a.OK && a.Operation != "observe" && a.Operation != "list_tabs" && a.Operation != "switch_tab" && a.Operation != "navigate" {
+					clicked = true
+					break
+				}
 			}
-		}
-		if !clicked {
-			return fmt.Sprintf("Requested action on %q has not been performed yet.", c.ClickTarget)
+			if !clicked {
+				return fmt.Sprintf("Requested action on %q has not been performed yet.", c.ClickTarget)
+			}
 		}
 	}
 	if world.Research != nil && (world.Research.Intent.IsComparison || world.Research.RequiredCount >= 2) {
@@ -1263,8 +1265,24 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			_, _ = b.workflows.SaveFromRun(objective, "browser", workflowSteps)
 		}
 		tel := buildTelemetry()
+		uTel := &unifiedTaskTelemetry{
+			RoutingLevel:         1,
+			ExecutionMethod:      execBrowserDOM,
+			NativeExecutionMS:    tel.NativeLatencyMS,
+			AIInferenceLatencyMS: tel.AIInferenceLatencyMS,
+			ModelRequests:        tel.InferenceRequests,
+			DecisionRequests:     tel.DecisionRequests,
+			ToolCalls:            tel.BrowserOperations,
+			PromptTokens:         totalUsage.PromptTokens,
+			CandidateTokens:      totalUsage.CandidateTokens,
+			TotalTokens:          totalUsage.TotalTokens,
+			EstimatedCostINR:     tel.EstimatedCostINR,
+			CompletionSemantics:  "state_change_verified",
+		}
 		sum := buildStructuredBrowserSummary(objective, world, cp, reply, "high")
 		task.setSummaryAndTelemetry(sum, tel, time.Now())
+		uRes := buildUnifiedTaskResult(phaseCompleted, sum.DetailedReply, "", outcomeVerifiedSuccess, cp, uTel)
+		task.setUnifiedOutcome(uRes, time.Now())
 		cp.LastVerifiedState = truncateUTF8(reply, 240)
 		cp.RemainingSteps = nil
 		cp.UpdatedAt = time.Now().UTC()
@@ -1296,12 +1314,28 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			fullMsg = strings.Join(world.Memory.VerifiedFacts, "; ") + ". Stopped: " + msg
 		}
 		tel := buildTelemetry()
+		uTel := &unifiedTaskTelemetry{
+			RoutingLevel:         2,
+			ExecutionMethod:      execBrowserDOM,
+			NativeExecutionMS:    tel.NativeLatencyMS,
+			AIInferenceLatencyMS: tel.AIInferenceLatencyMS,
+			ModelRequests:        tel.InferenceRequests,
+			DecisionRequests:     tel.DecisionRequests,
+			ToolCalls:            tel.BrowserOperations,
+			PromptTokens:         totalUsage.PromptTokens,
+			CandidateTokens:      totalUsage.CandidateTokens,
+			TotalTokens:          totalUsage.TotalTokens,
+			EstimatedCostINR:     tel.EstimatedCostINR,
+		}
 		conf := "low"
 		if len(world.Memory.VerifiedFacts) > 0 {
 			conf = "medium"
 		}
 		sum := buildStructuredBrowserSummary(objective, world, cp, fullMsg, conf)
 		task.setSummaryAndTelemetry(sum, tel, time.Now())
+		outCls := classifyExecutionOutcome(false, true, reason, fullMsg, nil)
+		uRes := buildUnifiedTaskResult(state, sum.DetailedReply, fullMsg, outCls, cp, uTel)
+		task.setUnifiedOutcome(uRes, time.Now())
 		cp.UpdatedAt = time.Now().UTC()
 		task.setCheckpoint(cp, time.Now())
 		task.finish(state, truncateUTF8(sum.SiriSummary, 512), truncateUTF8(sum.DetailedReply, 1200), truncateUTF8(fullMsg, 512), reason, providerUsed, totalUsage, b.visualTasks.ttl, time.Now())
@@ -1577,16 +1611,82 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 		if agentCtx.Err() != nil {
 			state, reason := classifyStepError(agentCtx, agentCtx.Err(), true, len(cp.CompletedSteps) > 0)
 			finishPartialOrFail(state, "Playback interrupted.", reason)
-		} else if err != nil {
+			return
+		}
+		if err == nil {
+			finishOK(result, providerUsed)
+			return
+		}
+		// Shared Phase 2.1 failure recovery: if deterministic media execution failed
+		// with a recoverable outcome (e.g. playback control discovery failed AFTER
+		// profile selection and search succeeded), continue from current state with
+		// all completed milestones preserved instead of terminating or restarting!
+		var mse *mediaStepError
+		canRecover := errors.As(err, &mse) && canRecoverOutcome(mse.Class)
+		hasRecoveryAI := b.hasAnyBrowserPlanner() || (b.visualAICfg.decisionsEnabled && b.visualAICfg.terraEnabled())
+		if !canRecover || !hasRecoveryAI {
 			state := "failed"
 			if len(cp.CompletedSteps) > 0 {
 				state = "partially_completed"
 			}
 			finishPartialOrFail(state, err.Error(), "media_unverified")
-		} else {
-			finishOK(result, providerUsed)
+			return
 		}
-		return
+		cp.RecoveryAttempts++
+		cp.FailedActions = append(cp.FailedActions, fmt.Sprintf("media:%s (%s)", mse.Step, mse.Cause.Error()))
+		task.setPhase(phaseRecovering, "Recovering media playback from current state.", time.Now())
+		b.notifyBrowserTask(task.deviceID, taskID, phaseRecovering, objective, "Recovering playback discovery without restarting.", "")
+		// Refresh observation once so recovery sees fresh controls (e.g. observable Play button).
+		recRep, _, _, recErr := execStep(command{Operation: "observe"}, "recovery_media_observe", "none")
+		if agentCtx.Err() != nil || errors.Is(recErr, context.Canceled) {
+			finishPartialOrFail(phaseCancelled, "Cancelled during recovery.", "cancelled")
+			return
+		}
+		if recErr == nil && recRep.OK && c.WantsPlay {
+			var playCands []browserElementData
+			for _, el := range world.Controls {
+				if !el.Enabled || el.Region == "chrome" {
+					continue
+				}
+				low := strings.ToLower(el.Name)
+				if el.Kind == "play" || strings.Contains(low, "play") || strings.Contains(low, "resume") || strings.Contains(low, "watch") {
+					playCands = append(playCands, el)
+				}
+			}
+			if len(playCands) > 0 {
+				var chosenPlay *browserElementData
+				if len(playCands) == 1 {
+					chosenPlay = &playCands[0]
+				} else if kind, picked, ok := tryDecisionsPick("pick playback control to start media", playCands, false); ok && kind == "click" && picked != nil {
+					chosenPlay = picked
+				}
+				if chosenPlay != nil && agentCtx.Err() == nil {
+					pClick, _, _, pErr := execStep(command{Operation: "click_element", ElementID: chosenPlay.AutomationID, Target: chosenPlay.Name, ObservationID: world.ObservationID}, "recovery_click_play", providerUsed)
+					if agentCtx.Err() != nil || errors.Is(pErr, context.Canceled) {
+						finishPartialOrFail(phaseCancelled, "Cancelled during recovery.", "cancelled")
+						return
+					}
+					if pErr == nil && pClick.OK {
+						plRep, plData, _, plErr := execStep(command{Operation: "play_media", Target: "Play"}, "recovery_verify_play", "none")
+						if plErr == nil && plRep.OK && plData.Playback != nil && plData.Playback.Playing && plData.Playback.Advancing {
+							setMilestone(cp, "playback_started", "verified", "Playback advancing (recovered)")
+							cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:play_media")
+							msg := "Playing " + firstNonEmpty(c.SearchQuery, "media")
+							if c.PlaybackRate > 0 {
+								rtRep, rtData, _, rtErr := execStep(command{Operation: "set_playback_rate", Rate: c.PlaybackRate}, "recovery_set_rate", "none")
+								if rtErr == nil && rtRep.OK && rtData.Playback != nil && math.Abs(rtData.Playback.PlaybackRate-c.PlaybackRate) <= 0.05 {
+									msg += fmt.Sprintf(" at %.2gx", rtData.Playback.PlaybackRate)
+								}
+							}
+							finishOK(msg+".", providerUsed)
+							return
+						}
+					}
+				}
+			}
+		}
+		// Fall through cleanly into the Observe-Plan-Act-Verify loop preserving cp milestones!
+		world.Memory.addFact("Completed milestones preserved; continuing from " + mse.Step + " failure: " + truncateUTF8(mse.Cause.Error(), 100))
 	}
 
 	// Non-playback site tasks can reuse a confirmed profile or search.
@@ -1712,8 +1812,14 @@ func (b *bridge) runUnifiedBrowserAgent(ctx context.Context, task *visualTask, c
 			}
 		}
 
-		// Evidence-based immediate finalization: if required deliverables are already verified,
-		// report immediately instead of burning extra exploration turns (e.g. Instagram followers/following).
+		// Evidence-based immediate finalization: if required deliverables or requested
+		// destination page (e.g. LeetCode /problems/two-sum/) are already verified, finish cleanly.
+		if okDest, destMsg := isVerifiedDestinationReached(objective, c, world); okDest {
+			setMilestone(cp, "destination_opened", "verified", destMsg)
+			cp.CompletedSteps = append(cp.CompletedSteps, "browser_dom_action:verify_destination")
+			finishOK(destMsg, providerUsed)
+			return
+		}
 		if satisfied, matched, _ := checkDeliverablesSatisfied(world, c); satisfied && len(matched) > 0 {
 			finalAnswer := strings.Join(matched, ", ")
 			if world.Research != nil && (world.Research.Intent.IsComparison || world.Research.RequiredCount >= 2) {

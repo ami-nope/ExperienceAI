@@ -83,6 +83,8 @@ type visualTaskStatus struct {
 	Checkpoint        *taskCheckpoint              `json:"checkpoint,omitempty"`
 	Summary           *browserTaskSummary          `json:"summary,omitempty"`
 	Telemetry         *browserTaskTelemetry        `json:"telemetry,omitempty"`
+	UnifiedTelemetry  *unifiedTaskTelemetry        `json:"unified_telemetry,omitempty"`
+	Outcome           *unifiedTaskResult           `json:"outcome,omitempty"`
 	Actions           []visualTaskAction           `json:"actions"`
 	CreatedAt         time.Time                    `json:"created_at"`
 	UpdatedAt         time.Time                    `json:"updated_at"`
@@ -487,6 +489,32 @@ func (task *visualTask) setWorkflowID(id string, now time.Time) {
 	task.status.UpdatedAt = now
 }
 
+func (task *visualTask) setPhase(phase, progress string, now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.status.FinishedAt != nil {
+		return
+	}
+	task.status.Status = phase
+	if progress != "" {
+		task.status.Progress = progress
+	}
+	task.status.UpdatedAt = now
+}
+
+func (task *visualTask) setUnifiedOutcome(res *unifiedTaskResult, now time.Time) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if res == nil {
+		return
+	}
+	task.status.Outcome = res
+	if res.Telemetry != nil {
+		task.status.UnifiedTelemetry = res.Telemetry
+	}
+	task.status.UpdatedAt = now
+}
+
 func (task *visualTask) setCheckpoint(cp *taskCheckpoint, now time.Time) {
 	task.mu.Lock()
 	defer task.mu.Unlock()
@@ -794,7 +822,7 @@ func (b *bridge) runVisualTask(task *visualTask) {
 	}
 	ctx, cancel := context.WithTimeout(task.ctx, timeout)
 	defer cancel()
-	task.setStatus("running", "Preparing hybrid visual task.", time.Now())
+	task.setPhase(phasePlanning, "Routing task.", time.Now())
 
 	select {
 	case b.visualSem <- struct{}{}:
@@ -804,7 +832,68 @@ func (b *bridge) runVisualTask(task *visualTask) {
 		return
 	}
 
-	classified := classifyTaskWithContext(task.snapshot().Objective, b.visualAICfg, b.getBrowserServiceContext(task.deviceID))
+	route := b.routeRequest(task.deviceID, task.snapshot().Objective)
+	classified := route.Classification
+
+	// Level 0 unified native fast-path: zero AI calls even when invoked via Tasks API
+	// (fixes Discord launch 7.5s, List windows 3.4s, and Calculator Gemini overhead).
+	if classified.HasNativeCall &&
+		(classified.Kind == taskKindNativeCommand || classified.Kind == taskKindNativeRoutine || classified.Kind == taskKindCalculator) &&
+		classified.ExecutionMode != "visual_only" && classified.ExecutionMode != "semantic" &&
+		task.snapshot().TaskKind != string(taskKindComplexBrowser) {
+		task.setTaskKind(string(classified.Kind), time.Now())
+		task.setBackend("native", "level0_native_fast_path", time.Now())
+		task.setProvider("native", time.Now())
+		task.setPhase(phaseExecuting, "Running "+classified.NativeCall.Name+".", time.Now())
+		execFn := b.aiExecutor
+		if b.visualExecutor != nil {
+			ve := b.visualExecutor
+			execFn = func(cCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
+				return ve(cCtx, devID, cmd)
+			}
+		}
+		execStarted := time.Now()
+		out, cls, semantics := b.executeUnifiedNativeCall(ctx, task.deviceID, classified.NativeCall, execFn)
+		nativeMS := time.Since(execStarted).Milliseconds()
+		okVal := out.action.OK != nil && *out.action.OK
+		task.addAction(out.action, time.Now())
+		tel := &unifiedTaskTelemetry{
+			RoutingLevel:        0,
+			ExecutionMethod:     route.ExecutionMethod,
+			RoutingLatencyMS:    route.RoutingLatencyMS,
+			NativeExecutionMS:   nativeMS,
+			ToolCalls:           1,
+			CompletionSemantics: semantics,
+		}
+		status := phaseCompleted
+		errStr := ""
+		termReason := string(cls)
+		if !okVal {
+			status = phaseFailed
+			if cls == outcomeCancelled {
+				status = phaseCancelled
+			}
+			errStr = firstNonEmpty(out.action.Result, string(cls))
+			if strings.Contains(strings.ToLower(errStr), "device was unavailable") || strings.Contains(strings.ToLower(errStr), "offline") {
+				termReason = "device_offline"
+				errStr = "The Windows agent is offline or local authorization is unavailable."
+				out.action.Result = errStr
+			}
+		}
+		reply := firstNonEmpty(errStr, firstNonEmpty(out.action.Result, "Done."))
+		res := buildUnifiedTaskResult(status, reply, errStr, cls, nil, tel)
+		task.setUnifiedOutcome(res, time.Now())
+		task.finish(status, res.SiriReply, res.WindowsReply, errStr, termReason, "native-router", tokenUsage{ToolCallCount: 1}, b.visualTasks.ttl, time.Now())
+		b.logVisualTask(task)
+		return
+	}
+
+	// Compound Desktop + Browser workflow (sequential validated steps, shared checkpoints).
+	if len(route.CompoundSteps) >= 2 {
+		b.runCompoundWorkflow(ctx, task, route)
+		return
+	}
+
 	if (classified.Kind == taskKindComplexBrowser || task.snapshot().TaskKind == string(taskKindComplexBrowser)) && classified.ExecutionMode != "visual_only" {
 		b.runBrowserAgentEntry(ctx, task, classified)
 		return

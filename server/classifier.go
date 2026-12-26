@@ -37,7 +37,7 @@ var (
 	calculatorReadPattern = regexp.MustCompile(`(?i)^\s*(?:read\s+(?:the\s+)?calculator|tell\s+me\s+(?:the\s+)?number\s+displayed\s+in\s+(?:the\s+)?calculator|observe\s+(?:the\s+)?calculator(?:\s+without\s+clicking\s+anything)?)\s*[.!?]*\s*$`)
 	visualOnlyPattern     = regexp.MustCompile(`(?i)\b(visual[- ]only|pure\s+visual|screenshots?\s+only|using\s+screenshots?|without\s+native\s+arithmetic|visual\s+diagnostic)\b`)
 	semanticOnlyPattern   = regexp.MustCompile(`(?i)\b(semantic\s+(?:controls?|interaction|calculator|mode|workflow|execution|task|steps?|grounding|elements?)|accessible\s+controls?|ui\s+automation|uia|element[_\s-]?ids?|select\s+the\s+actual\s+.+\s+controls?)\b`)
-	calculatorExprPattern = regexp.MustCompile(`(?i)(?:(?:open|launch|start|use)\s+(?:the\s+)?calculator\s+(?:and|to)\s+(?:calculate|compute|solve|evaluate|type)\s+([0-9.\s+\-*/%()x×÷]+)|(?:calculate|compute|evaluate)\s+([0-9.\s+\-*/%()x×÷]+)\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)`)
+	calculatorExprPattern = regexp.MustCompile(`(?i)(?:(?:open|launch|start|use)\s+(?:the\s+)?calculator\s+(?:and|to)\s+(?:calculate|compute|solve|evaluate|type|do)\s+([0-9.]+(?:\s*(?:[+\-*/%×÷x]|times|multiplied\s+by|divided\s+by|plus|minus)\s*[0-9.]+)+)|(?:calculate|compute|evaluate|solve)\s+([0-9.]+(?:\s*(?:[+\-*/%×÷x]|times|multiplied\s+by|divided\s+by|plus|minus)\s*[0-9.]+)+)(?:\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)?|(?:calculator|what(?:'s|\s+is))\s+([0-9.]+(?:\s*(?:[+\-*/%×÷x]|times|multiplied\s+by|divided\s+by|plus|minus)\s*[0-9.]+)+)(?:\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)?|multiply\s+([0-9.]+)\s+(?:by|times)\s+([0-9.]+)(?:\s+(?:on|in|using|with)\s+(?:the\s+)?calculator)?)`)
 	complexBrowserPattern = regexp.MustCompile(`(?i)\b(netflix|prime\s+video|disney\+|hotstar|hulu|youtube|twitch|chatgpt|wikipedia)\b.*\b(and|profile|select|pick|choose|click|play|search|watch|continue|scroll|navigate|sign|find|glossary|section|show)\b|\b(in\s+(?:chrome|edge|brave|firefox)|open\s+(?:a\s+)?(?:website|webpage|page)\s+and|go\s+to\s+\S+\s+and)\b|\bselect\s+(?:my\s+|the\s+)?(?:[A-Za-z0-9 _-]{2,24}\s+)?profile\b|\bwho'?s\s+watching\b`)
 	browserReadTitle      = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:what(?:'s|\s+is)\s+(?:the\s+)?title\s+of\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page)|(?:read|get|show|report|tell\s+me)\s+(?:the\s+)?(?:current\s+)?(?:webpage|web\s*page|page)\s+title|current\s+page\s+title)\s*[.!?]*\s*$`)
 	browserReadHeadings   = regexp.MustCompile(`(?i)\bread\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page)\b.*\b(?:title|headings?|sections?)\b|\b(?:report|list|get)\s+(?:the\s+)?(?:page\s+)?title\s+and\s+(?:first\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+)?(?:section\s+)?headings?\b|^\s*(?:please\s+)?(?:read|list|show|get)\s+(?:the\s+)?(?:first\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+)?(?:section\s+)?headings?(?:\s+(?:of|on|in)\s+(?:the\s+|this\s+)?(?:current\s+)?(?:webpage|web\s*page|page))?\s*[.!?]*\s*$`)
@@ -140,6 +140,7 @@ type taskClassification struct {
 	TargetSection      string
 	CompletionCriteria string
 	ExecutionMode      string
+	CompoundSteps      []compoundSubtask
 }
 
 var (
@@ -247,6 +248,11 @@ func parseHeadingLimit(text string) int {
 func normalizeCalcExpression(raw string) (string, bool) {
 	expr := strings.TrimSpace(raw)
 	expr = strings.TrimRight(expr, "=.?!,")
+	expr = regexp.MustCompile(`(?i)\bmultiplied\s+by\b`).ReplaceAllString(expr, "*")
+	expr = regexp.MustCompile(`(?i)\bdivided\s+by\b`).ReplaceAllString(expr, "/")
+	expr = regexp.MustCompile(`(?i)\btimes\b`).ReplaceAllString(expr, "*")
+	expr = regexp.MustCompile(`(?i)\bplus\b`).ReplaceAllString(expr, "+")
+	expr = regexp.MustCompile(`(?i)\bminus\b`).ReplaceAllString(expr, "-")
 	expr = strings.ReplaceAll(expr, "×", "*")
 	expr = strings.ReplaceAll(expr, "÷", "/")
 	expr = strings.ReplaceAll(expr, "x", "*")
@@ -306,6 +312,18 @@ func classifyTask(message string, visualCfg visualAIConfig) taskClassification {
 }
 
 func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCtx browserServiceContext) taskClassification {
+	if steps := parseCompoundWorkflow(message, visualCfg, browserCtx); len(steps) >= 2 {
+		return taskClassification{
+			Kind:               taskKindNativeRoutine,
+			Deadline:           visualCfg.taskTimeout,
+			CompoundSteps:      steps,
+			CompletionCriteria: "Verify every desktop and browser step in the compound workflow.",
+		}
+	}
+	return classifyTaskNoCompound(message, visualCfg, browserCtx)
+}
+
+func classifyTaskNoCompound(message string, visualCfg visualAIConfig, browserCtx browserServiceContext) taskClassification {
 	trimmed := strings.TrimSpace(message)
 	if trimmed == "" {
 		return taskClassification{Kind: taskKindGeminiReasoning, Deadline: geminiTaskDeadline}
@@ -420,21 +438,29 @@ func classifyTaskWithContext(message string, visualCfg visualAIConfig, browserCt
 			Deadline: nativeCommandDeadline, TargetApp: "calculator"}
 	}
 
-	if matches := calculatorExprPattern.FindStringSubmatch(trimmed); len(matches) == 3 {
-		rawExpr := matches[1]
-		if rawExpr == "" {
-			rawExpr = matches[2]
-		}
-		if expr, ok := normalizeCalcExpression(rawExpr); ok {
-			return taskClassification{
-				Kind:               taskKindCalculator,
-				NativeCall:         nativeCall("calculator_action", map[string]any{"expression": expr}),
-				HasNativeCall:      true,
-				Cacheable:          false,
-				Deadline:           calculatorDeadline,
-				Expression:         expr,
-				TargetApp:          "calculator",
-				CompletionCriteria: "Calculator displays the verified result for " + expr,
+	if !mixedIntent.MatchString(trimmed) && !noArithmetic.MatchString(trimmed) && len(controlList(trimmed)) == 0 {
+		if matches := calculatorExprPattern.FindStringSubmatch(trimmed); len(matches) >= 3 {
+			rawExpr := ""
+			if matches[1] != "" {
+				rawExpr = matches[1]
+			} else if matches[2] != "" {
+				rawExpr = matches[2]
+			} else if len(matches) > 3 && matches[3] != "" {
+				rawExpr = matches[3]
+			} else if len(matches) > 5 && matches[4] != "" && matches[5] != "" {
+				rawExpr = matches[4] + " * " + matches[5]
+			}
+			if expr, ok := normalizeCalcExpression(rawExpr); ok {
+				return taskClassification{
+					Kind:               taskKindCalculator,
+					NativeCall:         nativeCall("calculator_action", map[string]any{"expression": expr}),
+					HasNativeCall:      true,
+					Cacheable:          false,
+					Deadline:           calculatorDeadline,
+					Expression:         expr,
+					TargetApp:          "calculator",
+					CompletionCriteria: "Calculator displays the verified result for " + expr,
+				}
 			}
 		}
 	}

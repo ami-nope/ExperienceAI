@@ -65,27 +65,47 @@ func mediaCandidates(q string, controls []browserElementData) []browserElementDa
 type mediaDispatch func(command, string, string) (commandReply, browserReplyData, bool, error)
 type mediaPicker func(string, []browserElementData, bool) (string, *browserElementData, bool)
 
+// mediaStepError wraps a deterministic media step failure with a Phase 2.1
+// outcomeClass so the unified orchestrator knows whether recovery is safe.
+type mediaStepError struct {
+	Class outcomeClass
+	Step  string
+	Cause error
+}
+
+func (e *mediaStepError) Error() string { return e.Cause.Error() }
+func (e *mediaStepError) Unwrap() error { return e.Cause }
+
+func wrapMediaErr(cls outcomeClass, step string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &mediaStepError{Class: cls, Step: step, Cause: err}
+}
+
 // A media request has bounded, independently verifiable postconditions. Do not
 // let a missing player, authorization or title trigger open-ended exploration.
 func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoint, exec mediaDispatch, pick mediaPicker) (string, error) {
 	stale := errors.New("The result changed again. Choose the title in the tab.")
 	sameSite := func() bool { return c.TargetSite == "" || originHostMatches(w.URL, c.TargetSite) }
 	if !sameSite() {
-		return "", errors.New("Requested site not verified. Check the authorized tab.")
+		return "", wrapMediaErr(outcomePermissionFailure, "site_check", errors.New("Requested site not verified. Check the authorized tab."))
 	}
 	call := func(cmd command, provider string) (browserReplyData, error) {
-		rep, d, _, err := exec(cmd, "milestone_"+cmd.Operation, provider)
+		rep, d, attempted, err := exec(cmd, "milestone_"+cmd.Operation, provider)
 		if err != nil {
-			return d, err
+			cls := classifyExecutionOutcome(false, attempted, "", err.Error(), err)
+			return d, wrapMediaErr(cls, cmd.Operation, err)
 		}
 		if !rep.OK {
 			if rep.ErrorCode == "stale_observation" {
-				return d, stale
+				return d, wrapMediaErr(outcomeStaleObservation, cmd.Operation, stale)
 			}
-			return d, errors.New(firstNonEmpty(rep.Message, "Browser could not verify "+cmd.Operation))
+			cls := classifyExecutionOutcome(false, true, rep.ErrorCode, rep.Message, nil)
+			return d, wrapMediaErr(cls, cmd.Operation, errors.New(firstNonEmpty(rep.Message, "Browser could not verify "+cmd.Operation)))
 		}
 		if !sameSite() {
-			return d, errors.New("Site changed during playback setup. Check the authorized tab.")
+			return d, wrapMediaErr(outcomePermissionFailure, cmd.Operation, errors.New("Site changed during playback setup. Check the authorized tab."))
 		}
 		return d, nil
 	}
@@ -163,9 +183,9 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 					_, target, _ = pick("Select the matching title "+title, matches, false)
 					provider = "decisions"
 				}
-				if target == nil || w.ObservationID == "" {
-					return "", errors.New("No unique matching result. Check the title or select the result in the tab.")
-				}
+		if target == nil || w.ObservationID == "" {
+			return "", wrapMediaErr(outcomeMissingTarget, "select_result", errors.New("No unique matching result. Check the title or select the result in the tab."))
+		}
 				title = target.Name
 				before := w.URL
 				tab, doc, obs, profile := w.TabID, w.DocumentID, w.ObservationID, w.ActiveProfile
@@ -217,7 +237,7 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 		}
 		playback = d.Playback
 		if !advancing(playback) {
-			return "", errors.New("Playback is not advancing. Check the player or start it manually.")
+			return "", wrapMediaErr(outcomePostconditionUnsatisfied, "play_media", errors.New("Playback is not advancing. Check the player or start it manually."))
 		}
 		verified("play_media", "playback_started", "Playback advancing")
 	}
@@ -230,7 +250,7 @@ func runMediaSteps(c taskClassification, w *browserWorldState, cp *taskCheckpoin
 			}
 			playback = d.Playback
 			if playback == nil || math.Abs(playback.PlaybackRate-c.PlaybackRate) > .005 || c.WantsPlay && !advancing(playback) {
-				return "", errors.New("Requested speed not verified on the player. Check playback controls.")
+				return "", wrapMediaErr(outcomePostconditionUnsatisfied, "set_playback_rate", errors.New("Requested speed not verified on the player. Check playback controls."))
 			}
 			verified("set_playback_rate", "playback_rate", fmt.Sprintf("Verified %gx speed", playback.PlaybackRate))
 		}

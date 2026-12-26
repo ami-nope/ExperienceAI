@@ -22,7 +22,8 @@ var nativeSpotifyPlayOnIntent = regexp.MustCompile(`(?i)^play\s+(.+?)\s+(?:on|in
 var nativeSpotifyPrefixPlayIntent = regexp.MustCompile(`(?i)^spotify\s+play\s+(.+)$`)
 var nativeLeadingPolite = regexp.MustCompile(`(?i)^(?:hey|hi|yo|ok|okay|jarvis|siri|experienceai|please|pls|kindly|can\s+you|could\s+you|would\s+you|will\s+you|can\s+u|could\s+u|i\s+want\s+you\s+to|i\s+need\s+you\s+to|just|go\s+ahead\s+and|help\s+me)(?:\s*,\s*|\s+)`)
 var nativeTrailingPolite = regexp.MustCompile(`(?i)(?:\s*,\s*|\s+)(?:please|pls|for\s+me|right\s+now|now|thanks|thank\s+you)$`)
-var nativeLaunchIntent = regexp.MustCompile(`(?i)^(?:open|launch|start)\s+(?:the\s+|my\s+)?(.+)$`)
+var nativeLaunchIntent = regexp.MustCompile(`(?i)^(?:open(?:\s+up)?|launch|start|bring\s+up|fire\s+up)\s+(?:the\s+|my\s+)?(.+)$`)
+var nativeAppTrailingQualifier = regexp.MustCompile(`(?i)\s+(?:app|application|program|desktop\s+app|on\s+(?:my\s+|this\s+)?(?:windows|pc|computer|laptop|desktop))$`)
 var nativeFolderIntent = regexp.MustCompile(`(?i)^open\s+(?:my\s+|the\s+)?(desktop|documents|downloads|pictures|music|videos|configured)(?:\s+folder)?$`)
 var nativeOpenDocIntent = regexp.MustCompile(`(?i)^open\s+document\s+(.+)$`)
 var nativeScreenshotAppIntent = regexp.MustCompile(`(?i)^(?:take\s+(?:a\s+)?)?(?:screenshot|screen\s*shot|capture)\s+(?:of\s+)?(?:the\s+|my\s+)?(.+)$`)
@@ -228,8 +229,14 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 		"wifi status", "wi-fi status", "check wifi", "check wi-fi", "check wifi status", "check wi-fi status",
 		"connection speed", "internet speed", "network status", "check network", "check internet", "internet status":
 		return nativeCall("get_status", map[string]any{}), true
-	case "list windows", "show windows":
+	case "list windows", "show windows", "list open windows", "show open windows", "list all windows",
+		"show all windows", "list running windows", "list windows windows", "what windows are open",
+		"which windows are open", "show open windows on windows", "list windows on windows":
 		return nativeCall("window_action", map[string]any{"operation": "list"}), true
+	case "list apps", "show apps", "list applications", "show applications",
+		"list installed apps", "list installed applications", "show installed apps",
+		"show installed applications", "what apps are installed", "list windows apps":
+		return nativeCall("list_applications", map[string]any{}), true
 	case "maximize", "maximize window", "maximize this window":
 		return nativeCall("window_action", map[string]any{"operation": "maximize"}), true
 	case "minimize", "minimise", "minimize window", "minimise window", "minimize this window":
@@ -477,6 +484,11 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 	}
 	if matches := nativeLaunchIntent.FindStringSubmatch(text); len(matches) == 2 {
 		rawTarget := strings.TrimSpace(matches[1])
+		// Strip trailing desktop qualifiers ("app", "on windows") while preserving "web".
+		cleanedTarget := strings.TrimSpace(nativeAppTrailingQualifier.ReplaceAllString(rawTarget, ""))
+		if cleanedTarget != "" {
+			rawTarget = cleanedTarget
+		}
 		target := strings.ToLower(rawTarget)
 		if target == "entry without a hostname" {
 			return geminiFunctionCall{}, false
@@ -498,6 +510,10 @@ func resolveNormalizedIntent(text, lower string) (geminiFunctionCall, bool) {
 			return nativeCall("open_website", map[string]any{"target": target, "browser": "default"}), true
 		case "netflix", "wikipedia", "prime video", "disney+", "hotstar", "hulu":
 			return nativeCall("browser_dom_action", map[string]any{"operation": "navigate", "url": knownSiteURLs[target]}), true
+		}
+		// Conservative 1-edit typo fallback against known app aliases (unique match only).
+		if app, ok := fuzzyMatchKnownApp(target); ok {
+			return nativeCall("launch_application", map[string]any{"app": app}), true
 		}
 		if !nonAppTargets[target] && !strings.Contains(target, " and ") &&
 			len(strings.Fields(rawTarget)) <= 3 && safeLaunchAppName(rawTarget) {
@@ -633,6 +649,73 @@ func hasControlChar(value string) bool {
 		}
 	}
 	return false
+}
+
+func editDistanceOne(a, b string) bool {
+	if a == b {
+		return false
+	}
+	la, lb := len(a), len(b)
+	diff := la - lb
+	if diff < -1 || diff > 1 {
+		return false
+	}
+	// Check single transposition (e.g. "discrod" -> "discord").
+	if la == lb {
+		mismatches := 0
+		var pos [2]int
+		for i := 0; i < la; i++ {
+			if a[i] != b[i] {
+				if mismatches >= 2 {
+					return false
+				}
+				pos[mismatches] = i
+				mismatches++
+			}
+		}
+		if mismatches == 1 {
+			return true
+		}
+		return mismatches == 2 && pos[1] == pos[0]+1 && a[pos[0]] == b[pos[1]] && a[pos[1]] == b[pos[0]]
+	}
+	// Check single insertion/deletion.
+	if la > lb {
+		a, b = b, a
+		la, lb = lb, la
+	}
+	i, j, skips := 0, 0, 0
+	for i < la && j < lb {
+		if a[i] == b[j] {
+			i++
+			j++
+			continue
+		}
+		skips++
+		if skips > 1 {
+			return false
+		}
+		j++
+	}
+	return true
+}
+
+func fuzzyMatchKnownApp(target string) (string, bool) {
+	if len(target) < 5 || strings.Contains(target, " ") {
+		return "", false
+	}
+	matchedApp := ""
+	for alias, canonical := range nativeApplicationPhrases {
+		if len(alias) < 5 || strings.Contains(alias, " ") {
+			continue
+		}
+		if editDistanceOne(target, alias) {
+			if matchedApp != "" && matchedApp != canonical {
+				return "", false // ambiguous tie — never substitute unrelated app
+			}
+			matchedApp = canonical
+		}
+	}
+	return matchedApp, matchedApp != ""
 }
 
 func nativeCall(name string, arguments map[string]any) geminiFunctionCall {

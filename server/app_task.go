@@ -123,40 +123,35 @@ func (b *bridge) handleAppTask(session *deviceSession, req appTaskRequest) {
 		return
 	}
 
-	classified := classifyTaskWithContext(message, b.visualAICfg, b.getBrowserServiceContext(session.deviceID))
+	route := b.routeRequest(session.deviceID, message)
+	classified := route.Classification
 
 	// Fast path: single deterministic native commands, routines, and calculator (0 AI calls).
-	if classified.HasNativeCall && (classified.Kind == taskKindNativeCommand || classified.Kind == taskKindNativeRoutine || classified.Kind == taskKindCalculator) {
-		cmd, _, err := commandForFunction(classified.NativeCall)
-		if err != nil {
-			reply(appTaskReply{OK: false, Backend: "native", Error: err.Error()})
-			return
-		}
-		if !validCommand(cmd) {
-			reply(appTaskReply{OK: false, Backend: "native", Error: "command is not allowlisted"})
-			return
-		}
+	if classified.HasNativeCall && len(classified.CompoundSteps) < 2 && (classified.Kind == taskKindNativeCommand || classified.Kind == taskKindNativeRoutine || classified.Kind == taskKindCalculator) {
 		deadline := classified.Deadline
 		if deadline <= 0 {
 			deadline = nativeCommandDeadline
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), deadline)
-		res, _, execErr := b.sendCommand(ctx, session.deviceID, cmd, deadline)
+		execFn := b.aiExecutor
+		if execFn == nil {
+			execFn = func(cCtx context.Context, devID string, cmd command) (commandReply, bool, error) {
+				return b.sendCommand(cCtx, devID, cmd, deadline)
+			}
+		}
+		out, cls, _ := b.executeUnifiedNativeCall(ctx, session.deviceID, classified.NativeCall, execFn)
 		cancel()
-		if execErr != nil {
-			reply(appTaskReply{OK: false, Backend: "native", Error: execErr.Error()})
+		okVal := out.action.OK != nil && *out.action.OK
+		if !okVal {
+			reply(appTaskReply{OK: false, Backend: "native", Error: firstNonEmpty(out.action.Result, string(cls))})
 			return
 		}
-		if !res.OK {
-			reply(appTaskReply{OK: false, Backend: "native", Error: firstNonEmpty(res.Message, res.ErrorCode)})
-			return
-		}
-		reply(appTaskReply{OK: true, Backend: "native", Reply: firstNonEmpty(res.Message, "Done.")})
+		reply(appTaskReply{OK: true, Backend: "native", Reply: firstNonEmpty(out.action.Result, "Done.")})
 		return
 	}
 
-	// Complex browser or visual task: execute asynchronously inside ExperienceAI and stream live updates.
-	if classified.Kind == taskKindComplexBrowser || classified.Kind == taskKindVisualAutopilot {
+	// Compound, complex browser, or visual task: execute asynchronously inside ExperienceAI and stream live updates.
+	if len(classified.CompoundSteps) >= 2 || classified.Kind == taskKindComplexBrowser || classified.Kind == taskKindVisualAutopilot {
 		callerID := callerFingerprint(b.token)
 		key := "app-" + fingerprintChatRequest(reqID+"|"+message, session.deviceID, "in-app")
 		task, created, err := b.visualTasks.create(callerID, session.deviceID, key, message, time.Now())
